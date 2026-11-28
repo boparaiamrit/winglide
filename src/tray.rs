@@ -20,6 +20,7 @@ pub enum TrayAction {
     TogglePause,
     PairLaptop,
     SendToPeer(String),
+    OpenLatestReceived,
     ToggleAutostart,
     OpenDataFolder,
     Quit,
@@ -31,9 +32,11 @@ pub struct Tray {
     last_tip: String,
     last_paused: bool,
     last_autostart: bool,
+    last_rx_label: String,
     open_id: MenuId,
     home_id: MenuId,
     pair_id: MenuId,
+    latest_rx_item: MenuItem,
     pause_item: CheckMenuItem,
     autostart_item: CheckMenuItem,
     peers_menu: Submenu,
@@ -130,6 +133,7 @@ impl Tray {
         let open = MenuItem::new("Open WinGlide", true, None);
         let home = MenuItem::new("Bring Input Home", true, None);
         let pair = MenuItem::new("Pair a Windows Laptop…", true, None);
+        let latest_rx_item = MenuItem::new("No received folders yet", false, None);
         let peers_menu = Submenu::new("Glide Input To", true);
         let empty = MenuItem::new("No laptops paired yet", false, None);
         let _ = peers_menu.append(&empty);
@@ -143,6 +147,7 @@ impl Tray {
             &open,
             &home,
             &pair,
+            &latest_rx_item,
             &PredefinedMenuItem::separator(),
             &peers_menu,
             &PredefinedMenuItem::separator(),
@@ -168,9 +173,11 @@ impl Tray {
             last_tip: "WinGlide · Ready".to_string(),
             last_paused: paused,
             last_autostart: autostart_on,
+            last_rx_label: String::new(),
             open_id: open.id().clone(),
             home_id: home.id().clone(),
             pair_id: pair.id().clone(),
+            latest_rx_item,
             pause_item,
             autostart_item,
             peers_menu,
@@ -187,6 +194,7 @@ impl Tray {
         tip: &str,
         paused: bool,
         autostart_on: bool,
+        latest_rx: Option<&str>,
         peers: &[(String, String, bool)],
     ) {
         if paused != self.last_paused {
@@ -196,6 +204,18 @@ impl Tray {
         if autostart_on != self.last_autostart {
             self.autostart_item.set_checked(autostart_on);
             self.last_autostart = autostart_on;
+        }
+        let next_rx = latest_rx.unwrap_or("");
+        if next_rx != self.last_rx_label {
+            if next_rx.is_empty() {
+                self.latest_rx_item.set_text("No received folders yet");
+                self.latest_rx_item.set_enabled(false);
+            } else {
+                self.latest_rx_item
+                    .set_text(format!("Open Received: {next_rx}"));
+                self.latest_rx_item.set_enabled(true);
+            }
+            self.last_rx_label = next_rx.to_string();
         }
         if self.last_mood != Some(mood) {
             let _ = self.icon.set_icon(Some(make_icon(mood)));
@@ -254,6 +274,8 @@ impl Tray {
                 out.push(TrayAction::BringHome);
             } else if id == self.pair_id {
                 out.push(TrayAction::PairLaptop);
+            } else if id == *self.latest_rx_item.id() {
+                out.push(TrayAction::OpenLatestReceived);
             } else if id == *self.pause_item.id() {
                 out.push(TrayAction::TogglePause);
             } else if id == *self.autostart_item.id() {

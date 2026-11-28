@@ -983,6 +983,8 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
 
         let pid_down = peer.id.clone();
         let pid_glide = peer.id.clone();
+        let pid_drop = peer.id.clone();
+        let pname_drop = peer.display_name().to_string();
         let can_glide = st.connected_out && st.accepts_input && !is_dragging;
         let border_col = if is_dragging || is_driving {
             p.accent
@@ -1013,6 +1015,27 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                 .flex()
                 .flex_col()
                 .justify_between()
+                .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                    s.border_color(pp.accent).bg(pp.accent_soft)
+                })
+                .on_drop(move |paths: &ExternalPaths, _win, cx| {
+                    let list = paths.paths().to_vec();
+                    if !list.is_empty() {
+                        send_cmd(
+                            cx,
+                            MeshCommand::BeamPaths {
+                                peer_id: pid_drop.clone(),
+                                paths: list,
+                                is_clipboard: false,
+                            },
+                        );
+                        notify(
+                            cx,
+                            Tone::Ok,
+                            format!("Beaming dropped folder/files to {pname_drop}…"),
+                        );
+                    }
+                })
                 .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _win, cx| {
                     let mx = f32::from(ev.position.x);
                     let my = f32::from(ev.position.y);

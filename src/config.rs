@@ -58,6 +58,37 @@ impl MicShareMode {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BeamDest {
+    #[default]
+    Desktop,
+    Downloads,
+}
+
+impl BeamDest {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Downloads => "downloads",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "downloads" => Self::Downloads,
+            _ => Self::Desktop,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Downloads => "Downloads\\WinGlide",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GlowAccent {
     #[default]
@@ -164,6 +195,9 @@ fn default_theme() -> String {
 fn default_mic_target() -> String {
     "auto".into()
 }
+fn default_mic_source() -> String {
+    "default".into()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -205,10 +239,20 @@ pub struct AppConfig {
     pub natural_scroll: bool,
     #[serde(default)]
     pub mic_share_mode: MicShareMode,
+    #[serde(default = "default_mic_source")]
+    pub mic_input_source: String,
     #[serde(default = "default_true")]
     pub allow_remote_mic: bool,
     #[serde(default = "default_mic_target")]
     pub mic_output_target: String,
+    #[serde(default = "default_true")]
+    pub auto_default_remote_mic: bool,
+    #[serde(default)]
+    pub beam_dest: BeamDest,
+    #[serde(default = "default_true")]
+    pub edge_folder_drag: bool,
+    #[serde(default = "default_true")]
+    pub sync_clipboard_files: bool,
     #[serde(default = "default_true")]
     pub auto_direct_link: bool,
     #[serde(default = "default_true")]
@@ -243,8 +287,13 @@ impl Default for AppConfig {
             scroll_speed: 1.0,
             natural_scroll: false,
             mic_share_mode: MicShareMode::Off,
+            mic_input_source: "default".into(),
             allow_remote_mic: true,
             mic_output_target: "auto".into(),
+            auto_default_remote_mic: true,
+            beam_dest: BeamDest::Desktop,
+            edge_folder_drag: true,
+            sync_clipboard_files: true,
             auto_direct_link: true,
             ble_discovery: true,
             theme: "system".into(),
@@ -286,6 +335,9 @@ impl AppConfig {
         self.scroll_speed = self.scroll_speed.clamp(0.25, 3.0);
         if self.mic_output_target.trim().is_empty() {
             self.mic_output_target = "auto".into();
+        }
+        if self.mic_input_source.trim().is_empty() {
+            self.mic_input_source = "default".into();
         }
         if self.peers.len() > MAX_PEERS {
             self.peers.truncate(MAX_PEERS);
@@ -422,6 +474,42 @@ pub fn settings_file_path() -> PathBuf {
     data_dir().join("settings.json")
 }
 
+pub fn resolve_beam_destination_dir(dest: BeamDest) -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(data_dir);
+    match dest {
+        BeamDest::Desktop => {
+            let d = home.join("Desktop");
+            if d.is_dir() {
+                d
+            } else {
+                home.join("Downloads").join("WinGlide")
+            }
+        }
+        BeamDest::Downloads => home.join("Downloads").join("WinGlide"),
+    }
+}
+
+#[cfg(windows)]
+pub fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    if path.exists() {
+        let arg = format!("/select,{}", path.display());
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .creation_flags(0x0800_0000)
+            .spawn();
+    } else if let Some(parent) = path.parent() {
+        open_folder(parent);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reveal_in_explorer(_path: &Path) {}
+
 /// Detect the primary private LAN IPv4 address via a non-transmitting UDP route lookup.
 pub fn primary_lan_ipv4() -> String {
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
@@ -460,10 +548,6 @@ pub fn firewall_powershell_command(port: u16) -> String {
     format!(
         "New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Direct UDP & Discovery' -Direction Inbound -Profile Private -Action Allow -Protocol UDP -LocalPort {port},{fast_udp}"
     )
-}
-
-pub fn virtual_cable_powershell_command() -> &'static str {
-    "winget install --id VB-Audio.Cable --exact --accept-package-agreements --accept-source-agreements"
 }
 
 #[cfg(windows)]

@@ -4,12 +4,14 @@
 //! 3. Crossing & Input (Edge Resistance, Trigger Key, Drag/Fullscreen Guards, Clipboard, Glow)
 //! 4. Network & System (Identity, Port, Startup, Theme, Windows Firewall Helper, Live Log)
 
+use crate::audio_bridge::{open_sound_control_panel_recording, provision_named_control_panel_mic};
 use crate::config::{
-    self, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle, firewall_powershell_command,
-    trigger_vk_label, virtual_cable_powershell_command,
+    self, BeamDest, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle,
+    firewall_powershell_command, reveal_in_explorer, trigger_vk_label,
 };
 use crate::direct_radio::BleNearbySighting;
 use crate::edge::Side;
+use crate::file_beam::{format_bytes, spawn_pick_folder_dialog};
 use crate::mesh::MeshCommand;
 use crate::ui::*;
 use crate::{AppState, Page, app, close_main_window, go, go_back, go_forward, notify, send_cmd, set_theme, update_cfg};
@@ -186,6 +188,24 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
             })
             .when(st.snap.mic_rx_active, |d| {
                 d.child(pill(&pp, Tone::Info, "Remote Mic Live", true))
+            })
+            .when_some(st.snap.active_beam.as_ref(), |d, bm| {
+                let pct = if bm.total_bytes > 0 {
+                    ((bm.done_bytes as f64 / bm.total_bytes as f64) * 100.0).round() as u32
+                } else {
+                    100
+                };
+                d.child(pill(
+                    &pp,
+                    Tone::Accent,
+                    format!(
+                        "{} {} · {}%",
+                        if bm.sending { "Beaming" } else { "Receiving" },
+                        bm.title,
+                        pct.min(100)
+                    ),
+                    true,
+                ))
             }),
     );
 
@@ -613,6 +633,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
     );
 
     let desk_map = crate::canvas::spatial_layout_card(p, &snap, cx);
+    let drop_hub = folder_drop_hub_card(p, &snap);
     let peers_section = paired_laptops_section(p, &snap);
 
     div()
@@ -622,8 +643,318 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
         .child(header)
         .child(status_banner)
         .child(desk_map)
+        .child(drop_hub)
         .child(peers_section)
         .into_any_element()
+}
+
+fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
+    let pp = *p;
+    let default_peer_name = snap
+        .config
+        .peers
+        .iter()
+        .find(|pr| {
+            snap.peer_status
+                .get(&pr.id)
+                .is_some_and(|s| s.connected_out)
+        })
+        .or_else(|| snap.config.peers.first())
+        .map(|pr| pr.display_name().to_string())
+        .unwrap_or_else(|| "paired laptop".into());
+    let default_peer_id = snap
+        .config
+        .peers
+        .iter()
+        .find(|pr| {
+            snap.peer_status
+                .get(&pr.id)
+                .is_some_and(|s| s.connected_out)
+        })
+        .or_else(|| snap.config.peers.first())
+        .map(|pr| pr.id.clone())
+        .unwrap_or_default();
+    let pid_drop = default_peer_id.clone();
+    let pname_drop = default_peer_name.clone();
+    let pid_pick = default_peer_id.clone();
+    let edge_drag_on = snap.config.edge_folder_drag;
+    let cur_dest = snap.config.beam_dest.as_str();
+
+    let drop_zone = div()
+        .id("folder-drop-zone")
+        .mx(px(18.))
+        .mt(px(14.))
+        .mb(px(10.))
+        .p(px(16.))
+        .rounded(px(10.))
+        .bg(p.code)
+        .border_2()
+        .border_color(p.line2)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .drag_over::<ExternalPaths>(move |s, _, _, _| {
+            s.border_color(pp.accent).bg(pp.accent_soft)
+        })
+        .on_drop(move |paths: &ExternalPaths, _win, cx| {
+            let list = paths.paths().to_vec();
+            if !list.is_empty() {
+                send_cmd(
+                    cx,
+                    MeshCommand::BeamPaths {
+                        peer_id: pid_drop.clone(),
+                        paths: list,
+                        is_clipboard: false,
+                    },
+                );
+                notify(
+                    cx,
+                    Tone::Ok,
+                    format!("Beaming dropped folder/files to {pname_drop}…"),
+                );
+            }
+        })
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .size(px(38.))
+                        .rounded(px(9.))
+                        .bg(p.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("folder-up", 18., p.accent_text)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .child(format!(
+                                    "Drop any Folder or Files here — or drag straight to a screen edge (-> {default_peer_name})"
+                                )),
+                        )
+                        .child(muted(
+                            p,
+                            "Zero third-party tools: streams nested folders encrypted, saves to Desktop/Downloads, arms Ctrl+V & triggers a Windows notification",
+                        )),
+                ),
+        )
+        .child(
+            button(
+                "btn-pick-folder-hub",
+                p,
+                Kind::Secondary,
+                false,
+                Some("folder"),
+                Some("Send Folder…"),
+            )
+            .on_click(move |_, _, cx| {
+                let cmd_tx = cx.global::<crate::MeshGlobal>().0.cmd_tx.clone();
+                let target_pid = pid_pick.clone();
+                spawn_pick_folder_dialog(move |folder| {
+                    let _ = cmd_tx.send(MeshCommand::BeamPaths {
+                        peer_id: target_pid,
+                        paths: vec![folder],
+                        is_clipboard: false,
+                    });
+                });
+            }),
+        );
+
+    let recent_rows: Vec<AnyElement> = snap
+        .recent_transfers
+        .iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, item)| {
+            let path_open = item.primary_path.clone();
+            let dir_badge = if item.sent_by_me {
+                format!("Sent -> {}", item.peer_name)
+            } else {
+                format!("From {}", item.peer_name)
+            };
+            div()
+                .px(px(18.))
+                .py(px(9.))
+                .border_t_1()
+                .border_color(pp.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon(
+                            if item.is_folder { "folder" } else { "file" },
+                            15.,
+                            pp.accent_text,
+                        ))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(13.))
+                                .child(item.title.clone()),
+                        )
+                        .child(pill(
+                            &pp,
+                            if item.sent_by_me { Tone::Neutral } else { Tone::Ok },
+                            dir_badge,
+                            !item.sent_by_me,
+                        ))
+                        .child(chip(
+                            &pp,
+                            format!(
+                                "{} file{} · {}",
+                                item.file_count,
+                                if item.file_count == 1 { "" } else { "s" },
+                                format_bytes(item.total_bytes)
+                            ),
+                        )),
+                )
+                .child(
+                    button(
+                        sid(format!("btn-open-rx-{i}")),
+                        &pp,
+                        Kind::Secondary,
+                        true,
+                        Some("external-link"),
+                        Some("Open in Explorer"),
+                    )
+                    .on_click(move |_, _, _| reveal_in_explorer(&path_open)),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    cardbox(p)
+        .child(
+            div()
+                .px(px(18.))
+                .pt(px(15.))
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(h2(p, "Seamless Folder & File Drop (Desktop-to-Desktop)"))
+                        .child(muted(
+                            p,
+                            "Drag folders to a screen edge, drop onto any laptop tile/card, or Ctrl+C -> glide -> Ctrl+V",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(seg(
+                            "beam-dest-seg",
+                            p,
+                            &[("desktop", "Save to Desktop"), ("downloads", "Downloads\\WinGlide")],
+                            cur_dest,
+                            Rc::new(|v, cx| {
+                                let d = BeamDest::from_str_lossy(&v);
+                                update_cfg(cx, move |c| c.beam_dest = d);
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(muted(p, "Edge Portal"))
+                                .child(switch("sw-edge-drop", p, edge_drag_on).on_click(
+                                    move |_, _, cx| {
+                                        update_cfg(cx, move |c| c.edge_folder_drag = !edge_drag_on);
+                                    },
+                                )),
+                        ),
+                ),
+        )
+        .child(drop_zone)
+        .when_some(snap.active_beam.as_ref(), |d, bm| {
+            let frac = if bm.total_bytes > 0 {
+                (bm.done_bytes as f32 / bm.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            d.child(
+                div()
+                    .mx(px(18.))
+                    .mb(px(12.))
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(p.surface2)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .text_size(px(12.5))
+                            .child(format!(
+                                "{} '{}' ({} files)",
+                                if bm.sending {
+                                    format!("Beaming to {}", bm.peer_name)
+                                } else {
+                                    format!("Receiving from {}", bm.peer_name)
+                                },
+                                bm.title,
+                                bm.file_count
+                            ))
+                            .child(format!(
+                                "{} / {}",
+                                format_bytes(bm.done_bytes),
+                                format_bytes(bm.total_bytes)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(p.code)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .rounded_full()
+                                    .bg(p.accent),
+                            ),
+                    ),
+            )
+        })
+        .children(recent_rows)
 }
 
 fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
@@ -657,6 +988,9 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
             let pid_allow = peer.id.clone();
             let pid_rm = peer.id.clone();
             let pid_jump = peer.id.clone();
+            let pid_beam_drop = peer.id.clone();
+            let pname_beam_drop = peer.display_name().to_string();
+            let pid_beam_btn = peer.id.clone();
             let send_on = peer.send_enabled;
             let allow_on = peer.allow_drive;
             let cur_side = peer.side.map(|s| s.as_str()).unwrap_or("off");
@@ -677,6 +1011,28 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
             };
 
             cardbox(&pp)
+                .id(sid(format!("peer-card-{pid}")))
+                .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                    s.border_color(pp.accent).bg(pp.accent_soft)
+                })
+                .on_drop(move |paths: &ExternalPaths, _win, cx| {
+                    let list = paths.paths().to_vec();
+                    if !list.is_empty() {
+                        send_cmd(
+                            cx,
+                            MeshCommand::BeamPaths {
+                                peer_id: pid_beam_drop.clone(),
+                                paths: list,
+                                is_clipboard: false,
+                            },
+                        );
+                        notify(
+                            cx,
+                            Tone::Ok,
+                            format!("Beaming dropped folder/files to {pname_beam_drop}…"),
+                        );
+                    }
+                })
                 .child(
                     div()
                         .px(px(18.))
@@ -754,6 +1110,30 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.))
+                                .when(st.connected_out, |d| {
+                                    d.child(
+                                        button(
+                                            sid(format!("beam-folder-{pid}")),
+                                            &pp,
+                                            Kind::Secondary,
+                                            true,
+                                            Some("folder-up"),
+                                            Some("Send Folder…"),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let cmd_tx =
+                                                cx.global::<crate::MeshGlobal>().0.cmd_tx.clone();
+                                            let target = pid_beam_btn.clone();
+                                            spawn_pick_folder_dialog(move |folder| {
+                                                let _ = cmd_tx.send(MeshCommand::BeamPaths {
+                                                    peer_id: target,
+                                                    paths: vec![folder],
+                                                    is_clipboard: false,
+                                                });
+                                            });
+                                        }),
+                                    )
+                                })
                                 .when(st.connected_out && st.accepts_input, |d| {
                                     d.child(
                                         button(
@@ -1347,13 +1727,55 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let nat_on = cfg.natural_scroll;
     let dpi_on = cfg.dpi_aware_pointer;
     let rx_mic_on = cfg.allow_remote_mic;
+    let auto_def_mic_on = cfg.auto_default_remote_mic;
     let mic_target_cur = if cfg.mic_output_target == "speakers" {
         "speakers"
     } else {
         "auto"
     };
     let detected_vcable = snap.audio_inventory.detected_virtual_cable.clone();
-    let vcable_cmd = virtual_cable_powershell_command().to_string();
+    let vmic_cap_id = snap.audio_inventory.virtual_mic_capture_id.clone();
+    let vmic_cap_name = snap.audio_inventory.virtual_mic_capture_name.clone();
+    let vmic_is_def = snap.audio_inventory.virtual_mic_is_default;
+    let remote_peer_for_mic = snap
+        .driven_by_peer
+        .as_ref()
+        .or(snap.driving_peer.as_ref())
+        .and_then(|id| snap.config.peers.iter().find(|pr| &pr.id == id))
+        .or_else(|| snap.config.peers.first())
+        .map(|pr| pr.display_name().to_string())
+        .unwrap_or_else(|| "Remote-PC".into());
+
+    // Build source microphone selector choices (`Windows Default` + up to 2 physical mics)
+    let mut src_mic_owned: Vec<(String, String)> = vec![(
+        "default".into(),
+        if snap.audio_inventory.default_mic_name.is_empty() {
+            "Windows Default Mic".into()
+        } else {
+            let short: String = snap.audio_inventory.default_mic_name.chars().take(24).collect();
+            format!("Default ({short})")
+        },
+    )];
+    for dev in snap
+        .audio_inventory
+        .input_devices
+        .iter()
+        .filter(|n| !crate::audio_bridge::is_virtual_cable_name(n))
+        .take(2)
+    {
+        let label: String = dev.chars().take(22).collect();
+        src_mic_owned.push((dev.clone(), label));
+    }
+    if cfg.mic_input_source != "default"
+        && !src_mic_owned.iter().any(|(k, _)| k == &cfg.mic_input_source)
+    {
+        let label: String = cfg.mic_input_source.chars().take(22).collect();
+        src_mic_owned.push((cfg.mic_input_source.clone(), label));
+    }
+    let src_mic_refs: Vec<(&str, &str)> = src_mic_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     let mic_level_pct = if snap.mic_tx_active {
         snap.mic_tx_level
@@ -1362,14 +1784,18 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     } else {
         0
     };
-    let mic_status_label = if snap.mic_tx_active {
-        format!("Streaming: {}", snap.mic_tx_device)
-    } else if snap.mic_rx_active {
-        format!("Receiving -> {}", snap.mic_rx_sink)
-    } else if let Some(vc) = &detected_vcable {
-        format!("Virtual Mic Ready: {vc}")
+    let cpl_status_label = if let Some(ref vname) = vmic_cap_name {
+        if vmic_is_def {
+            format!("Control Panel Recording Default: {vname}")
+        } else {
+            format!("Available in Control Panel (mmsys.cpl): {vname}")
+        }
+    } else if let Some(ref vc) = detected_vcable {
+        format!("Virtual Cable Ready: {vc}")
     } else {
-        "Idle · Enable Follow Cursor or Always Stream above".into()
+        format!(
+            "Click Setup below to add 'WinGlide Mic ({remote_peer_for_mic})' to Control Panel -> Sound -> Recording"
+        )
     };
 
     div()
@@ -1482,22 +1908,50 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Receive Remote Laptop Microphone",
-                        Some("Play or route incoming 24 kHz voice when another paired laptop shares its mic to this PC"),
-                        switch("sw-rx-mic", p, rx_mic_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.allow_remote_mic = !rx_mic_on);
-                        }),
+                        "Source Microphone on This Laptop",
+                        Some("Select Windows Default Mic or lock WinGlide to a specific headset/USB microphone"),
+                        seg(
+                            "mic-src-select",
+                            p,
+                            &src_mic_refs,
+                            &cfg.mic_input_source,
+                            Rc::new(|v, cx| {
+                                update_cfg(cx, move |c| c.mic_input_source = v.clone());
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Receive Remote Laptop Microphone & Auto-Select Default",
+                        Some("Automatically sets the shared virtual mic as Windows' Default Microphone in Control Panel while receiving"),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(switch("sw-rx-mic", p, rx_mic_on).on_click(move |_, _, cx| {
+                                update_cfg(cx, move |c| c.allow_remote_mic = !rx_mic_on);
+                            }))
+                            .child(muted(p, "Auto-Default"))
+                            .child(switch("sw-auto-def-mic", p, auto_def_mic_on).on_click(
+                                move |_, _, cx| {
+                                    update_cfg(cx, move |c| {
+                                        c.auto_default_remote_mic = !auto_def_mic_on
+                                    });
+                                },
+                            )),
                     )
                     .into_any_element(),
                     field(
                         p,
                         "Incoming Mic Audio Routing",
-                        Some("Auto feeds VB-Audio Virtual Cable (so Zoom, Teams & Discord see it as a real mic) or falls back to speakers"),
+                        Some("Auto feeds the Control Panel Virtual Mic (Zoom, Teams, Discord & Voicebar) or falls back to speakers"),
                         seg(
                             "mic-out-target",
                             p,
                             &[
-                                ("auto", "Auto (Virtual Mic / Speakers)"),
+                                ("auto", "Auto (Control Panel Mic)"),
                                 ("speakers", "Speakers Only"),
                             ],
                             mic_target_cur,
@@ -1509,16 +1963,17 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Live Voice Level & Virtual Mic Cable Setup",
-                        Some(&mic_status_label),
+                        "Windows Control Panel Shared Mic (mmsys.cpl)",
+                        Some(&cpl_status_label),
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .w(px(116.))
+                                    .w(px(76.))
                                     .h(px(8.))
                                     .rounded_full()
                                     .bg(p.code)
@@ -1528,34 +1983,77 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                                     .child(
                                         div()
                                             .h_full()
-                                            .w(px((mic_level_pct as f32 * 1.14).clamp(0.0, 114.0)))
+                                            .w(px((mic_level_pct as f32 * 0.74).clamp(0.0, 74.0)))
                                             .rounded_full()
                                             .bg(p.green),
                                     ),
                             )
-                            .child(if detected_vcable.is_some() {
-                                pill(p, Tone::Ok, "Virtual Cable Ready", true).into_any_element()
-                            } else {
+                            .when_some(vmic_cap_id.clone(), |d, ep_id| {
+                                if vmic_is_def {
+                                    d.child(pill(p, Tone::Ok, "Default Mic", true))
+                                } else {
+                                    d.child(
+                                        button(
+                                            "btn-set-def-mic",
+                                            p,
+                                            Kind::Secondary,
+                                            true,
+                                            Some("check"),
+                                            Some("Set Default Mic"),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            send_cmd(
+                                                cx,
+                                                MeshCommand::SetWindowsDefaultMic(ep_id.clone()),
+                                            );
+                                            notify(
+                                                cx,
+                                                Tone::Ok,
+                                                "Set shared virtual mic as Windows Default Microphone",
+                                            );
+                                        }),
+                                    )
+                                }
+                            })
+                            .child({
+                                let peer_nm = remote_peer_for_mic.clone();
                                 button(
-                                    "btn-copy-vcable",
+                                    "btn-name-cpl-mic",
                                     p,
                                     Kind::Secondary,
                                     true,
-                                    Some("terminal"),
-                                    Some("Copy Virtual Mic Install"),
+                                    Some("mic"),
+                                    Some(if vmic_cap_name.is_some() {
+                                        "Rename for Peer"
+                                    } else {
+                                        "Setup Control Panel Mic"
+                                    }),
                                 )
                                 .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        vcable_cmd.clone(),
-                                    ));
-                                    notify(
-                                        cx,
-                                        Tone::Ok,
-                                        "Copied winget VB-Audio Virtual Cable install command",
-                                    );
+                                    match provision_named_control_panel_mic(&peer_nm) {
+                                        Ok(lbl) => {
+                                            send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                                            notify(
+                                                cx,
+                                                Tone::Ok,
+                                                format!("Configuring '{lbl}' in Sound Control Panel…"),
+                                            );
+                                        }
+                                        Err(e) => notify(cx, Tone::Err, e),
+                                    }
                                 })
-                                .into_any_element()
-                            }),
+                            })
+                            .child(
+                                button(
+                                    "btn-open-mmsys",
+                                    p,
+                                    Kind::Ghost,
+                                    true,
+                                    Some("external-link"),
+                                    Some("Control Panel"),
+                                )
+                                .on_click(|_, _, _| open_sound_control_panel_recording()),
+                            ),
                     )
                     .into_any_element(),
                 ],

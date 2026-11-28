@@ -139,9 +139,9 @@ def build_cover(overview_shot: Image.Image) -> Image.Image:
     f_sub = load_font("Inter-400.ttf", 23)
     f_pill = load_font("Inter-600.ttf", 20)
 
-    headline = "One keyboard, mouse & mic for 3 PCs"
-    sub1 = "BLE proximity + Wi-Fi Direct P2P + sub-ms AC_VO UDP fast-lane."
-    sub2 = "Multi-monitor DPI sync · 24 kHz live mic · 100% Rust + GPUI."
+    headline = "Keyboard, mouse, mic & folders for 3 PCs"
+    sub1 = "BLE + Wi-Fi Direct P2P + sub-ms UDP · Desktop-to-Desktop folder drop."
+    sub2 = "Control Panel named shared mic · Multi-monitor DPI · 100% Rust + GPUI."
 
     draw.text((left_x + 156, 186), "winglide", font=f_brand, fill=(248, 250, 252, 255))
     draw.text((left_x + 2, 372), headline, font=f_h1, fill=(248, 250, 252, 255))
@@ -161,8 +161,8 @@ def build_cover(overview_shot: Image.Image) -> Image.Image:
     # Feature pills in 3 crisp rows (100% supported Inter glyphs — zero tofu boxes, subtle border like tez/voicebar)
     pill_rows = [
         ["BLE + Wi-Fi Direct P2P", "Sub-ms AC_VO UDP Fast-Lane"],
+        ["Seamless Folder & Edge Drop", "Control Panel Named Shared Mic"],
         ["3-Laptop Mesh · Multi-Monitor", "High-DPI Mouse & Screen Sync"],
-        ["24 kHz Live Mic Sharing", "4-Way Drag & Drop Layout"],
     ]
     py = 572
     for row in pill_rows:

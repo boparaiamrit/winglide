@@ -936,18 +936,19 @@ pub fn start_win32_capture_thread(
 #[cfg(windows)]
 pub fn style_click_through_popups() {
     use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId,
-        HWND_TOPMOST, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWCP_ROUND: u32 = 2;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const WS_POPUP_VISIBLE: isize = (0x8000_0000u32 | 0x1000_0000u32) as isize;
 
@@ -963,13 +964,27 @@ pub fn style_click_through_popups() {
                 if (ex & WS_EX_TOOLWINDOW) == 0 {
                     return 1;
                 }
+                let mut rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let _ = GetWindowRect(hwnd, &mut rc);
+                let is_drop_portal =
+                    (rc.right - rc.left - 316).abs() <= 8 && (rc.bottom - rc.top - 92).abs() <= 8;
+
                 SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP_VISIBLE);
-                let new_ex = ex
-                    | WS_EX_LAYERED
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW;
+                let new_ex = if is_drop_portal {
+                    // Interactive OLE IDropTarget portal: topmost + non-activating, NOT click-through!
+                    (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+                } else {
+                    ex | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST
+                        | WS_EX_TOOLWINDOW
+                };
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
 
                 let no_border = DWMWA_COLOR_NONE;
@@ -979,11 +994,15 @@ pub fn style_click_through_popups() {
                     &no_border as *const u32 as *const c_void,
                     4,
                 );
-                let no_round = DWMWCP_DONOTROUND;
+                let corner = if is_drop_portal {
+                    DWMWCP_ROUND
+                } else {
+                    DWMWCP_DONOTROUND
+                };
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &no_round as *const u32 as *const c_void,
+                    &corner as *const u32 as *const c_void,
                     4,
                 );
                 SetWindowPos(

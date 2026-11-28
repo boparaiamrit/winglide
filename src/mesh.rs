@@ -21,6 +21,10 @@ use crate::edge::{
     EdgeEngine, EdgeOutcome, EdgeZoneConfig, MonitorRect, Side, active_edge_monitor,
     landing_position,
 };
+use crate::file_beam::{
+    self, BEAM_CHUNK_BYTES, BeamReceiverHub, CompletedTransferView, MAX_BEAM_TOTAL_BYTES,
+    MAX_CLIPBOARD_FILES_BYTES, ManifestItem, TransferProgressView,
+};
 use crate::protocol::{
     DiscoveryBeacon, MAX_CLIPBOARD_FRAME, PairWireMsg, WireMsg, read_encrypted_msg,
     read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
@@ -72,6 +76,16 @@ pub struct ActiveGlow {
     pub flash: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct EdgeDropPortal {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub side: Side,
+    pub monitor: MonitorRect,
+    pub cursor_pos: (i32, i32),
+    pub dest_label: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PairSessionView {
     pub pin: String,
@@ -107,6 +121,9 @@ pub struct MeshSnapshot {
     pub wfd_radio_active: bool,
     pub wfd_ssid: String,
     pub fast_udp_port: u16,
+    pub edge_drop_portal: Option<EdgeDropPortal>,
+    pub active_beam: Option<TransferProgressView>,
+    pub recent_transfers: VecDeque<CompletedTransferView>,
     pub logs: VecDeque<String>,
 }
 
@@ -137,6 +154,14 @@ pub enum MeshCommand {
     BringInputHome,
     SetPaused(bool),
     WakePeer(String),
+    BeamPaths {
+        peer_id: String,
+        paths: Vec<PathBuf>,
+        is_clipboard: bool,
+    },
+    SetBeamDestOverride(Option<PathBuf>),
+    RefreshAudioInventory,
+    SetWindowsDefaultMic(String),
     Shutdown,
 }
 
@@ -235,6 +260,14 @@ enum InternalEvent {
         src: SocketAddr,
         data: Vec<u8>,
     },
+    ClipboardFilesCaptured {
+        peer_id: String,
+        hash: u64,
+        paths: Vec<PathBuf>,
+    },
+    BeamTxProgress(TransferProgressView),
+    BeamTxCompleted(CompletedTransferView),
+    BeamTxFailed(String),
 }
 
 struct SharedCore {
@@ -258,6 +291,8 @@ struct SharedCore {
     frac_x: f32,
     frac_y: f32,
     last_clipboard_hash_by_peer: BTreeMap<String, u64>,
+    last_hdrop_hash_by_peer: BTreeMap<String, u64>,
+    beam_dest_override: Option<PathBuf>,
     glow: Option<(Side, MonitorRect, f32, bool, Instant)>,
     pair_notice: Option<(bool, String, Instant)>,
     logs: VecDeque<String>,
@@ -357,6 +392,8 @@ pub fn start_mesh(
         frac_x: 0.0,
         frac_y: 0.0,
         last_clipboard_hash_by_peer: BTreeMap::new(),
+        last_hdrop_hash_by_peer: BTreeMap::new(),
+        beam_dest_override: None,
         glow: None,
         pair_notice: None,
         logs: VecDeque::new(),
@@ -1551,7 +1588,15 @@ fn run_coordinator_loop(
     let mut last_fast_probe = Instant::now() - Duration::from_secs(2);
 
     let mut mic_tx: Option<MicCaptureStream> = None;
+    let mut active_mic_source = String::new();
     let mut mic_rx: Option<(MicPlayoutStream, String, Instant)> = None;
+    let mut saved_physical_mic_id: Option<String> = None;
+    let mut auto_switched_mic = false;
+    let mut beam_rx_hub = BeamReceiverHub::default();
+    let mut beam_id_counter: u64 = 1;
+    let mut active_beam: Option<TransferProgressView> = None;
+    let mut recent_transfers: VecDeque<CompletedTransferView> = VecDeque::new();
+    let mut edge_drop_portal: Option<EdgeDropPortal> = None;
     let mut zones_dirty = true;
     let mut fullscreen_cache = (false, Instant::now() - Duration::from_secs(5));
     let mut local_dpi_cache = (driver.cursor_dpi(), Instant::now());
@@ -1756,6 +1801,7 @@ fn run_coordinator_loop(
                         &capture_ctl,
                         &clipboard_worker,
                         &ev_tx,
+                        enable_live_io,
                     );
                 }
                 MeshCommand::BringInputHome => {
@@ -1782,6 +1828,66 @@ fn run_coordinator_loop(
                         shared.lock().unwrap().log("Sent Wake-on-LAN magic packet");
                     }
                 }
+                MeshCommand::SetBeamDestOverride(dir) => {
+                    shared.lock().unwrap().beam_dest_override = dir;
+                }
+                MeshCommand::RefreshAudioInventory => {
+                    let tx_inv = ev_tx.clone();
+                    thread::spawn(move || {
+                        let inv = audio_bridge::probe_audio_inventory();
+                        let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
+                    });
+                }
+                MeshCommand::SetWindowsDefaultMic(ep_id) => {
+                    let tx_inv = ev_tx.clone();
+                    thread::spawn(move || {
+                        let _ = audio_bridge::set_windows_default_microphone(&ep_id);
+                        let inv = audio_bridge::probe_audio_inventory();
+                        let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
+                    });
+                }
+                MeshCommand::BeamPaths {
+                    peer_id,
+                    paths,
+                    is_clipboard,
+                } => {
+                    let (target_tx, peer_name, my_name) = {
+                        let st = shared.lock().unwrap();
+                        let resolved_pid = if peer_id.is_empty() {
+                            pick_shortcut_peer(&st).unwrap_or_default()
+                        } else {
+                            peer_id
+                        };
+                        let tx_opt = st.out_links.get(&resolved_pid).map(|l| l.tx.clone());
+                        let pname = st
+                            .config
+                            .peers
+                            .iter()
+                            .find(|p| p.id == resolved_pid)
+                            .map(|p| p.display_name().to_string())
+                            .unwrap_or_else(|| "Remote Laptop".into());
+                        (tx_opt, pname, st.config.machine_name.clone())
+                    };
+                    if let Some(out_tx) = target_tx {
+                        let tid = beam_id_counter;
+                        beam_id_counter = beam_id_counter.wrapping_add(1);
+                        let tx_ev = ev_tx.clone();
+                        spawn_beam_sender(
+                            tid,
+                            peer_name,
+                            my_name,
+                            paths,
+                            is_clipboard,
+                            out_tx,
+                            tx_ev,
+                        );
+                    } else if !is_clipboard {
+                        shared
+                            .lock()
+                            .unwrap()
+                            .log("Cannot beam folder: target laptop is offline");
+                    }
+                }
             }
         }
 
@@ -1794,6 +1900,61 @@ fn run_coordinator_loop(
                 InternalEvent::AudioInventoryReady(inv) => {
                     audio_inventory = inv;
                     dirty = true;
+                }
+                InternalEvent::BeamTxProgress(prog) => {
+                    active_beam = Some(prog);
+                    dirty = true;
+                }
+                InternalEvent::BeamTxCompleted(done) => {
+                    active_beam = None;
+                    shared.lock().unwrap().log(format!(
+                        "Beamed '{}' ({} file{}, {}) to {}",
+                        done.title,
+                        done.file_count,
+                        if done.file_count == 1 { "" } else { "s" },
+                        file_beam::format_bytes(done.total_bytes),
+                        done.peer_name
+                    ));
+                    recent_transfers.push_front(done);
+                    while recent_transfers.len() > 8 {
+                        recent_transfers.pop_back();
+                    }
+                    dirty = true;
+                }
+                InternalEvent::BeamTxFailed(err) => {
+                    active_beam = None;
+                    shared.lock().unwrap().log(format!("Folder beam failed: {err}"));
+                    dirty = true;
+                }
+                InternalEvent::ClipboardFilesCaptured {
+                    peer_id,
+                    hash,
+                    paths,
+                } => {
+                    let (out_tx, peer_name, my_name) = {
+                        let mut st = shared.lock().unwrap();
+                        let prev = st.last_hdrop_hash_by_peer.get(&peer_id).copied();
+                        if prev == Some(hash) {
+                            (None, String::new(), String::new())
+                        } else {
+                            st.last_hdrop_hash_by_peer.insert(peer_id.clone(), hash);
+                            let tx_opt = st.out_links.get(&peer_id).map(|l| l.tx.clone());
+                            let pname = st
+                                .config
+                                .peers
+                                .iter()
+                                .find(|p| p.id == peer_id)
+                                .map(|p| p.display_name().to_string())
+                                .unwrap_or_else(|| "Remote Laptop".into());
+                            (tx_opt, pname, st.config.machine_name.clone())
+                        }
+                    };
+                    if let Some(tx) = out_tx {
+                        let tid = beam_id_counter;
+                        beam_id_counter = beam_id_counter.wrapping_add(1);
+                        let tx_ev = ev_tx.clone();
+                        spawn_beam_sender(tid, peer_name, my_name, paths, true, tx, tx_ev);
+                    }
                 }
                 InternalEvent::LocalMicFrame(samples) => {
                     let st = shared.lock().unwrap();
@@ -2418,6 +2579,7 @@ fn run_coordinator_loop(
                                                 &capture_ctl,
                                                 &clipboard_worker,
                                                 &ev_tx,
+                                                enable_live_io,
                                             );
                                         }
                                     }
@@ -2465,64 +2627,161 @@ fn run_coordinator_loop(
                         InternalEvent::InLinkDown { peer_id } => {
                             dirty = true;
                             st.in_links.remove(&peer_id);
+                            beam_rx_hub.cancel_peer(&peer_id);
                             if st.driven_by.as_ref().is_some_and(|(id, _)| id == &peer_id) {
                                 end_driven(&mut st, &driver, false);
                                 st.log("Remote controller disconnected — released input");
                             }
                         }
                         InternalEvent::InLinkMsg { peer_id, msg } => {
-                            if let WireMsg::DirectLinkOffer {
-                                udp_port,
-                                candidates,
-                                wfd_ssid: peer_wfd_ssid,
-                            } = msg
-                            {
-                                sync_udp_sessions(&st, &mut udp_sessions);
-                                let fallback_host = st
-                                    .config
-                                    .peers
-                                    .iter()
-                                    .find(|p| p.id == peer_id)
-                                    .map(|p| p.host.clone())
-                                    .unwrap_or_default();
-                                if enable_live_io
-                                    && st.config.auto_direct_link
-                                    && !peer_wfd_ssid.is_empty()
-                                {
-                                    let _ = wfd_assoc_tx.send(peer_wfd_ssid);
-                                }
-                                if let Some(sess) = udp_sessions.get_mut(&peer_id) {
-                                    sess.update_candidates(udp_port, &candidates, &fallback_host);
-                                    if st.config.auto_direct_link
-                                        && let Some(ref sock) = fast_udp
+                            match msg {
+                                WireMsg::DirectLinkOffer {
+                                    udp_port,
+                                    candidates,
+                                    wfd_ssid: peer_wfd_ssid,
+                                } => {
+                                    sync_udp_sessions(&st, &mut udp_sessions);
+                                    let fallback_host = st
+                                        .config
+                                        .peers
+                                        .iter()
+                                        .find(|p| p.id == peer_id)
+                                        .map(|p| p.host.clone())
+                                        .unwrap_or_default();
+                                    if enable_live_io
+                                        && st.config.auto_direct_link
+                                        && !peer_wfd_ssid.is_empty()
                                     {
-                                        send_session_probes(
-                                            sock,
-                                            sess,
-                                            qpc_origin.elapsed().as_micros() as u64,
-                                            &mut fast_pkt_scratch,
+                                        let _ = wfd_assoc_tx.send(peer_wfd_ssid);
+                                    }
+                                    if let Some(sess) = udp_sessions.get_mut(&peer_id) {
+                                        sess.update_candidates(
+                                            udp_port,
+                                            &candidates,
+                                            &fallback_host,
                                         );
+                                        if st.config.auto_direct_link
+                                            && let Some(ref sock) = fast_udp
+                                        {
+                                            send_session_probes(
+                                                sock,
+                                                sess,
+                                                qpc_origin.elapsed().as_micros() as u64,
+                                                &mut fast_pkt_scratch,
+                                            );
+                                        }
                                     }
                                 }
-                            } else {
-                                let was_driven = st.driven_by.clone();
-                                handle_inbound_peer_msg(
-                                    &mut st,
-                                    &peer_id,
-                                    msg,
-                                    &driver,
-                                    &cached_monitors,
-                                    local_dpi_cache.0,
-                                    &mut driven_edge,
-                                    &mut highest_in_seq,
-                                    &mut last_ack_sent,
-                                    &clipboard_worker,
-                                    &ev_tx,
-                                    &mut mic_rx,
-                                    enable_live_io,
-                                );
-                                if st.driven_by != was_driven {
+                                WireMsg::BeamStart {
+                                    transfer_id,
+                                    from_name,
+                                    title,
+                                    file_count,
+                                    total_bytes,
+                                    is_folder,
+                                    is_clipboard,
+                                } => {
+                                    let dest_dir = st
+                                        .beam_dest_override
+                                        .clone()
+                                        .unwrap_or_else(|| {
+                                            config::resolve_beam_destination_dir(st.config.beam_dest)
+                                        });
+                                    if let Ok(prog) = beam_rx_hub.start_receive(
+                                        &peer_id,
+                                        transfer_id,
+                                        from_name,
+                                        title,
+                                        file_count,
+                                        total_bytes,
+                                        is_folder,
+                                        is_clipboard,
+                                        &dest_dir,
+                                    ) {
+                                        active_beam = Some(prog);
+                                        dirty = true;
+                                    }
+                                }
+                                WireMsg::BeamDir {
+                                    transfer_id,
+                                    rel_path,
+                                } => {
+                                    beam_rx_hub.make_dir(&peer_id, transfer_id, &rel_path);
+                                }
+                                WireMsg::BeamChunk {
+                                    transfer_id,
+                                    rel_path,
+                                    data,
+                                } => {
+                                    if let Some(prog) = beam_rx_hub.write_chunk(
+                                        &peer_id,
+                                        transfer_id,
+                                        &rel_path,
+                                        &data,
+                                    ) {
+                                        active_beam = Some(prog);
+                                        dirty = true;
+                                    }
+                                }
+                                WireMsg::BeamComplete { transfer_id } => {
+                                    active_beam = None;
+                                    if let Some((done, committed, is_cb)) =
+                                        beam_rx_hub.finish_receive(&peer_id, transfer_id)
+                                    {
+                                        if enable_live_io && !committed.is_empty() {
+                                            let _ = file_beam::write_clipboard_hdrop(&committed);
+                                        }
+                                        let kind_word = if done.is_folder { "folder" } else { "file" };
+                                        let summary = format!(
+                                            "Received {kind_word} '{}' ({} file{}, {}) from {}",
+                                            done.title,
+                                            done.file_count,
+                                            if done.file_count == 1 { "" } else { "s" },
+                                            file_beam::format_bytes(done.total_bytes),
+                                            done.peer_name
+                                        );
+                                        st.log(summary.clone());
+                                        if enable_live_io && !is_cb {
+                                            file_beam::show_windows_tray_notification(
+                                                "WinGlide · Folder & File Drop",
+                                                &format!(
+                                                    "{summary} — saved to {}",
+                                                    done.primary_path.display()
+                                                ),
+                                            );
+                                        }
+                                        recent_transfers.push_front(done);
+                                        while recent_transfers.len() > 8 {
+                                            recent_transfers.pop_back();
+                                        }
+                                        dirty = true;
+                                    }
+                                }
+                                WireMsg::BeamCancel { .. } => {
+                                    active_beam = None;
+                                    beam_rx_hub.cancel_peer(&peer_id);
                                     dirty = true;
+                                }
+                                other_msg => {
+                                    let was_driven = st.driven_by.clone();
+                                    handle_inbound_peer_msg(
+                                        &mut st,
+                                        &peer_id,
+                                        other_msg,
+                                        &driver,
+                                        &cached_monitors,
+                                        local_dpi_cache.0,
+                                        &mut driven_edge,
+                                        &mut highest_in_seq,
+                                        &mut last_ack_sent,
+                                        &clipboard_worker,
+                                        &ev_tx,
+                                        &mut mic_rx,
+                                        enable_live_io,
+                                    );
+                                    if st.driven_by != was_driven {
+                                        dirty = true;
+                                    }
                                 }
                             }
                         }
@@ -2631,8 +2890,25 @@ fn run_coordinator_loop(
                         }
 
                         let pos = driver.cursor_pos();
-                        let dragging_blocked = st.config.block_while_dragging
-                            && capture_ctl.held_buttons_mask.load(Ordering::Relaxed) != 0;
+                        let held_mask = capture_ctl.held_buttons_mask.load(Ordering::Relaxed);
+                        let dragging_blocked = st.config.block_while_dragging && held_mask != 0;
+
+                        // Seamless Screen-Edge Folder/File Drag Portal: if holding Left Mouse Button near
+                        // an active peer's outer screen wall, surface the non-activating OLE Drop Portal!
+                        if enable_live_io && st.config.edge_folder_drag && (held_mask & 1) != 0 {
+                            let next_portal = find_edge_drop_portal(&st, &cached_monitors, pos);
+                            let changed_p = edge_drop_portal
+                                .as_ref()
+                                .map(|p| (&p.peer_id, p.side))
+                                != next_portal.as_ref().map(|p| (&p.peer_id, p.side));
+                            if changed_p {
+                                edge_drop_portal = next_portal;
+                                dirty = true;
+                            }
+                        } else if edge_drop_portal.is_some() {
+                            edge_drop_portal = None;
+                            dirty = true;
+                        }
 
                         // Query foreground fullscreen window ONLY when cursor is near a monitor edge (cached 350 ms)
                         let near_any_edge = cached_monitors.iter().any(|m| {
@@ -2705,6 +2981,7 @@ fn run_coordinator_loop(
                                     &capture_ctl,
                                     &clipboard_worker,
                                     &ev_tx,
+                                    enable_live_io,
                                 );
                                 dirty = true;
                             }
@@ -2738,6 +3015,7 @@ fn run_coordinator_loop(
                                     &capture_ctl,
                                     &clipboard_worker,
                                     &ev_tx,
+                                    enable_live_io,
                                 );
                             }
                         }
@@ -2757,6 +3035,7 @@ fn run_coordinator_loop(
                                         &capture_ctl,
                                         &clipboard_worker,
                                         &ev_tx,
+                                        enable_live_io,
                                     );
                                 }
                             } else if st.driving_peer.is_some() {
@@ -2785,6 +3064,10 @@ fn run_coordinator_loop(
                             }
                         }
                         CapturedEvent::MouseButton { button, down } => {
+                            if !down && edge_drop_portal.is_some() {
+                                edge_drop_portal = None;
+                                dirty = true;
+                            }
                             if let Some(peer_id) = st.driving_peer.clone() {
                                 st.seq_counter += 1;
                                 let seq = st.seq_counter;
@@ -2820,7 +3103,7 @@ fn run_coordinator_loop(
         }
 
         // 4. Manage Live Microphone Capture & Playout Streams + RawInput Idle Gate
-        let (want_mic_tx, has_active_peers, has_countdown) = {
+        let (want_mic_tx, desired_mic_src, auto_def_mic, has_active_peers, has_countdown) = {
             let st = shared.lock().unwrap();
             let active_peers = !st.out_links.is_empty() || st.driven_by.is_some();
             capture_ctl
@@ -2833,12 +3116,19 @@ fn run_coordinator_loop(
                     MicShareMode::FollowCursor => st.driving_peer.is_some(),
                     MicShareMode::AlwaysStream => !st.out_links.is_empty(),
                 };
-            (want_tx, active_peers, st.pair_host.is_some())
+            (
+                want_tx,
+                st.config.mic_input_source.clone(),
+                st.config.auto_default_remote_mic,
+                active_peers,
+                st.pair_host.is_some(),
+            )
         };
 
-        if want_mic_tx && mic_tx.is_none() {
+        if want_mic_tx && (mic_tx.is_none() || active_mic_source != desired_mic_src) {
+            mic_tx = None;
             let tx_mic = ev_tx.clone();
-            match MicCaptureStream::start("default", move |samples| {
+            match MicCaptureStream::start(&desired_mic_src, move |samples| {
                 let _ = tx_mic.send(InternalEvent::LocalMicFrame(samples));
             }) {
                 Ok(stream) => {
@@ -2846,6 +3136,7 @@ fn run_coordinator_loop(
                         "Sharing microphone ({}) at 24 kHz low-latency",
                         stream.device_name
                     ));
+                    active_mic_source = desired_mic_src;
                     mic_tx = Some(stream);
                     dirty = true;
                 }
@@ -2867,6 +3158,29 @@ fn run_coordinator_loop(
         {
             mic_rx = None;
             dirty = true;
+        }
+
+        // Auto-switch Windows Control Panel Default Mic while receiving remote mic (and restore after)
+        if enable_live_io && auto_def_mic {
+            if mic_rx.is_some() && !auto_switched_mic {
+                if let Some(ref vid) = audio_inventory.virtual_mic_capture_id {
+                    if !audio_inventory.virtual_mic_is_default {
+                        saved_physical_mic_id = audio_inventory.default_mic_id.clone();
+                        let vid_c = vid.clone();
+                        thread::spawn(move || {
+                            let _ = audio_bridge::set_windows_default_microphone(&vid_c);
+                        });
+                    }
+                    auto_switched_mic = true;
+                }
+            } else if mic_rx.is_none() && auto_switched_mic {
+                auto_switched_mic = false;
+                if let Some(prev_id) = saved_physical_mic_id.take() {
+                    thread::spawn(move || {
+                        let _ = audio_bridge::set_windows_default_microphone(&prev_id);
+                    });
+                }
+            }
         }
 
         // Periodic Multi-Path Continuity Fast-Lane Probes (every 1.4 s)
@@ -3054,6 +3368,9 @@ fn run_coordinator_loop(
                     snap.wfd_radio_active = wfd_radio_active;
                     snap.wfd_ssid = wfd_ssid.clone();
                     snap.fast_udp_port = fast_udp_port;
+                    snap.edge_drop_portal = edge_drop_portal.clone();
+                    snap.active_beam = active_beam.clone();
+                    snap.recent_transfers = recent_transfers.clone();
                     snap.logs = st.logs.clone();
                 }
             }
@@ -3167,6 +3484,7 @@ fn start_driving_peer(
     capture_ctl: &Arc<CaptureControl>,
     clipboard_worker: &ClipboardWorker,
     ev_tx: &Sender<InternalEvent>,
+    enable_live_io: bool,
 ) {
     if st.config.paused {
         return;
@@ -3192,6 +3510,7 @@ fn start_driving_peer(
 
     if st.config.clipboard_sync {
         let tx_cb = ev_tx.clone();
+        let pid_cb = peer_id.to_string();
         clipboard_worker.capture_async(peer_id.to_string(), move |pid, payload| {
             let _ = tx_cb.send(InternalEvent::ClipboardCaptured {
                 peer_id: pid,
@@ -3199,6 +3518,20 @@ fn start_driving_peer(
                 via_inbound: false,
             });
         });
+        if enable_live_io && st.config.sync_clipboard_files {
+            let tx_cf = ev_tx.clone();
+            thread::spawn(move || {
+                let paths = file_beam::read_clipboard_hdrop();
+                if !paths.is_empty() {
+                    let h = file_beam::hash_path_list(&paths);
+                    let _ = tx_cf.send(InternalEvent::ClipboardFilesCaptured {
+                        peer_id: pid_cb,
+                        hash: h,
+                        paths,
+                    });
+                }
+            });
+        }
     }
 
     st.driving_peer = Some(peer_id.to_string());
@@ -3206,6 +3539,191 @@ fn start_driving_peer(
     st.frac_x = 0.0;
     st.frac_y = 0.0;
     capture_ctl.set_redirecting(true);
+}
+
+fn find_edge_drop_portal(
+    st: &SharedCore,
+    monitors: &[MonitorRect],
+    pos: (i32, i32),
+) -> Option<EdgeDropPortal> {
+    use crate::edge::at_outer_edge_scoped;
+    for peer in &st.config.peers {
+        let Some(side) = peer.side else {
+            continue;
+        };
+        if !peer.send_enabled || !st.out_links.get(&peer.id).is_some_and(|l| l.accepts) {
+            continue;
+        }
+        for (idx, m) in monitors.iter().enumerate() {
+            if let Some(req_m) = peer.source_monitor
+                && req_m != idx
+            {
+                continue;
+            }
+            if pos.0 < m.x - 4 || pos.0 > m.right() + 4 || pos.1 < m.y - 4 || pos.1 > m.bottom() + 4 {
+                continue;
+            }
+            let (near, wall_probe) = match side {
+                Side::Left => ((pos.0 - m.x).abs() <= 56, (m.x, pos.1.clamp(m.y, m.bottom()))),
+                Side::Right => (
+                    (pos.0 - m.right()).abs() <= 56,
+                    (m.right(), pos.1.clamp(m.y, m.bottom())),
+                ),
+                Side::Top => ((pos.1 - m.y).abs() <= 56, (pos.0.clamp(m.x, m.right()), m.y)),
+                Side::Bottom => (
+                    (pos.1 - m.bottom()).abs() <= 56,
+                    (pos.0.clamp(m.x, m.right()), m.bottom()),
+                ),
+            };
+            if near && at_outer_edge_scoped(monitors, wall_probe, side, Some(idx)) {
+                return Some(EdgeDropPortal {
+                    peer_id: peer.id.clone(),
+                    peer_name: peer.display_name().to_string(),
+                    side,
+                    monitor: *m,
+                    cursor_pos: pos,
+                    dest_label: st.config.beam_dest.label().to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn spawn_beam_sender(
+    transfer_id: u64,
+    peer_name: String,
+    my_name: String,
+    paths: Vec<PathBuf>,
+    is_clipboard: bool,
+    out_tx: Sender<WireMsg>,
+    ev_tx: Sender<InternalEvent>,
+) {
+    thread::Builder::new()
+        .name("winglide-beam-tx".into())
+        .spawn(move || {
+            let max_b = if is_clipboard {
+                MAX_CLIPBOARD_FILES_BYTES
+            } else {
+                MAX_BEAM_TOTAL_BYTES
+            };
+            let manifest = match file_beam::collect_beam_manifest(&paths, max_b) {
+                Ok(m) => m,
+                Err(e) => {
+                    if !is_clipboard {
+                        let _ = ev_tx.send(InternalEvent::BeamTxFailed(e));
+                    }
+                    return;
+                }
+            };
+            if out_tx
+                .send(WireMsg::BeamStart {
+                    transfer_id,
+                    from_name: my_name,
+                    title: manifest.title.clone(),
+                    file_count: manifest.file_count,
+                    total_bytes: manifest.total_bytes,
+                    is_folder: manifest.is_folder,
+                    is_clipboard,
+                })
+                .is_err()
+            {
+                return;
+            }
+
+            let mut done_bytes: u64 = 0;
+            let mut last_prog = Instant::now() - Duration::from_millis(200);
+            let mut buf = vec![0u8; BEAM_CHUNK_BYTES];
+
+            for item in &manifest.items {
+                match item {
+                    ManifestItem::Dir { rel_path } => {
+                        if out_tx
+                            .send(WireMsg::BeamDir {
+                                transfer_id,
+                                rel_path: rel_path.clone(),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    ManifestItem::File {
+                        rel_path,
+                        abs_path,
+                        size,
+                    } => {
+                        let Ok(mut f) = std::fs::File::open(abs_path) else {
+                            let _ = out_tx.send(WireMsg::BeamCancel {
+                                transfer_id,
+                                reason: "File read error".into(),
+                            });
+                            let _ = ev_tx.send(InternalEvent::BeamTxFailed(format!(
+                                "Could not read {}",
+                                abs_path.display()
+                            )));
+                            return;
+                        };
+                        if *size == 0 {
+                            let _ = out_tx.send(WireMsg::BeamChunk {
+                                transfer_id,
+                                rel_path: rel_path.clone(),
+                                data: Vec::new(),
+                            });
+                            continue;
+                        }
+                        loop {
+                            let Ok(n) = f.read(&mut buf) else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            if out_tx
+                                .send(WireMsg::BeamChunk {
+                                    transfer_id,
+                                    rel_path: rel_path.clone(),
+                                    data: buf[..n].to_vec(),
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                            done_bytes = done_bytes.saturating_add(n as u64);
+                            if !is_clipboard && last_prog.elapsed() >= Duration::from_millis(90) {
+                                last_prog = Instant::now();
+                                let _ = ev_tx.send(InternalEvent::BeamTxProgress(
+                                    TransferProgressView {
+                                        transfer_id,
+                                        peer_name: peer_name.clone(),
+                                        title: manifest.title.clone(),
+                                        done_bytes,
+                                        total_bytes: manifest.total_bytes,
+                                        file_count: manifest.file_count,
+                                        sending: true,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = out_tx.send(WireMsg::BeamComplete { transfer_id });
+            if !is_clipboard {
+                let _ = ev_tx.send(InternalEvent::BeamTxCompleted(CompletedTransferView {
+                    transfer_id,
+                    peer_name,
+                    title: manifest.title,
+                    file_count: manifest.file_count,
+                    total_bytes: manifest.total_bytes,
+                    is_folder: manifest.is_folder,
+                    sent_by_me: true,
+                    primary_path: paths.first().cloned().unwrap_or_default(),
+                }));
+            }
+        })
+        .ok();
 }
 
 fn end_driving(st: &mut SharedCore, capture_ctl: &Arc<CaptureControl>) {
@@ -4084,6 +4602,98 @@ mod tests {
                 "Encrypted UDP fast-lane MouseMove did not move Laptop-B cursor (was {start_b:?} -> {landed_b:?} -> {cur:?})"
             );
             thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = a.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = b.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn seamless_folder_beam_streams_nested_directory_across_paired_laptops() {
+        let tmp = std::env::temp_dir().join(format!("winglide-fbeam-{}", crypto::generate_pair_id()));
+        let src_dir = tmp.join("src").join("Client-Deliverables");
+        let dst_dir = tmp.join("b-desktop");
+        std::fs::create_dir_all(src_dir.join("contracts")).unwrap();
+        std::fs::write(src_dir.join("overview.md"), b"# Q4 Plan\nShipped!").unwrap();
+        std::fs::write(src_dir.join("contracts").join("spec.bin"), vec![0x7Au8; 150_000]).unwrap();
+
+        let (a, _a_cap, _a_drv) = spawn_sim_laptop("Laptop-A", tmp.join("a.json"));
+        let (b, _b_cap, _b_drv) = spawn_sim_laptop("Laptop-B", tmp.join("b.json"));
+        let a_id = a.snapshot.read().unwrap().config.machine_id.clone();
+        let b_id = b.snapshot.read().unwrap().config.machine_id.clone();
+
+        pair_two(&b, &a);
+        pair_two(&a, &b);
+        b.cmd_tx
+            .send(MeshCommand::SetBeamDestOverride(Some(dst_dir.clone())))
+            .unwrap();
+
+        // Wait until bidirectional links (`a -> b` and `b -> a`) are active
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let ab = a
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&b_id)
+                .is_some_and(|s| s.connected_out);
+            let ba = b
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&a_id)
+                .is_some_and(|s| s.connected_in || s.connected_out);
+            if ab && ba {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Links did not come up for folder beam");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Drop `Client-Deliverables` folder on Laptop-A targeting Laptop-B!
+        a.cmd_tx
+            .send(MeshCommand::BeamPaths {
+                peer_id: b_id.clone(),
+                paths: vec![src_dir.clone()],
+                is_clipboard: false,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let got = b
+                .snapshot
+                .read()
+                .unwrap()
+                .recent_transfers
+                .front()
+                .cloned();
+            if let Some(rx) = got {
+                assert_eq!(rx.title, "Client-Deliverables");
+                assert_eq!(rx.file_count, 2);
+                assert!(rx.is_folder);
+                assert_eq!(
+                    std::fs::read(dst_dir.join("Client-Deliverables").join("overview.md")).unwrap(),
+                    b"# Q4 Plan\nShipped!"
+                );
+                assert_eq!(
+                    std::fs::read(
+                        dst_dir
+                            .join("Client-Deliverables")
+                            .join("contracts")
+                            .join("spec.bin")
+                    )
+                    .unwrap()
+                    .len(),
+                    150_000
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "Folder beam did not complete on Laptop-B");
+            thread::sleep(Duration::from_millis(25));
         }
 
         let _ = a.cmd_tx.send(MeshCommand::Shutdown);

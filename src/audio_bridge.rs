@@ -19,6 +19,8 @@ pub const FRAME_SAMPLES: usize = 480;
 
 const VIRTUAL_CABLE_KEYWORDS: &[&str] = &[
     "cable input",
+    "cable output",
+    "winglide mic",
     "vb-audio",
     "voicemeeter",
     "virtual audio",
@@ -27,10 +29,24 @@ const VIRTUAL_CABLE_KEYWORDS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, Default)]
+pub struct CaptureEndpointInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_virtual_cable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct AudioInventory {
     pub input_devices: Vec<String>,
     pub output_devices: Vec<String>,
     pub detected_virtual_cable: Option<String>,
+    pub capture_endpoints: Vec<CaptureEndpointInfo>,
+    pub default_mic_id: Option<String>,
+    pub default_mic_name: String,
+    pub virtual_mic_capture_id: Option<String>,
+    pub virtual_mic_capture_name: Option<String>,
+    pub virtual_mic_is_default: bool,
 }
 
 pub fn probe_audio_inventory() -> AudioInventory {
@@ -47,11 +63,15 @@ pub fn probe_audio_inventory() -> AudioInventory {
         .iter()
         .find(|name| is_virtual_cable_name(name))
         .cloned();
-    AudioInventory {
+
+    let mut inv = AudioInventory {
         input_devices,
         output_devices,
         detected_virtual_cable,
-    }
+        ..Default::default()
+    };
+    populate_windows_capture_endpoints(&mut inv);
+    inv
 }
 
 pub fn is_virtual_cable_name(name: &str) -> bool {
@@ -439,6 +459,321 @@ impl MicPlayoutStream {
             self.rx_level_pct.store(lvl, Ordering::Relaxed);
         }
     }
+}
+
+// =========================================================================
+// Windows Control Panel (`mmsys.cpl`) Endpoint Discovery, Default Mic
+// Switcher (`CPolicyConfigClient` COM), & Named Shared Mic Provisioning
+// =========================================================================
+
+#[cfg(windows)]
+fn populate_windows_capture_endpoints(inv: &mut AudioInventory) {
+    use windows::Win32::Media::Audio::{
+        IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    };
+
+    let mut default_id = String::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+            && let Ok(def_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
+            && let Ok(pwstr) = def_dev.GetId()
+        {
+            default_id = pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+        }
+    }
+
+    let endpoints = read_active_mmdevice_captures_from_registry(&default_id);
+    for ep in &endpoints {
+        if ep.is_default {
+            inv.default_mic_id = Some(ep.id.clone());
+            inv.default_mic_name = ep.name.clone();
+        }
+        if ep.is_virtual_cable && inv.virtual_mic_capture_id.is_none() {
+            inv.virtual_mic_capture_id = Some(ep.id.clone());
+            inv.virtual_mic_capture_name = Some(ep.name.clone());
+            inv.virtual_mic_is_default = ep.is_default;
+        }
+    }
+    if inv.default_mic_name.is_empty()
+        && let Some(first) = inv.input_devices.first()
+    {
+        inv.default_mic_name = first.clone();
+    }
+    inv.capture_endpoints = endpoints;
+}
+
+#[cfg(not(windows))]
+fn populate_windows_capture_endpoints(_inv: &mut AudioInventory) {}
+
+#[cfg(windows)]
+fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureEndpointInfo> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey, RegEnumKeyExW,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn query_sz(hkey: HKEY, val_name: &str) -> Option<String> {
+        unsafe {
+            let vn = wide_nul(val_name);
+            let mut ty: u32 = 0;
+            let mut cb: u32 = 0;
+            if RegQueryValueExW(hkey, vn.as_ptr(), std::ptr::null(), &mut ty, std::ptr::null_mut(), &mut cb) != 0
+                || ty != REG_SZ
+                || !(2..=1024).contains(&cb)
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; (cb as usize) / 2 + 1];
+            if RegQueryValueExW(
+                hkey,
+                vn.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb,
+            ) != 0
+            {
+                return None;
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+    }
+
+    let mut out = Vec::new();
+    let base_path = wide_nul(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture");
+    unsafe {
+        let mut root_key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, base_path.as_ptr(), 0, KEY_READ, &mut root_key) != 0 {
+            return out;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 96];
+            let mut sub_len = sub_buf.len() as u32;
+            let rc = RegEnumKeyExW(
+                root_key,
+                idx,
+                sub_buf.as_mut_ptr(),
+                &mut sub_len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let guid_str = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+            let mut ep_key: HKEY = std::ptr::null_mut();
+            let sub_w = wide_nul(&guid_str);
+            if RegOpenKeyExW(root_key, sub_w.as_ptr(), 0, KEY_READ, &mut ep_key) == 0 {
+                let mut state: u32 = 0;
+                let mut st_ty: u32 = 0;
+                let mut st_cb = std::mem::size_of::<u32>() as u32;
+                let st_name = wide_nul("DeviceState");
+                let ok_state = RegQueryValueExW(
+                    ep_key,
+                    st_name.as_ptr(),
+                    std::ptr::null(),
+                    &mut st_ty,
+                    &mut state as *mut u32 as *mut u8,
+                    &mut st_cb,
+                ) == 0
+                    && st_ty == REG_DWORD
+                    && state == 1;
+
+                if ok_state {
+                    let mut prop_key: HKEY = std::ptr::null_mut();
+                    let prop_w = wide_nul("Properties");
+                    if RegOpenKeyExW(ep_key, prop_w.as_ptr(), 0, KEY_READ, &mut prop_key) == 0 {
+                        let desc = query_sz(prop_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},2")
+                            .unwrap_or_else(|| "Microphone".into());
+                        let iface = query_sz(prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6")
+                            .unwrap_or_default();
+                        RegCloseKey(prop_key);
+
+                        let full_name = if iface.is_empty() || desc.contains(&iface) {
+                            desc.clone()
+                        } else {
+                            format!("{desc} ({iface})")
+                        };
+                        let full_id = format!("{{0.0.1.00000000}}.{guid_str}");
+                        let is_default = !default_id.is_empty()
+                            && full_id.eq_ignore_ascii_case(default_id);
+                        let is_virtual_cable = is_virtual_cable_name(&full_name);
+                        out.push(CaptureEndpointInfo {
+                            id: full_id,
+                            name: full_name,
+                            is_default,
+                            is_virtual_cable,
+                        });
+                    }
+                }
+                RegCloseKey(ep_key);
+            }
+        }
+        RegCloseKey(root_key);
+    }
+    out
+}
+
+/// Switch Windows' Default Recording & Communications Microphone in `mmsys.cpl` with ZERO admin prompt
+/// via COM `CPolicyConfigClient` (`IPolicyConfig::SetDefaultEndpoint`).
+#[cfg(windows)]
+pub fn set_windows_default_microphone(endpoint_id: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
+
+    #[repr(C)]
+    struct IPolicyConfigVtbl {
+        query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+        add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_mix_format: usize,
+        get_device_format: usize,
+        reset_device_format: usize,
+        set_device_format: usize,
+        get_processing_period: usize,
+        set_processing_period: usize,
+        get_share_mode: usize,
+        set_share_mode: usize,
+        get_property_value: usize,
+        set_property_value: usize,
+        set_default_endpoint: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
+    }
+
+    const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    const IID_POLICY_CONFIG_WIN10: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+    const IID_POLICY_CONFIG_VISTA: GUID = GUID::from_u128(0x568b9108_44bf_40b4_9006_86afe5b5a620);
+
+    if endpoint_id.trim().is_empty() {
+        return Err("Empty microphone endpoint ID".into());
+    }
+    let wide_id: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let unk: IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)
+            .map_err(|e| format!("PolicyConfig unavailable: {e}"))?;
+
+        let mut raw_ifc: *mut c_void = std::ptr::null_mut();
+        let query = (**((unk.as_raw()) as *const *const IPolicyConfigVtbl)).query_interface;
+        let mut hr = query(unk.as_raw(), &IID_POLICY_CONFIG_WIN10, &mut raw_ifc);
+        if hr.is_err() || raw_ifc.is_null() {
+            hr = query(unk.as_raw(), &IID_POLICY_CONFIG_VISTA, &mut raw_ifc);
+        }
+        if hr.is_err() || raw_ifc.is_null() {
+            return Err("Could not bind IPolicyConfig interface".into());
+        }
+
+        let vtbl = &**(raw_ifc as *const *const IPolicyConfigVtbl);
+        for role in [0i32, 1i32, 2i32] {
+            let _ = (vtbl.set_default_endpoint)(raw_ifc, PCWSTR(wide_id.as_ptr()), role);
+        }
+        (vtbl.release)(raw_ifc);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_default_microphone(_endpoint_id: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Open Windows Sound Control Panel (`mmsys.cpl`) directly to the **Recording** tab!
+#[cfg(windows)]
+pub fn open_sound_control_panel_recording() {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new("control.exe")
+        .arg("mmsys.cpl,,1")
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_sound_control_panel_recording() {}
+
+/// Provision & dynamically label the shared virtual microphone in Windows Control Panel (`mmsys.cpl`)
+/// as `"WinGlide Mic (<PeerComputerName>)"` (installs WHQL-signed VB-Audio Cable if missing, updates
+/// `PKEY_Device_DeviceDesc` so Control Panel & Zoom/Teams show the remote laptop's name, and opens `mmsys.cpl`).
+#[cfg(windows)]
+pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let clean_peer: String = remote_computer_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        .take(28)
+        .collect();
+    let label = if clean_peer.trim().is_empty() {
+        "WinGlide Shared Mic".to_string()
+    } else {
+        format!("WinGlide Mic ({})", clean_peer.trim())
+    };
+
+    let ps_script = format!(
+        concat!(
+            "$ErrorActionPreference = 'Continue'; ",
+            "$capRoot = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture'; ",
+            "$found = Get-ChildItem $capRoot | Where-Object {{ ",
+            "$p = Join-Path $_.PSPath 'Properties'; ",
+            "$s = (Get-ItemProperty -Path $_.PSPath -Name DeviceState -ErrorAction SilentlyContinue).DeviceState; ",
+            "$n1 = (Get-ItemProperty -Path $p -Name '{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6' -ErrorAction SilentlyContinue).\"{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6\"; ",
+            "$n2 = (Get-ItemProperty -Path $p -Name '{{a45c254e-df1c-4efd-8020-67d146a850e0}},2' -ErrorAction SilentlyContinue).\"{{a45c254e-df1c-4efd-8020-67d146a850e0}},2\"; ",
+            "($s -eq 1) -and (($n1 -match 'VB-Audio|Virtual Cable|VoiceMeeter') -or ($n2 -match 'CABLE Output|WinGlide Mic')) ",
+            "}} | Select-Object -First 1; ",
+            "if (-not $found) {{ winget install --id VB-Audio.Cable --exact --accept-package-agreements --accept-source-agreements; Start-Sleep -Seconds 3; ",
+            "$found = Get-ChildItem $capRoot | Where-Object {{ $p = Join-Path $_.PSPath 'Properties'; ",
+            "$n1 = (Get-ItemProperty -Path $p -Name '{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6' -ErrorAction SilentlyContinue).\"{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6\"; ",
+            "$n1 -match 'VB-Audio|Virtual Cable' }} | Select-Object -First 1 }}; ",
+            "if ($found) {{ ",
+            "$sub = $found.PSChildName + '\\Properties'; ",
+            "$regKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\' + $sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership); ",
+            "if ($regKey) {{ $acl = $regKey.GetAccessControl(); $admin = [System.Security.Principal.NTAccount]'Administrators'; $acl.SetOwner($admin); $regKey.SetAccessControl($acl); $regKey.Close() }}; ",
+            "$regKey2 = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\' + $sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor [System.Security.AccessControl.RegistryRights]::ReadKey); ",
+            "if ($regKey2) {{ $acl2 = $regKey2.GetAccessControl(); $rule = New-Object System.Security.AccessControl.RegistryAccessRule('Administrators','FullControl','Allow'); $acl2.SetAccessRule($rule); $regKey2.SetAccessControl($acl2); $regKey2.Close() }}; ",
+            "Set-ItemProperty -Path (Join-Path $found.PSPath 'Properties') -Name '{{a45c254e-df1c-4efd-8020-67d146a850e0}},2' -Value '{label}'; ",
+            "Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue ",
+            "}}; ",
+            "Start-Process control.exe -ArgumentList 'mmsys.cpl,,1'"
+        ),
+        label = label
+    );
+
+    let script_path = std::env::temp_dir().join("winglide-provision-mic.ps1");
+    std::fs::write(&script_path, ps_script).map_err(|e| format!("Failed to write setup script: {e}"))?;
+
+    let launch_cmd = format!(
+        "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{}\"'",
+        script_path.display()
+    );
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &launch_cmd])
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("Failed to launch Control Panel mic setup: {e}"))?;
+
+    Ok(label)
+}
+
+#[cfg(not(windows))]
+pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<String, String> {
+    Ok(format!("WinGlide Mic ({remote_computer_name})"))
 }
 
 #[cfg(test)]

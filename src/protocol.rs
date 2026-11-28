@@ -18,6 +18,7 @@ const BIN_KEY: u8 = 0xB2;
 const BIN_MOUSE_BTN: u8 = 0xB3;
 const BIN_MOUSE_WHEEL: u8 = 0xB4;
 const BIN_AUDIO_PCM: u8 = 0xB5;
+const BIN_BEAM_CHUNK: u8 = 0xB6;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -229,6 +230,34 @@ pub enum WireMsg {
         #[serde(default)]
         height: u32,
     },
+    /// Seamless cross-laptop Folder & Multi-File Beam protocol (chunked + atomic staging).
+    BeamStart {
+        transfer_id: u64,
+        from_name: String,
+        title: String,
+        file_count: u32,
+        total_bytes: u64,
+        #[serde(default)]
+        is_folder: bool,
+        #[serde(default)]
+        is_clipboard: bool,
+    },
+    BeamDir {
+        transfer_id: u64,
+        rel_path: String,
+    },
+    BeamChunk {
+        transfer_id: u64,
+        rel_path: String,
+        data: Vec<u8>,
+    },
+    BeamComplete {
+        transfer_id: u64,
+    },
+    BeamCancel {
+        transfer_id: u64,
+        reason: String,
+    },
     Ping {
         probe_id: u64,
         sent_us: u64,
@@ -302,6 +331,23 @@ pub fn encode_wire_payload(msg: &WireMsg, out: &mut Vec<u8>) -> Result<(), Strin
             }
             Ok(())
         }
+        WireMsg::BeamChunk {
+            transfer_id,
+            rel_path,
+            data,
+        } => {
+            let pb = rel_path.as_bytes();
+            if pb.len() > u16::MAX as usize {
+                return Err("Beam relative path too long".into());
+            }
+            out.reserve(11 + pb.len() + data.len());
+            out.push(BIN_BEAM_CHUNK);
+            out.extend_from_slice(&transfer_id.to_le_bytes());
+            out.extend_from_slice(&(pb.len() as u16).to_le_bytes());
+            out.extend_from_slice(pb);
+            out.extend_from_slice(data);
+            Ok(())
+        }
         _ => serde_json::to_writer(out, msg).map_err(|e| format!("Serialize error: {e}")),
     }
 }
@@ -349,6 +395,22 @@ pub fn decode_wire_payload(plain: &[u8]) -> Result<WireMsg, String> {
             Ok(WireMsg::AudioFrame {
                 sample_rate,
                 samples,
+            })
+        }
+        BIN_BEAM_CHUNK if plain.len() >= 11 => {
+            let transfer_id = u64::from_le_bytes(plain[1..9].try_into().unwrap());
+            let plen = u16::from_le_bytes(plain[9..11].try_into().unwrap()) as usize;
+            if plain.len() < 11 + plen {
+                return Err("Truncated BeamChunk path".into());
+            }
+            let rel_path = std::str::from_utf8(&plain[11..11 + plen])
+                .map_err(|_| "Invalid UTF-8 in BeamChunk path")?
+                .to_string();
+            let data = plain[11 + plen..].to_vec();
+            Ok(WireMsg::BeamChunk {
+                transfer_id,
+                rel_path,
+                data,
             })
         }
         _ => serde_json::from_slice(plain).map_err(|e| format!("Malformed wire JSON: {e}")),

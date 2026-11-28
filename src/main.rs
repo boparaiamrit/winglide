@@ -11,6 +11,7 @@ mod config;
 mod crypto;
 mod direct_radio;
 mod edge;
+mod file_beam;
 mod mesh;
 mod overlay;
 mod protocol;
@@ -72,7 +73,7 @@ pub struct AppState {
 }
 impl Global for AppState {}
 
-struct MeshGlobal(MeshHandle);
+pub struct MeshGlobal(pub MeshHandle);
 impl Global for MeshGlobal {}
 
 struct TrayGlobal(Option<Tray>);
@@ -383,6 +384,16 @@ fn start_ui_loop(cx: &mut App) {
                             send_cmd(cx, MeshCommand::SetPaused(next));
                         }
                         TrayAction::SendToPeer(pid) => send_cmd(cx, MeshCommand::SendInputTo(pid)),
+                        TrayAction::OpenLatestReceived => {
+                            if let Some(rx) = app(cx)
+                                .snap
+                                .recent_transfers
+                                .iter()
+                                .find(|t| !t.sent_by_me)
+                            {
+                                config::reveal_in_explorer(&rx.primary_path);
+                            }
+                        }
                         TrayAction::ToggleAutostart => toggle_autostart(cx),
                         TrayAction::OpenDataFolder => config::open_folder(&config::data_dir()),
                         TrayAction::Quit => {
@@ -406,8 +417,10 @@ fn start_ui_loop(cx: &mut App) {
                 };
                 if let Some(snap) = latest {
                     let glow = snap.active_glow.clone();
+                    let portal = snap.edge_drop_portal.clone();
                     let accent = snap.config.glow_accent;
                     overlay::sync_glow_overlay(cx, glow.as_ref(), accent);
+                    overlay::sync_drop_portal_overlay(cx, portal.as_ref());
                     overlay::tick_identify_displays(cx);
 
                     let mood = if snap.config.paused {
@@ -470,8 +483,20 @@ fn start_ui_loop(cx: &mut App) {
 
                     let paused = snap.config.paused;
                     let autostart = app(cx).autostart;
+                    let latest_rx_title = snap
+                        .recent_transfers
+                        .iter()
+                        .find(|t| !t.sent_by_me)
+                        .map(|t| t.title.clone());
                     if let Some(tray) = cx.global_mut::<TrayGlobal>().0.as_mut() {
-                        tray.sync(mood, &tip, paused, autostart, &peer_menu_rows);
+                        tray.sync(
+                            mood,
+                            &tip,
+                            paused,
+                            autostart,
+                            latest_rx_title.as_deref(),
+                            &peer_menu_rows,
+                        );
                     }
 
                     let changed = snap.revision != app(cx).last_seen_rev;
@@ -662,6 +687,13 @@ fn main() {
             handles: Vec::new(),
             hide_at: None,
         });
+        cx.set_global(overlay::DropPortalState {
+            handle: None,
+            geom: None,
+            peer_id: String::new(),
+            peer_name: String::new(),
+            dest_label: "Desktop".into(),
+        });
         cx.set_global(MeshGlobal(mesh));
         cx.set_global(TrayGlobal(tray));
         cx.set_global(MainWindow(None));
@@ -782,19 +814,39 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     }];
     s.logs.clear();
     s.audio_inventory = crate::audio_bridge::AudioInventory {
-        input_devices: vec!["Microphone Array (Realtek Audio)".into()],
+        input_devices: vec![
+            "Microphone Array (Realtek Audio)".into(),
+            "Headset Mic (Studio USB)".into(),
+        ],
         output_devices: vec![
             "CABLE Input (VB-Audio Virtual Cable)".into(),
             "Speakers (Realtek Audio)".into(),
         ],
         detected_virtual_cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
+        capture_endpoints: Vec::new(),
+        default_mic_id: Some("{0.0.1.00000000}.{demo-mic}".into()),
+        default_mic_name: "Microphone Array".into(),
+        virtual_mic_capture_id: Some("{0.0.1.00000000}.{demo-vmic}".into()),
+        virtual_mic_capture_name: Some("WinGlide Mic (Surface-Laptop-Left)".into()),
+        virtual_mic_is_default: true,
     };
+    s.recent_transfers
+        .push_back(crate::file_beam::CompletedTransferView {
+            transfer_id: 1,
+            peer_name: "Surface-Laptop-Left".into(),
+            title: "Q4-Design-Bundle".into(),
+            file_count: 14,
+            total_bytes: 18_450_000,
+            is_folder: true,
+            sent_by_me: false,
+            primary_path: std::path::PathBuf::from(r"C:\Users\Demo\Desktop\Q4-Design-Bundle"),
+        });
     s.mic_tx_active = true;
     s.mic_tx_device = "Microphone Array (Realtek Audio)".into();
     s.mic_tx_level = 64;
     s.logs.push_back("[14:20:01] BLE Proximity Radar + Wi-Fi Direct GO (DIRECT-WG-8A4F) online".into());
     s.logs.push_back("[14:20:02] Fast-lane upgraded -> Wi-Fi Direct P2P (0.31 ms to Surface-Laptop-Left)".into());
-    s.logs.push_back("[14:20:02] Fast-lane upgraded -> Direct UDP · AC_VO (0.42 ms to ThinkPad-X1-Right)".into());
-    s.logs.push_back("[14:20:04] Sharing 24 kHz mic -> CABLE Input (VB-Audio Virtual Cable)".into());
+    s.logs.push_back("[14:20:03] Control Panel default mic ready: WinGlide Mic (Surface-Laptop-Left)".into());
+    s.logs.push_back("[14:20:04] Received folder 'Q4-Design-Bundle' (14 files · 17.6 MB) -> Desktop".into());
     s.logs.push_back("[14:20:05] Full 3-laptop mesh verified: Left <-> Center <-> Right".into());
 }
