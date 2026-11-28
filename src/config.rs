@@ -209,6 +209,10 @@ pub struct AppConfig {
     pub allow_remote_mic: bool,
     #[serde(default = "default_mic_target")]
     pub mic_output_target: String,
+    #[serde(default = "default_true")]
+    pub auto_direct_link: bool,
+    #[serde(default = "default_true")]
+    pub ble_discovery: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -241,6 +245,8 @@ impl Default for AppConfig {
             mic_share_mode: MicShareMode::Off,
             allow_remote_mic: true,
             mic_output_target: "auto".into(),
+            auto_direct_link: true,
+            ble_discovery: true,
             theme: "system".into(),
             close_hint_seen: false,
             peers: Vec::new(),
@@ -450,8 +456,9 @@ pub const TRIGGER_VK_CHOICES: &[(u16, &str)] = &[
 ];
 
 pub fn firewall_powershell_command(port: u16) -> String {
+    let fast_udp = port.saturating_add(1);
     format!(
-        "New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Discovery' -Direction Inbound -Profile Private -Action Allow -Protocol UDP -LocalPort {port}"
+        "New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Direct UDP & Discovery' -Direction Inbound -Profile Private -Action Allow -Protocol UDP -LocalPort {port},{fast_udp}"
     )
 }
 

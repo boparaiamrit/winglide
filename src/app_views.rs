@@ -8,6 +8,7 @@ use crate::config::{
     self, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle, firewall_powershell_command,
     trigger_vk_label, virtual_cable_powershell_command,
 };
+use crate::direct_radio::BleNearbySighting;
 use crate::edge::Side;
 use crate::mesh::MeshCommand;
 use crate::ui::*;
@@ -251,10 +252,20 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
         ],
         _ => vec![
             item(
-                "About WinGlide v0.1.0",
+                concat!("About WinGlide v", env!("CARGO_PKG_VERSION")),
                 None,
                 false,
-                Rc::new(|_, cx| notify(cx, Tone::Info, "WinGlide v0.1.0 · Native Rust + GPUI Windows KVM")),
+                Rc::new(|_, cx| {
+                    notify(
+                        cx,
+                        Tone::Info,
+                        concat!(
+                            "WinGlide v",
+                            env!("CARGO_PKG_VERSION"),
+                            " · Pure Rust + GPUI Continuity KVM (BLE + Wi-Fi Direct + AC_VO UDP)"
+                        ),
+                    )
+                }),
             ),
             item(
                 "Emergency Rescue: Ctrl+Alt+Home",
@@ -419,7 +430,20 @@ fn icon_rail(p: &Pal, cx: &App) -> Div {
                         .text_size(px(11.5))
                         .text_color(p.text3)
                         .child(format!("{}:{}", st.snap.lan_ip, st.snap.bound_port)),
-                ),
+                )
+                .when(st.snap.ble_radio_active || st.snap.wfd_radio_active, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent_text)
+                            .child(match (st.snap.ble_radio_active, st.snap.wfd_radio_active) {
+                                (true, true) => "BLE + Wi-Fi Direct P2P",
+                                (false, true) => "Wi-Fi Direct P2P Ready",
+                                _ => "BLE Proximity Active",
+                            }),
+                    )
+                }),
         )
 }
 
@@ -708,6 +732,9 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                                         .child(peer.display_name().to_string()),
                                                 )
                                                 .child(pill(&pp, badge_tone, st.status_text.clone(), true))
+                                                .when(!st.transport_badge.is_empty(), |d| {
+                                                    d.child(pill(&pp, Tone::Info, st.transport_badge.clone(), false))
+                                                })
                                                 .when_some(st.rtt_ms, |d, ms| {
                                                     d.child(chip(&pp, format!("{ms:.1} ms")))
                                                 }),
@@ -1044,6 +1071,14 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
             let h = n.host.clone();
             let prt = n.port.to_string();
             let has_code = n.pair_id.is_some();
+            let radio_meta = if let Some(rssi) = n.rssi_dbm {
+                let prox = BleNearbySighting::proximity_label(rssi);
+                format!("{}:{} · BLE {rssi}dBm · {prox}", n.host, n.port)
+            } else if n.via_ble {
+                format!("{}:{} · BLE Proximity", n.host, n.port)
+            } else {
+                format!("{}:{} · LAN Beacon", n.host, n.port)
+            };
             div()
                 .id(sid(format!("nb-{i}")))
                 .cursor_pointer()
@@ -1061,6 +1096,8 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .gap(px(8.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex()
                         .flex_col()
                         .child(
@@ -1072,16 +1109,20 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         .child(
                             div()
                                 .font_family(MONO)
-                                .text_size(px(11.5))
+                                .text_size(px(11.))
                                 .text_color(pp.text3)
-                                .child(format!("{}:{}", n.host, n.port)),
+                                .child(radio_meta),
                         ),
                 )
-                .child(if has_code {
-                    pill(&pp, Tone::Accent, "Code Ready · Click to Select", true)
-                } else {
-                    pill(&pp, Tone::Neutral, "On LAN", false)
-                })
+                .child(
+                    div().flex_none().child(if has_code {
+                        pill(&pp, Tone::Accent, "Code Ready", true)
+                    } else if n.via_ble {
+                        pill(&pp, Tone::Info, "Nearby BLE", true)
+                    } else {
+                        pill(&pp, Tone::Neutral, "On LAN", false)
+                    }),
+                )
                 .on_click(move |_, _, cx| {
                     let s = cx.global_mut::<AppState>();
                     s.join_host = h.clone();
@@ -1102,7 +1143,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
         .child(h2(p, "2. Enter Another Laptop's Code"))
         .child(muted(
             p,
-            "Pick an auto-discovered Windows laptop on your Wi-Fi/Ethernet or type its IP, then enter its 6-digit code.",
+            "Click a laptop discovered via Bluetooth LE proximity or Wi-Fi/Ethernet, then enter its 6-digit code.",
         ))
         .when(!nearby_rows.is_empty(), |d| {
             d.child(
@@ -1110,7 +1151,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(muted(p, "Nearby Windows Laptops on LAN"))
+                    .child(muted(p, "Nearby Windows Laptops (BLE Proximity & LAN)"))
                     .children(nearby_rows),
             )
         })
@@ -1647,6 +1688,13 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
     let draft_name = app(cx).name_draft.clone();
     let fw_cmd = firewall_powershell_command(snap.bound_port);
     let fw_copy = fw_cmd.clone();
+    let direct_on = snap.config.auto_direct_link;
+    let ble_on = snap.config.ble_discovery;
+    let fast_port = if snap.fast_udp_port > 0 {
+        snap.fast_udp_port
+    } else {
+        snap.bound_port.saturating_add(1)
+    };
 
     let name_in = text_input(
         window,
@@ -1674,11 +1722,71 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(h1(p, "Network & Windows Integration"))
+                .child(h1(p, "Continuity Radios, Network & Windows Integration"))
                 .child(sub(
                     p,
-                    "Manage this laptop's display name, startup behavior, Windows Firewall rule, and activity log.",
+                    "Mac-style Bluetooth LE proximity discovery, concurrent Wi-Fi Direct P2P, and sub-ms AC_VO Direct UDP fast-lane.",
                 )),
+        )
+        .child(
+            cardbox(p).child(rows(
+                p,
+                vec![
+                    field(
+                        p,
+                        "Auto Direct Boost (Wi-Fi Direct P2P + AC_VO UDP Fast-Lane)",
+                        Some("Upgrades paired laptops to Windows' concurrent Wi-Fi Direct Virtual Adapter + DSCP EF voice-queue UDP (keeps internet active)"),
+                        switch("sw-direct-boost", p, direct_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.auto_direct_link = !direct_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Bluetooth LE Proximity Discovery & IP Auto-Heal",
+                        Some("Broadcasts & scans 23-byte BLE beacons with RSSI distance (-dBm) so nearby laptops pair & reconnect even under AP Isolation"),
+                        switch("sw-ble-disc", p, ble_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.ble_discovery = !ble_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Live Continuity Radio Status",
+                        Some("Multi-path probes every 1.4 s automatically lock onto the lowest-microsecond wireless or wired path"),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(pill(
+                                p,
+                                if snap.ble_radio_active { Tone::Ok } else { Tone::Neutral },
+                                if snap.ble_radio_active {
+                                    "BLE Radar Active"
+                                } else {
+                                    "BLE Standby"
+                                },
+                                snap.ble_radio_active,
+                            ))
+                            .child(pill(
+                                p,
+                                if snap.wfd_radio_active { Tone::Info } else { Tone::Neutral },
+                                if snap.wfd_radio_active && !snap.wfd_ssid.is_empty() {
+                                    format!("Wi-Fi Direct: {}", snap.wfd_ssid)
+                                } else if snap.wfd_radio_active {
+                                    "Wi-Fi Direct P2P".into()
+                                } else {
+                                    "WFD Standby".into()
+                                },
+                                snap.wfd_radio_active,
+                            ))
+                            .child(chip(p, format!("UDP Fast :{fast_port} · AC_VO"))),
+                    )
+                    .into_any_element(),
+                ],
+            )),
         )
         .child(
             cardbox(p).child(rows(

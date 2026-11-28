@@ -135,13 +135,13 @@ def build_cover(overview_shot: Image.Image) -> Image.Image:
     base.alpha_composite(icon, (left_x, 182))
 
     f_brand = load_font("Inter-700.ttf", 114)
-    f_h1 = load_font("Inter-600.ttf", 40)
-    f_sub = load_font("Inter-400.ttf", 24)
-    f_pill = load_font("Inter-600.ttf", 21)
+    f_h1 = load_font("Inter-600.ttf", 38)
+    f_sub = load_font("Inter-400.ttf", 23)
+    f_pill = load_font("Inter-600.ttf", 20)
 
-    headline = "One keyboard & mouse for 3 PCs"
-    sub1 = "Glide across screen edges and multi-monitor desktops over LAN."
-    sub2 = "Native Rust + GPUI Kit on Windows 10 & 11. Zero cloud, zero lag."
+    headline = "One keyboard, mouse & mic for 3 PCs"
+    sub1 = "BLE proximity + Wi-Fi Direct P2P + sub-ms AC_VO UDP fast-lane."
+    sub2 = "Multi-monitor DPI sync · 24 kHz live mic · 100% Rust + GPUI."
 
     draw.text((left_x + 156, 186), "winglide", font=f_brand, fill=(248, 250, 252, 255))
     draw.text((left_x + 2, 372), headline, font=f_h1, fill=(248, 250, 252, 255))
@@ -160,9 +160,9 @@ def build_cover(overview_shot: Image.Image) -> Image.Image:
 
     # Feature pills in 3 crisp rows (100% supported Inter glyphs — zero tofu boxes, subtle border like tez/voicebar)
     pill_rows = [
-        ["3-Laptop Mesh · Left · Center · Right", "Multi-Monitor · Mixed DPI"],
-        ["Sub-ms Binary Input · High-DPI Mouse", "24 kHz Live Mic Sharing"],
-        ["4-Way Drag & Drop Layout", "Single Portable Rust .exe"],
+        ["BLE + Wi-Fi Direct P2P", "Sub-ms AC_VO UDP Fast-Lane"],
+        ["3-Laptop Mesh · Multi-Monitor", "High-DPI Mouse & Screen Sync"],
+        ["24 kHz Live Mic Sharing", "4-Way Drag & Drop Layout"],
     ]
     py = 572
     for row in pill_rows:

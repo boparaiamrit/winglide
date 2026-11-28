@@ -184,6 +184,14 @@ pub enum WireMsg {
     MonitorsUpdate {
         monitors: Vec<MonitorRect>,
     },
+    /// Automatic Mac-style Continuity upgrade: exchanges UDP Fast-Lane port + Wi-Fi Direct / P2P candidate IPs.
+    DirectLinkOffer {
+        udp_port: u16,
+        #[serde(default)]
+        candidates: Vec<(String, String)>,
+        #[serde(default)]
+        wfd_ssid: String,
+    },
     Key {
         seq: u64,
         vk: u16,

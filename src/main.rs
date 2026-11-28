@@ -9,6 +9,7 @@ mod canvas;
 mod clipboard_sync;
 mod config;
 mod crypto;
+mod direct_radio;
 mod edge;
 mod mesh;
 mod overlay;
@@ -735,14 +736,19 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     };
     s.lan_ip = "192.168.1.15".into();
     s.bound_port = 24840;
+    s.fast_udp_port = 24841;
+    s.ble_radio_active = true;
+    s.wfd_radio_active = true;
+    s.wfd_ssid = "DIRECT-WG-8A4F".into();
     s.peer_status.insert(
         "peer-left-demo-0001".into(),
         PeerRuntimeStatus {
             connected_out: true,
             connected_in: true,
             accepts_input: true,
-            rtt_ms: Some(0.6),
+            rtt_ms: Some(0.3),
             status_text: "Connected · Ready".into(),
+            transport_badge: "Wi-Fi Direct P2P".into(),
             monitors: vec![MonitorRect::primary_fallback()],
         },
     );
@@ -752,8 +758,9 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             connected_out: true,
             connected_in: true,
             accepts_input: true,
-            rtt_ms: Some(0.8),
+            rtt_ms: Some(0.4),
             status_text: "Connected · Ready".into(),
+            transport_badge: "Direct UDP · AC_VO".into(),
             monitors: vec![MonitorRect::primary_fallback(), MonitorRect::primary_fallback()],
         },
     );
@@ -769,6 +776,9 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
         pair_id: Some("ready".into()),
         machine_id: None,
         last_seen_secs_ago: 1,
+        via_ble: true,
+        wfd_active: true,
+        rssi_dbm: Some(-44),
     }];
     s.logs.clear();
     s.audio_inventory = crate::audio_bridge::AudioInventory {
@@ -782,9 +792,9 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     s.mic_tx_active = true;
     s.mic_tx_device = "Microphone Array (Realtek Audio)".into();
     s.mic_tx_level = 64;
-    s.logs.push_back("[14:20:01] WinGlide listening on 192.168.1.15:24840 (Per-Monitor DPI v2 · Zero-Sleep)".into());
-    s.logs.push_back("[14:20:02] Connected to Surface-Laptop-Left (0.6 ms · Binary AEAD Fast-Path)".into());
-    s.logs.push_back("[14:20:02] Connected to ThinkPad-X1-Right (0.8 ms · 2 displays)".into());
+    s.logs.push_back("[14:20:01] BLE Proximity Radar + Wi-Fi Direct GO (DIRECT-WG-8A4F) online".into());
+    s.logs.push_back("[14:20:02] Fast-lane upgraded -> Wi-Fi Direct P2P (0.31 ms to Surface-Laptop-Left)".into());
+    s.logs.push_back("[14:20:02] Fast-lane upgraded -> Direct UDP · AC_VO (0.42 ms to ThinkPad-X1-Right)".into());
     s.logs.push_back("[14:20:04] Sharing 24 kHz mic -> CABLE Input (VB-Audio Virtual Cable)".into());
     s.logs.push_back("[14:20:05] Full 3-laptop mesh verified: Left <-> Center <-> Right".into());
 }

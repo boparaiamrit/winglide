@@ -1,8 +1,8 @@
 [package]
 name = "winglide"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Control up to three Windows laptops from one keyboard, mouse, and shared microphone across screen edges — native Rust + GPUI software KVM."
+description = "Control up to three Windows laptops from one keyboard, mouse, and shared microphone with BLE proximity, Wi-Fi Direct P2P, and sub-ms UDP fast-lane — native Rust + GPUI KVM."
 license = "MIT"
 authors = ["Amritpal Singh <boparaiamrit@gmail.com>"]
 repository = "https://github.com/boparaiamrit/winglide"
@@ -27,10 +27,24 @@ rand = "0.8"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Enumeration",
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking",
+    "Security_Credentials",
+    "Storage_Streams",
+] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_System_DataExchange",
     "Win32_System_Registry",
     "Win32_System_Threading",

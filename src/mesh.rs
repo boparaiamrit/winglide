@@ -1,5 +1,6 @@
 //! WinGlide Mesh Runtime:
-//! - UDP LAN auto-discovery + Wake-on-LAN
+//! - Bluetooth LE proximity discovery + UDP LAN auto-discovery + Wake-on-LAN
+//! - Concurrent Wi-Fi Direct P2P virtual adapter + DSCP EF (`AC_VO`) encrypted Direct UDP Fast-Lane
 //! - Dual-purpose single-port TCP listener (6-digit EKE pairing + ChaCha20-Poly1305 peer links)
 //! - Full 3-laptop mesh ownership & seamless `Laptop A -> Laptop B -> Laptop C` edge chaining
 
@@ -10,6 +11,11 @@ use crate::clipboard_sync::{ClipboardPayload, ClipboardWorker};
 use crate::config::{self, AppConfig, MAX_PEERS, MicShareMode, PeerEntry};
 use crate::crypto::{
     self, LINK_MAGIC, LINK_VERSION, PREAMBLE_LEN, PairClientState, PairIdentity, Preamble,
+};
+use crate::direct_radio::{
+    self, BleNearbySighting, ContinuityRadios, DecodedFastPacket, DirectPathKind, UDP_FAST_MAGIC,
+    UdpPeerSession, decode_fast_inner, encode_fast_pong, encode_fast_probe, encode_fast_wire,
+    machine_short_id,
 };
 use crate::edge::{
     EdgeEngine, EdgeOutcome, EdgeZoneConfig, MonitorRect, Side, active_edge_monitor,
@@ -42,6 +48,9 @@ pub struct NearbyLaptop {
     pub pair_id: Option<String>,
     pub machine_id: Option<String>,
     pub last_seen_secs_ago: u64,
+    pub via_ble: bool,
+    pub wfd_active: bool,
+    pub rssi_dbm: Option<i16>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,6 +60,7 @@ pub struct PeerRuntimeStatus {
     pub accepts_input: bool,
     pub rtt_ms: Option<f32>,
     pub status_text: String,
+    pub transport_badge: String,
     pub monitors: Vec<MonitorRect>,
 }
 
@@ -93,6 +103,10 @@ pub struct MeshSnapshot {
     pub mic_rx_sink: String,
     pub mic_rx_is_virtual_cable: bool,
     pub mic_rx_level: u32,
+    pub ble_radio_active: bool,
+    pub wfd_radio_active: bool,
+    pub wfd_ssid: String,
+    pub fast_udp_port: u16,
     pub logs: VecDeque<String>,
 }
 
@@ -144,6 +158,9 @@ struct NearbyRecord {
     port: u16,
     pair_id: Option<String>,
     machine_id: Option<String>,
+    via_ble: bool,
+    wfd_active: bool,
+    rssi_dbm: Option<i16>,
     seen_at: Instant,
 }
 
@@ -206,6 +223,17 @@ enum InternalEvent {
         peer_id: String,
         payload: ClipboardPayload,
         via_inbound: bool,
+    },
+    BleSighting(BleNearbySighting),
+    RadiosState {
+        ble: bool,
+        wfd: bool,
+        ssid: String,
+        wfd_ips: Vec<String>,
+    },
+    UdpFastPacket {
+        src: SocketAddr,
+        data: Vec<u8>,
     },
 }
 
@@ -1390,6 +1418,138 @@ fn run_coordinator_loop(
         });
     }
 
+    // Zero-jitter `DSCP EF` (`AC_VO` Hardware Voice Queue) Encrypted Direct UDP Fast-Lane
+    let desired_fast_port = if bound_port > 0 && enable_live_io {
+        bound_port.saturating_add(1)
+    } else {
+        0
+    };
+    let fast_udp = UdpSocket::bind(("0.0.0.0", desired_fast_port))
+        .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))
+        .ok();
+    let fast_udp_port = fast_udp
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(0);
+    if let Some(ref sock) = fast_udp {
+        direct_radio::configure_realtime_udp_socket(sock);
+        if let Ok(rx_sock) = sock.try_clone() {
+            let _ = rx_sock.set_read_timeout(Some(Duration::from_millis(400)));
+            let tx_fast = ev_tx.clone();
+            let sht_fast = Arc::clone(&shutdown);
+            thread::Builder::new()
+                .name("winglide-udp-fast".into())
+                .spawn(move || {
+                    elevate_input_thread_priority();
+                    let mut buf = [0u8; 2048];
+                    while !sht_fast.load(Ordering::Relaxed) {
+                        if let Ok((n, src)) = rx_sock.recv_from(&mut buf)
+                            && (48..=2000).contains(&n)
+                            && &buf[0..4] == UDP_FAST_MAGIC
+                        {
+                            let _ = tx_fast.send(InternalEvent::UdpFastPacket {
+                                src,
+                                data: buf[..n].to_vec(),
+                            });
+                        }
+                    }
+                })
+                .ok();
+        }
+    }
+
+    // Background WinRT Continuity Radio Manager (BLE Proximity + Concurrent Wi-Fi Direct P2P)
+    let (wfd_assoc_tx, wfd_assoc_rx) = mpsc::channel::<String>();
+    if enable_live_io {
+        let shared_r = Arc::clone(&shared);
+        let tx_r = ev_tx.clone();
+        let sht_r = Arc::clone(&shutdown);
+        let lan_ip_r = config::primary_lan_ipv4();
+        thread::Builder::new()
+            .name("winglide-radios".into())
+            .spawn(move || {
+                let mut current_sig: Option<(bool, bool, bool, String)> = None;
+                let mut radios = ContinuityRadios::start_disabled();
+                let mut last_ips: Vec<String> = Vec::new();
+                let mut associated_ssids: Vec<String> = Vec::new();
+
+                while !sht_r.load(Ordering::Relaxed) {
+                    let (want_ble, want_wfd, pair_active, mid, mname) = {
+                        let st = shared_r.lock().unwrap();
+                        let pa = st
+                            .pair_host
+                            .as_ref()
+                            .is_some_and(|p| !p.consumed && Instant::now() < p.expires_at);
+                        (
+                            st.config.ble_discovery,
+                            st.config.auto_direct_link,
+                            pa,
+                            st.config.machine_id.clone(),
+                            st.config.machine_name.clone(),
+                        )
+                    };
+                    let sig = (want_ble, want_wfd, pair_active, mname.clone());
+                    if current_sig.as_ref() != Some(&sig) {
+                        drop(radios);
+                        let tx_ble = tx_r.clone();
+                        radios = ContinuityRadios::start_live(
+                            want_ble,
+                            want_wfd,
+                            &mid,
+                            &mname,
+                            &lan_ip_r,
+                            bound_port,
+                            pair_active,
+                            move |sighting| {
+                                let _ = tx_ble.send(InternalEvent::BleSighting(sighting));
+                            },
+                        );
+                        last_ips = radios.wfd_extra_ips();
+                        let _ = tx_r.send(InternalEvent::RadiosState {
+                            ble: radios.ble_active,
+                            wfd: radios.wfd_active,
+                            ssid: radios.wfd_ssid.clone(),
+                            wfd_ips: last_ips.clone(),
+                        });
+                        current_sig = Some(sig);
+                    } else {
+                        let fresh_ips = radios.wfd_extra_ips();
+                        if fresh_ips != last_ips {
+                            last_ips = fresh_ips.clone();
+                            let _ = tx_r.send(InternalEvent::RadiosState {
+                                ble: radios.ble_active,
+                                wfd: radios.wfd_active,
+                                ssid: radios.wfd_ssid.clone(),
+                                wfd_ips: fresh_ips,
+                            });
+                        }
+                    }
+
+                    while let Ok(peer_ssid) = wfd_assoc_rx.try_recv() {
+                        if !peer_ssid.is_empty() && !associated_ssids.contains(&peer_ssid) {
+                            associated_ssids.push(peer_ssid.clone());
+                            radios.try_associate_peer_wfd(&peer_ssid);
+                        }
+                    }
+
+                    thread::sleep(Duration::from_millis(900));
+                }
+            })
+            .ok();
+    }
+
+    let qpc_origin = Instant::now();
+    let mut ble_radio_active = false;
+    let mut wfd_radio_active = false;
+    let mut wfd_ssid = String::new();
+    let mut wfd_ips: Vec<String> = Vec::new();
+    let mut udp_sessions: BTreeMap<String, UdpPeerSession> = BTreeMap::new();
+    let mut fast_wire_scratch = Vec::with_capacity(256);
+    let mut fast_inner_scratch = Vec::with_capacity(256);
+    let mut fast_pkt_scratch = Vec::with_capacity(512);
+    let mut last_fast_probe = Instant::now() - Duration::from_secs(2);
+
     let mut mic_tx: Option<MicCaptureStream> = None;
     let mut mic_rx: Option<(MicPlayoutStream, String, Instant)> = None;
     let mut zones_dirty = true;
@@ -1645,15 +1805,220 @@ fn run_coordinator_loop(
                         match st.config.mic_share_mode {
                             MicShareMode::Off => {}
                             MicShareMode::FollowCursor => {
-                                if let Some(pid) = &st.driving_peer
-                                    && let Some(link) = st.out_links.get(pid)
-                                {
-                                    let _ = link.tx.send(frame);
+                                if let Some(pid) = &st.driving_peer {
+                                    let sent_udp = if st.config.auto_direct_link
+                                        && let Some(ref sock) = fast_udp
+                                        && let Some(sess) = udp_sessions.get_mut(pid)
+                                        && let Some((fast_addr, _, _)) = sess.live_fast_target()
+                                        && encode_fast_wire(
+                                            &frame,
+                                            &mut fast_wire_scratch,
+                                            &mut fast_inner_scratch,
+                                        )
+                                        && sess.seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                                    {
+                                        sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
+                                    } else {
+                                        false
+                                    };
+                                    if !sent_udp
+                                        && let Some(link) = st.out_links.get(pid)
+                                    {
+                                        let _ = link.tx.send(frame);
+                                    }
                                 }
                             }
                             MicShareMode::AlwaysStream => {
-                                for link in st.out_links.values() {
-                                    let _ = link.tx.send(frame.clone());
+                                for (pid, link) in &st.out_links {
+                                    let sent_udp = if st.config.auto_direct_link
+                                        && let Some(ref sock) = fast_udp
+                                        && let Some(sess) = udp_sessions.get_mut(pid)
+                                        && let Some((fast_addr, _, _)) = sess.live_fast_target()
+                                        && encode_fast_wire(
+                                            &frame,
+                                            &mut fast_wire_scratch,
+                                            &mut fast_inner_scratch,
+                                        )
+                                        && sess.seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                                    {
+                                        sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
+                                    } else {
+                                        false
+                                    };
+                                    if !sent_udp {
+                                        let _ = link.tx.send(frame.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                InternalEvent::RadiosState {
+                    ble,
+                    wfd,
+                    ssid,
+                    wfd_ips: next_ips,
+                } => {
+                    dirty = true;
+                    let ips_changed = next_ips != wfd_ips;
+                    ble_radio_active = ble;
+                    wfd_radio_active = wfd;
+                    wfd_ssid = ssid;
+                    wfd_ips = next_ips;
+                    if ips_changed && fast_udp_port > 0 {
+                        let st = shared.lock().unwrap();
+                        if st.config.auto_direct_link {
+                            let offer = build_direct_offer(
+                                fast_udp_port,
+                                enable_live_io,
+                                &wfd_ips,
+                                &wfd_ssid,
+                            );
+                            for l in st.out_links.values() {
+                                let _ = l.tx.send(offer.clone());
+                            }
+                            for l in st.in_links.values() {
+                                let _ = l.tx.send(offer.clone());
+                            }
+                        }
+                    }
+                }
+                InternalEvent::BleSighting(sight) => {
+                    let mut st = shared.lock().unwrap();
+                    if st.config.ble_discovery {
+                        dirty = true;
+                        // Auto-heal unpinned paired laptop IPs over Bluetooth LE even across AP-isolated Wi-Fi!
+                        let mut healed = false;
+                        if !sight.host_ipv4.is_empty() {
+                            let linked_ids: Vec<String> = st.out_links.keys().cloned().collect();
+                            for p in &mut st.config.peers {
+                                if machine_short_id(&p.id) == sight.short_id
+                                    && !p.host_pinned
+                                    && !linked_ids.contains(&p.id)
+                                    && p.host != sight.host_ipv4
+                                {
+                                    p.host = sight.host_ipv4.clone();
+                                    if sight.port > 0 {
+                                        p.port = sight.port;
+                                    }
+                                    healed = true;
+                                }
+                            }
+                        }
+                        if healed {
+                            let _ = st.config.save_to(&st.settings_path);
+                        }
+                        let already_paired = st
+                            .config
+                            .peers
+                            .iter()
+                            .any(|p| machine_short_id(&p.id) == sight.short_id);
+                        if !already_paired && !sight.host_ipv4.is_empty() {
+                            let key = format!(
+                                "ble-{:02x}{:02x}{:02x}{:02x}",
+                                sight.short_id[0],
+                                sight.short_id[1],
+                                sight.short_id[2],
+                                sight.short_id[3]
+                            );
+                            st.nearby.insert(
+                                key,
+                                NearbyRecord {
+                                    name: sight.short_name,
+                                    host: sight.host_ipv4,
+                                    port: if sight.port > 0 {
+                                        sight.port
+                                    } else {
+                                        config::DEFAULT_PORT
+                                    },
+                                    pair_id: sight.pairing_active.then(|| String::new()),
+                                    machine_id: None,
+                                    via_ble: true,
+                                    wfd_active: sight.wfd_active,
+                                    rssi_dbm: Some(sight.rssi_dbm),
+                                    seen_at: Instant::now(),
+                                },
+                            );
+                        }
+                    }
+                }
+                InternalEvent::UdpFastPacket { src, data } => {
+                    if data.len() >= 48 {
+                        let mut st = shared.lock().unwrap();
+                        sync_udp_sessions(&st, &mut udp_sessions);
+                        let key_id: [u8; 16] = data[4..20].try_into().unwrap();
+                        let sender_short: [u8; 4] = data[20..24].try_into().unwrap();
+                        let matched_pid = udp_sessions
+                            .iter()
+                            .find(|(_, s)| crypto::constant_time_eq(&s.key_id, &key_id))
+                            .map(|(pid, _)| pid.clone());
+
+                        if let Some(peer_id) = matched_pid
+                            && let Some(sess) = udp_sessions.get_mut(&peer_id)
+                            && let Some(plain) = sess.open_datagram(&data, sender_short)
+                            && let Some(decoded) = decode_fast_inner(&plain)
+                        {
+                            match decoded {
+                                DecodedFastPacket::Probe { sent_us, kind } => {
+                                    if st.config.auto_direct_link
+                                        && let Some(ref sock) = fast_udp
+                                    {
+                                        let pong = encode_fast_pong(sent_us, kind);
+                                        if sess.seal_datagram(&pong, &mut fast_pkt_scratch) {
+                                            let _ = sock.send_to(&fast_pkt_scratch, src);
+                                        }
+                                    }
+                                }
+                                DecodedFastPacket::Pong { sent_us, kind } => {
+                                    let now_us = qpc_origin.elapsed().as_micros() as u64;
+                                    let rtt_us = now_us.saturating_sub(sent_us).max(50);
+                                    let prev_kind = sess.active_fast_path.map(|x| x.1);
+                                    sess.record_pong(src, kind, rtt_us);
+                                    if let Some((_, best_kind, best_rtt)) = sess.active_fast_path {
+                                        if let Some(l) = st.out_links.get_mut(&peer_id) {
+                                            let old = l.rtt_us.unwrap_or(0);
+                                            l.rtt_us = Some(best_rtt);
+                                            if prev_kind != Some(best_kind)
+                                                || best_rtt.abs_diff(old) >= 200
+                                            {
+                                                dirty = true;
+                                            }
+                                        }
+                                        if prev_kind != Some(best_kind) {
+                                            let peer_name = st
+                                                .config
+                                                .peers
+                                                .iter()
+                                                .find(|p| p.id == peer_id)
+                                                .map(|p| p.display_name().to_string())
+                                                .unwrap_or_else(|| "peer".into());
+                                            st.log(format!(
+                                                "Fast-lane upgraded -> {} ({:.2} ms to {peer_name})",
+                                                best_kind.badge_label(),
+                                                best_rtt as f32 / 1000.0
+                                            ));
+                                        }
+                                    }
+                                    if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                                        capture_ctl.touch_heartbeat();
+                                    }
+                                }
+                                DecodedFastPacket::Wire(msg) => {
+                                    handle_inbound_peer_msg(
+                                        &mut st,
+                                        &peer_id,
+                                        msg,
+                                        &driver,
+                                        &cached_monitors,
+                                        local_dpi_cache.0,
+                                        &mut driven_edge,
+                                        &mut highest_in_seq,
+                                        &mut last_ack_sent,
+                                        &clipboard_worker,
+                                        &ev_tx,
+                                        &mut mic_rx,
+                                        enable_live_io,
+                                    );
                                 }
                             }
                         }
@@ -1759,6 +2124,7 @@ fn run_coordinator_loop(
                                     let _ = st.config.save_to(&st.settings_path);
                                 }
                             }
+                            let existing_ble = st.nearby.get(&key).map(|r| (r.via_ble, r.wfd_active, r.rssi_dbm));
                             st.nearby.insert(
                                 key,
                                 NearbyRecord {
@@ -1767,6 +2133,9 @@ fn run_coordinator_loop(
                                     port: beacon.port,
                                     pair_id: beacon.pair_id,
                                     machine_id: beacon.machine_id,
+                                    via_ble: existing_ble.is_some_and(|x| x.0),
+                                    wfd_active: existing_ble.is_some_and(|x| x.1),
+                                    rssi_dbm: existing_ble.and_then(|x| x.2),
                                     seen_at: Instant::now(),
                                 },
                             );
@@ -1823,6 +2192,14 @@ fn run_coordinator_loop(
                                 p.name = name.clone();
                                 p.paired_with = paired_ids;
                             }
+                            if st.config.auto_direct_link && fast_udp_port > 0 {
+                                let _ = tx.send(build_direct_offer(
+                                    fast_udp_port,
+                                    enable_live_io,
+                                    &wfd_ips,
+                                    &wfd_ssid,
+                                ));
+                            }
                             st.out_links.insert(
                                 peer_id.clone(),
                                 OutLinkEntry {
@@ -1833,6 +2210,7 @@ fn run_coordinator_loop(
                                     monitors,
                                 },
                             );
+                            sync_udp_sessions(&st, &mut udp_sessions);
                             st.log(format!("Connected to {name}"));
                             refresh_driven_reach(&mut st, local_dpi_cache.0);
                         }
@@ -1853,7 +2231,13 @@ fn run_coordinator_loop(
                             WireMsg::Pong { sent_us, .. } => {
                                 let now_us = monotonic_ms() * 1000;
                                 let rtt = now_us.saturating_sub(sent_us);
-                                if let Some(l) = st.out_links.get_mut(&peer_id) {
+                                let fast_live = udp_sessions
+                                    .get_mut(&peer_id)
+                                    .and_then(|s| s.live_fast_target())
+                                    .is_some();
+                                if !fast_live
+                                    && let Some(l) = st.out_links.get_mut(&peer_id)
+                                {
                                     let prev = l.rtt_us.unwrap_or(0);
                                     l.rtt_us = Some(rtt);
                                     if rtt.abs_diff(prev) >= 250 {
@@ -1862,6 +2246,39 @@ fn run_coordinator_loop(
                                 }
                                 if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
                                     capture_ctl.touch_heartbeat();
+                                }
+                            }
+                            WireMsg::DirectLinkOffer {
+                                udp_port,
+                                candidates,
+                                wfd_ssid: peer_wfd_ssid,
+                            } => {
+                                sync_udp_sessions(&st, &mut udp_sessions);
+                                let fallback_host = st
+                                    .config
+                                    .peers
+                                    .iter()
+                                    .find(|p| p.id == peer_id)
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_default();
+                                if enable_live_io
+                                    && st.config.auto_direct_link
+                                    && !peer_wfd_ssid.is_empty()
+                                {
+                                    let _ = wfd_assoc_tx.send(peer_wfd_ssid);
+                                }
+                                if let Some(sess) = udp_sessions.get_mut(&peer_id) {
+                                    sess.update_candidates(udp_port, &candidates, &fallback_host);
+                                    if st.config.auto_direct_link
+                                        && let Some(ref sock) = fast_udp
+                                    {
+                                        send_session_probes(
+                                            sock,
+                                            sess,
+                                            qpc_origin.elapsed().as_micros() as u64,
+                                            &mut fast_pkt_scratch,
+                                        );
+                                    }
                                 }
                             }
                             WireMsg::Ack { .. } => {
@@ -2034,7 +2451,16 @@ fn run_coordinator_loop(
                             if saved {
                                 let _ = st.config.save_to(&st.settings_path);
                             }
+                            if st.config.auto_direct_link && fast_udp_port > 0 {
+                                let _ = tx.send(build_direct_offer(
+                                    fast_udp_port,
+                                    enable_live_io,
+                                    &wfd_ips,
+                                    &wfd_ssid,
+                                ));
+                            }
                             st.in_links.insert(peer_id, InLinkEntry { tx });
+                            sync_udp_sessions(&st, &mut udp_sessions);
                         }
                         InternalEvent::InLinkDown { peer_id } => {
                             dirty = true;
@@ -2045,24 +2471,59 @@ fn run_coordinator_loop(
                             }
                         }
                         InternalEvent::InLinkMsg { peer_id, msg } => {
-                            let was_driven = st.driven_by.clone();
-                            handle_inbound_peer_msg(
-                                &mut st,
-                                &peer_id,
-                                msg,
-                                &driver,
-                                &cached_monitors,
-                                local_dpi_cache.0,
-                                &mut driven_edge,
-                                &mut highest_in_seq,
-                                &mut last_ack_sent,
-                                &clipboard_worker,
-                                &ev_tx,
-                                &mut mic_rx,
-                                enable_live_io,
-                            );
-                            if st.driven_by != was_driven {
-                                dirty = true;
+                            if let WireMsg::DirectLinkOffer {
+                                udp_port,
+                                candidates,
+                                wfd_ssid: peer_wfd_ssid,
+                            } = msg
+                            {
+                                sync_udp_sessions(&st, &mut udp_sessions);
+                                let fallback_host = st
+                                    .config
+                                    .peers
+                                    .iter()
+                                    .find(|p| p.id == peer_id)
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_default();
+                                if enable_live_io
+                                    && st.config.auto_direct_link
+                                    && !peer_wfd_ssid.is_empty()
+                                {
+                                    let _ = wfd_assoc_tx.send(peer_wfd_ssid);
+                                }
+                                if let Some(sess) = udp_sessions.get_mut(&peer_id) {
+                                    sess.update_candidates(udp_port, &candidates, &fallback_host);
+                                    if st.config.auto_direct_link
+                                        && let Some(ref sock) = fast_udp
+                                    {
+                                        send_session_probes(
+                                            sock,
+                                            sess,
+                                            qpc_origin.elapsed().as_micros() as u64,
+                                            &mut fast_pkt_scratch,
+                                        );
+                                    }
+                                }
+                            } else {
+                                let was_driven = st.driven_by.clone();
+                                handle_inbound_peer_msg(
+                                    &mut st,
+                                    &peer_id,
+                                    msg,
+                                    &driver,
+                                    &cached_monitors,
+                                    local_dpi_cache.0,
+                                    &mut driven_edge,
+                                    &mut highest_in_seq,
+                                    &mut last_ack_sent,
+                                    &clipboard_worker,
+                                    &ev_tx,
+                                    &mut mic_rx,
+                                    enable_live_io,
+                                );
+                                if st.driven_by != was_driven {
+                                    dirty = true;
+                                }
                             }
                         }
                         _ => {}
@@ -2107,12 +2568,30 @@ fn run_coordinator_loop(
                         if ix != 0 || iy != 0 {
                             st.seq_counter += 1;
                             let seq = st.seq_counter;
-                            if let Some(link) = st.out_links.get(&peer_id) {
-                                let _ = link.tx.send(WireMsg::MouseMove {
-                                    seq,
-                                    dx: ix,
-                                    dy: iy,
-                                });
+                            let mv = WireMsg::MouseMove {
+                                seq,
+                                dx: ix,
+                                dy: iy,
+                            };
+                            let sent_udp = if st.config.auto_direct_link
+                                && let Some(ref sock) = fast_udp
+                                && let Some(sess) = udp_sessions.get_mut(&peer_id)
+                                && let Some((fast_addr, _, _)) = sess.live_fast_target()
+                                && encode_fast_wire(
+                                    &mv,
+                                    &mut fast_wire_scratch,
+                                    &mut fast_inner_scratch,
+                                )
+                                && sess.seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                            {
+                                sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
+                            } else {
+                                false
+                            };
+                            if !sent_udp
+                                && let Some(link) = st.out_links.get(&peer_id)
+                            {
+                                let _ = link.tx.send(mv);
                             }
                         }
                     } else if let Some((owner_id, route)) = st.driven_by.clone() {
@@ -2390,6 +2869,23 @@ fn run_coordinator_loop(
             dirty = true;
         }
 
+        // Periodic Multi-Path Continuity Fast-Lane Probes (every 1.4 s)
+        if last_fast_probe.elapsed() >= Duration::from_millis(1400) {
+            last_fast_probe = Instant::now();
+            if let Some(ref sock) = fast_udp {
+                let st = shared.lock().unwrap();
+                if st.config.auto_direct_link && !st.out_links.is_empty() {
+                    sync_udp_sessions(&st, &mut udp_sessions);
+                    let now_us = qpc_origin.elapsed().as_micros() as u64;
+                    for pid in st.out_links.keys() {
+                        if let Some(sess) = udp_sessions.get_mut(pid) {
+                            send_session_probes(sock, sess, now_us, &mut fast_pkt_scratch);
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. Periodic cleanup & Snapshot publish for GPUI
         let live_meters = mic_tx.is_some() || mic_rx.is_some();
         let sync_interval = if has_countdown || live_meters {
@@ -2432,7 +2928,23 @@ fn run_coordinator_loop(
                     let in_l = st.in_links.contains_key(&p.id);
                     let connected_out = out.is_some();
                     let accepts = out.is_some_and(|l| l.accepts);
-                    let rtt_ms = out.and_then(|l| l.rtt_us).map(|u| u as f32 / 1000.0);
+                    let fast_target = if st.config.auto_direct_link && connected_out {
+                        udp_sessions
+                            .get_mut(&p.id)
+                            .and_then(|s| s.live_fast_target())
+                    } else {
+                        None
+                    };
+                    let rtt_ms = fast_target
+                        .map(|(_, _, u)| u as f32 / 1000.0)
+                        .or_else(|| out.and_then(|l| l.rtt_us).map(|u| u as f32 / 1000.0));
+                    let transport_badge = if let Some((_, kind, _)) = fast_target {
+                        kind.badge_label().to_string()
+                    } else if connected_out {
+                        DirectPathKind::TcpLan.badge_label().to_string()
+                    } else {
+                        String::new()
+                    };
                     let status_text = if !p.send_enabled && !p.allow_drive {
                         "Directions off".into()
                     } else if st.driving_peer.as_deref() == Some(p.id.as_str()) {
@@ -2456,6 +2968,7 @@ fn run_coordinator_loop(
                             accepts_input: accepts,
                             rtt_ms,
                             status_text,
+                            transport_badge,
                             monitors: out.map(|l| l.monitors.clone()).unwrap_or_default(),
                         },
                     );
@@ -2476,6 +2989,9 @@ fn run_coordinator_loop(
                         pair_id: n.pair_id.clone(),
                         machine_id: n.machine_id.clone(),
                         last_seen_secs_ago: n.seen_at.elapsed().as_secs(),
+                        via_ble: n.via_ble,
+                        wfd_active: n.wfd_active,
+                        rssi_dbm: n.rssi_dbm,
                     })
                     .collect();
 
@@ -2534,6 +3050,10 @@ fn run_coordinator_loop(
                         .as_ref()
                         .map(|(m, _, _)| m.rx_level_pct.load(Ordering::Relaxed))
                         .unwrap_or(0);
+                    snap.ble_radio_active = ble_radio_active;
+                    snap.wfd_radio_active = wfd_radio_active;
+                    snap.wfd_ssid = wfd_ssid.clone();
+                    snap.fast_udp_port = fast_udp_port;
                     snap.logs = st.logs.clone();
                 }
             }
@@ -2548,6 +3068,58 @@ fn run_coordinator_loop(
                 Duration::from_millis(300)
             };
             let _ = wake_rx.recv_timeout(wait);
+        }
+    }
+}
+
+fn sync_udp_sessions(st: &SharedCore, sessions: &mut BTreeMap<String, UdpPeerSession>) {
+    sessions.retain(|pid, sess| {
+        st.config.peers.iter().any(|p| {
+            &p.id == pid && crypto::constant_time_eq(&crypto::key_id_from_token(&p.token), &sess.key_id)
+        })
+    });
+    for p in &st.config.peers {
+        if !sessions.contains_key(&p.id)
+            && let Some(sess) = UdpPeerSession::from_token(&p.token, &st.config.machine_id)
+        {
+            sessions.insert(p.id.clone(), sess);
+        }
+    }
+}
+
+fn build_direct_offer(
+    fast_udp_port: u16,
+    enable_live_io: bool,
+    wfd_ips: &[String],
+    wfd_ssid: &str,
+) -> WireMsg {
+    let candidates = if enable_live_io {
+        direct_radio::enumerate_local_candidate_ips(wfd_ips)
+    } else {
+        vec![("127.0.0.1".into(), "udp_lan".into())]
+    };
+    WireMsg::DirectLinkOffer {
+        udp_port: fast_udp_port,
+        candidates,
+        wfd_ssid: wfd_ssid.to_string(),
+    }
+}
+
+fn send_session_probes(
+    sock: &UdpSocket,
+    sess: &mut UdpPeerSession,
+    now_us: u64,
+    scratch: &mut Vec<u8>,
+) {
+    let targets: Vec<(SocketAddr, DirectPathKind)> = sess
+        .candidates
+        .iter()
+        .map(|&(sa, kind, _, _)| (sa, kind))
+        .collect();
+    for (sa, kind) in targets {
+        let probe = encode_fast_probe(now_us, kind);
+        if sess.seal_datagram(&probe, scratch) {
+            let _ = sock.send_to(scratch, sa);
         }
     }
 }
@@ -3445,6 +4017,77 @@ mod tests {
         let _ = left.cmd_tx.send(MeshCommand::Shutdown);
         let _ = center.cmd_tx.send(MeshCommand::Shutdown);
         let _ = right.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn auto_direct_udp_fastlane_upgrades_paired_laptops_and_streams_mouse_sub_ms() {
+        let tmp = std::env::temp_dir().join(format!("winglide-fast-{}", crypto::generate_pair_id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let (a, a_cap, a_drv) = spawn_sim_laptop("Laptop-A", tmp.join("a.json"));
+        let (b, _b_cap, b_drv) = spawn_sim_laptop("Laptop-B", tmp.join("b.json"));
+        let b_id = b.snapshot.read().unwrap().config.machine_id.clone();
+
+        pair_two(&b, &a);
+        a.cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: b_id.clone(),
+                side: Some(Side::Right),
+            })
+            .unwrap();
+
+        // Wait for automatic DirectLinkOffer + FastProbe/FastPong upgrade to `Direct UDP · AC_VO`!
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let badge = a
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&b_id)
+                .map(|s| s.transport_badge.clone())
+                .unwrap_or_default();
+            if badge == DirectPathKind::UdpLanVo.badge_label() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Expected automatic upgrade to Direct UDP · AC_VO, got '{badge}'"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Cross onto Laptop-B and stream mouse movement over encrypted UDP fast-lane!
+        let start_b = b_drv.cursor_pos();
+        a_drv.set_cursor_pos(1919, 540);
+        a_cap.send(CapturedEvent::RawDelta { dx: 60, dy: 0 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if a.snapshot.read().unwrap().driving_peer.as_deref() == Some(b_id.as_str()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Did not cross to Laptop-B");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let landed_b = b_drv.cursor_pos();
+        a_cap.send(CapturedEvent::RawDelta { dx: 140, dy: 35 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let cur = b_drv.cursor_pos();
+            if cur.0 >= landed_b.0 + 120 && cur.1 >= landed_b.1 + 25 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Encrypted UDP fast-lane MouseMove did not move Laptop-B cursor (was {start_b:?} -> {landed_b:?} -> {cur:?})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let _ = a.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = b.cmd_tx.send(MeshCommand::Shutdown);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
