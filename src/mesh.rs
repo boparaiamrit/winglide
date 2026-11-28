@@ -1,0 +1,2923 @@
+//! WinGlide Mesh Runtime:
+//! - UDP LAN auto-discovery + Wake-on-LAN
+//! - Dual-purpose single-port TCP listener (6-digit EKE pairing + ChaCha20-Poly1305 peer links)
+//! - Full 3-laptop mesh ownership & seamless `Laptop A -> Laptop B -> Laptop C` edge chaining
+
+use crate::clipboard_sync;
+use crate::config::{self, AppConfig, MAX_PEERS, PeerEntry};
+use crate::crypto::{
+    self, LINK_MAGIC, LINK_VERSION, PREAMBLE_LEN, PairClientState, PairIdentity, Preamble,
+};
+use crate::edge::{
+    EdgeEngine, EdgeOutcome, EdgeZoneConfig, MonitorRect, Side, active_edge_monitor,
+    landing_position,
+};
+use crate::protocol::{
+    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, PairWireMsg, WireMsg, read_encrypted_msg, read_pair_msg,
+    write_encrypted_msg, write_pair_msg,
+};
+use crate::win_input::{CaptureControl, CapturedEvent, InputDriver, monotonic_ms};
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
+
+#[derive(Clone, Debug, Default)]
+pub struct NearbyLaptop {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub pair_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub last_seen_secs_ago: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PeerRuntimeStatus {
+    pub connected_out: bool,
+    pub connected_in: bool,
+    pub accepts_input: bool,
+    pub rtt_ms: Option<f32>,
+    pub status_text: String,
+    pub monitors: Vec<MonitorRect>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveGlow {
+    pub side: Side,
+    pub monitor: MonitorRect,
+    pub pressure: f32,
+    pub flash: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PairSessionView {
+    pub pin: String,
+    pub pair_id: String,
+    pub seconds_left: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MeshSnapshot {
+    pub config: AppConfig,
+    pub lan_ip: String,
+    pub bound_port: u16,
+    pub local_monitors: Vec<MonitorRect>,
+    /// `None` when input is local on this laptop; `Some(peer_id)` when driving a remote laptop.
+    pub driving_peer: Option<String>,
+    /// `Some(peer_id)` when another laptop currently controls this laptop.
+    pub driven_by_peer: Option<String>,
+    pub peer_status: BTreeMap<String, PeerRuntimeStatus>,
+    pub nearby: Vec<NearbyLaptop>,
+    pub active_pair_code: Option<PairSessionView>,
+    pub pair_notice: Option<(bool, String)>,
+    pub active_glow: Option<ActiveGlow>,
+    pub logs: VecDeque<String>,
+}
+
+pub enum MeshCommand {
+    UpdateConfig(AppConfig),
+    AssignSide {
+        peer_id: String,
+        side: Option<Side>,
+    },
+    AssignPeerMonitor {
+        peer_id: String,
+        source_monitor: Option<usize>,
+    },
+    SetPeerFlags {
+        peer_id: String,
+        send_enabled: bool,
+        allow_drive: bool,
+    },
+    RemovePeer(String),
+    StartPairHost,
+    CancelPairHost,
+    JoinPair {
+        host: String,
+        port: u16,
+        pin: String,
+    },
+    SendInputTo(String),
+    BringInputHome,
+    SetPaused(bool),
+    WakePeer(String),
+    Shutdown,
+}
+
+pub struct MeshHandle {
+    pub cmd_tx: Sender<MeshCommand>,
+    pub snapshot: Arc<RwLock<MeshSnapshot>>,
+}
+
+struct ActivePairHost {
+    pin: String,
+    pair_id: String,
+    expires_at: Instant,
+    consumed: bool,
+}
+
+struct NearbyRecord {
+    name: String,
+    host: String,
+    port: u16,
+    pair_id: Option<String>,
+    machine_id: Option<String>,
+    seen_at: Instant,
+}
+
+struct OutLinkEntry {
+    tx: Sender<WireMsg>,
+    accepts: bool,
+    rtt_us: Option<u64>,
+    status: String,
+    monitors: Vec<MonitorRect>,
+}
+
+struct InLinkEntry {
+    tx: Sender<WireMsg>,
+}
+
+enum InternalEvent {
+    OutLinkUp {
+        peer_id: String,
+        name: String,
+        accepts: bool,
+        monitors: Vec<MonitorRect>,
+        paired_ids: Vec<String>,
+        tx: Sender<WireMsg>,
+    },
+    OutLinkMsg {
+        peer_id: String,
+        msg: WireMsg,
+    },
+    OutLinkDown {
+        peer_id: String,
+        reason: String,
+    },
+    InLinkUp {
+        peer_id: String,
+        name: String,
+        host_ip: String,
+        port: u16,
+        paired_ids: Vec<String>,
+        tx: Sender<WireMsg>,
+    },
+    InLinkMsg {
+        peer_id: String,
+        msg: WireMsg,
+    },
+    InLinkDown {
+        peer_id: String,
+    },
+    BeaconSeen {
+        from_ip: String,
+        beacon: DiscoveryBeacon,
+    },
+    PairCompleted {
+        peer: PeerEntry,
+        as_host: bool,
+    },
+    PairFailed(String),
+}
+
+struct SharedCore {
+    config: AppConfig,
+    settings_path: PathBuf,
+    pair_host: Option<ActivePairHost>,
+    out_links: BTreeMap<String, OutLinkEntry>,
+    in_links: BTreeMap<String, InLinkEntry>,
+    nearby: BTreeMap<String, NearbyRecord>,
+    driving_peer: Option<String>,
+    driven_by: Option<(String, u64)>, // (owner_peer_id, route)
+    driven_last_input_at: Instant,
+    driven_reach: Vec<String>,
+    driven_resistance_px: u32,
+    route_counter: u64,
+    seq_counter: u64,
+    last_target_peer: Option<String>,
+    frac_x: f32,
+    frac_y: f32,
+    last_clipboard_hash_by_peer: BTreeMap<String, u64>,
+    glow: Option<(Side, MonitorRect, f32, bool, Instant)>,
+    pair_notice: Option<(bool, String, Instant)>,
+    logs: VecDeque<String>,
+}
+
+impl SharedCore {
+    fn log(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        let secs = config::unix_now() % 86400;
+        let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+        self.logs.push_back(format!("[{hh:02}:{mm:02}:{ss:02}] {s}"));
+        while self.logs.len() > 160 {
+            self.logs.pop_front();
+        }
+    }
+
+    fn paired_ids(&self) -> Vec<String> {
+        self.config.peers.iter().map(|p| p.id.clone()).collect()
+    }
+
+    fn connected_reachable_peers(&self, exclude_id: &str) -> Vec<String> {
+        self.config
+            .peers
+            .iter()
+            .filter(|p| {
+                p.id != exclude_id
+                    && p.send_enabled
+                    && self
+                        .out_links
+                        .get(&p.id)
+                        .is_some_and(|l| l.accepts)
+            })
+            .map(|p| p.id.clone())
+            .collect()
+    }
+}
+
+pub fn start_mesh(
+    mut initial_config: AppConfig,
+    settings_path: PathBuf,
+    driver: Arc<dyn InputDriver>,
+    capture_rx: Receiver<CapturedEvent>,
+    capture_ctl: Arc<CaptureControl>,
+    enable_udp_beacon: bool,
+) -> Result<MeshHandle, String> {
+    let tcp_listener = TcpListener::bind(("0.0.0.0", initial_config.listen_port))
+        .map_err(|e| format!("Could not bind TCP port {}: {e}", initial_config.listen_port))?;
+    let bound_port = tcp_listener
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(initial_config.listen_port);
+    initial_config.listen_port = bound_port;
+
+    capture_ctl.paused.store(initial_config.paused, Ordering::Relaxed);
+    capture_ctl.apply_trigger_config(
+        initial_config.shortcut_enabled,
+        initial_config.trigger_vk,
+        initial_config.trigger_style,
+        initial_config.double_tap_ms,
+    );
+
+    let lan_ip = config::primary_lan_ipv4();
+    let mut init_snap = MeshSnapshot {
+        config: initial_config.clone(),
+        lan_ip: lan_ip.clone(),
+        bound_port,
+        local_monitors: driver.monitors(),
+        ..Default::default()
+    };
+    init_snap
+        .logs
+        .push_back(format!("WinGlide listening on {lan_ip}:{bound_port}"));
+
+    let snapshot = Arc::new(RwLock::new(init_snap));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (cmd_tx, cmd_rx) = mpsc::channel::<MeshCommand>();
+    let (ev_tx, ev_rx) = mpsc::channel::<InternalEvent>();
+
+    let mut core = SharedCore {
+        config: initial_config,
+        settings_path,
+        pair_host: None,
+        out_links: BTreeMap::new(),
+        in_links: BTreeMap::new(),
+        nearby: BTreeMap::new(),
+        driving_peer: None,
+        driven_by: None,
+        driven_last_input_at: Instant::now(),
+        driven_reach: Vec::new(),
+        driven_resistance_px: 120,
+        route_counter: 1,
+        seq_counter: 0,
+        last_target_peer: None,
+        frac_x: 0.0,
+        frac_y: 0.0,
+        last_clipboard_hash_by_peer: BTreeMap::new(),
+        glow: None,
+        pair_notice: None,
+        logs: VecDeque::new(),
+    };
+    core.log(format!("WinGlide ready on {lan_ip}:{bound_port}"));
+    let shared = Arc::new(Mutex::new(core));
+
+    // 1. Accept incoming TCP connections (both 6-digit pairing & encrypted peer links)
+    {
+        let shared_acc = Arc::clone(&shared);
+        let ev_tx_acc = ev_tx.clone();
+        let driver_acc = Arc::clone(&driver);
+        let shutdown_acc = Arc::clone(&shutdown);
+        thread::Builder::new()
+            .name("winglide-tcp-accept".into())
+            .spawn(move || {
+                for incoming in tcp_listener.incoming() {
+                    if shutdown_acc.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let s2 = Arc::clone(&shared_acc);
+                    let tx2 = ev_tx_acc.clone();
+                    let drv2 = Arc::clone(&driver_acc);
+                    thread::spawn(move || handle_incoming_tcp(stream, s2, tx2, drv2));
+                }
+            })
+            .ok();
+    }
+
+    // 2. Optional UDP Discovery Beacon & Listener
+    if enable_udp_beacon
+        && let Ok(udp) = UdpSocket::bind(("0.0.0.0", bound_port))
+    {
+        let _ = udp.set_broadcast(true);
+        let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
+        if let Ok(udp_send) = udp.try_clone() {
+            let shared_b = Arc::clone(&shared);
+            let shutdown_b = Arc::clone(&shutdown);
+            thread::Builder::new()
+                .name("winglide-udp-beacon".into())
+                .spawn(move || {
+                    while !shutdown_b.load(Ordering::Relaxed) {
+                        let beacon = {
+                            let st = shared_b.lock().unwrap();
+                            let active_pair = st
+                                .pair_host
+                                .as_ref()
+                                .filter(|p| !p.consumed && Instant::now() < p.expires_at);
+                            DiscoveryBeacon {
+                                magic: "winglide-v1".into(),
+                                name: st.config.machine_name.clone(),
+                                port: bound_port,
+                                pair_id: active_pair.map(|p| p.pair_id.clone()),
+                                machine_id: Some(st.config.machine_id.clone()),
+                            }
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&beacon) {
+                            let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), bound_port);
+                            let _ = udp_send.send_to(&bytes, target);
+                        }
+                        thread::sleep(Duration::from_secs(2));
+                    }
+                })
+                .ok();
+        }
+        let ev_tx_u = ev_tx.clone();
+        let shutdown_u = Arc::clone(&shutdown);
+        let my_id_init = shared.lock().unwrap().config.machine_id.clone();
+        thread::Builder::new()
+            .name("winglide-udp-recv".into())
+            .spawn(move || {
+                let mut buf = [0u8; 1500];
+                while !shutdown_u.load(Ordering::Relaxed) {
+                    if let Ok((n, src)) = udp.recv_from(&mut buf)
+                        && n <= 1024
+                        && let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&buf[..n])
+                        && beacon.magic == "winglide-v1"
+                        && beacon.machine_id.as_deref() != Some(my_id_init.as_str())
+                    {
+                        let _ = ev_tx_u.send(InternalEvent::BeaconSeen {
+                            from_ip: src.ip().to_string(),
+                            beacon,
+                        });
+                    }
+                }
+            })
+            .ok();
+    }
+
+    // 3. Outbound Peer Dialer Loop (maintains persistent encrypted links to all `send_enabled` peers)
+    {
+        let shared_d = Arc::clone(&shared);
+        let ev_tx_d = ev_tx.clone();
+        let driver_d = Arc::clone(&driver);
+        let shutdown_d = Arc::clone(&shutdown);
+        let dial_set: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        thread::Builder::new()
+            .name("winglide-dialer".into())
+            .spawn(move || {
+                while !shutdown_d.load(Ordering::Relaxed) {
+                    let to_dial: Vec<(PeerEntry, String, String, u16, Vec<String>)> = {
+                        let st = shared_d.lock().unwrap();
+                        let paired = st.paired_ids();
+                        st.config
+                            .peers
+                            .iter()
+                            .filter(|p| {
+                                p.send_enabled
+                                    && !p.host.is_empty()
+                                    && p.port > 0
+                                    && !st.out_links.contains_key(&p.id)
+                            })
+                            .map(|p| {
+                                (
+                                    p.clone(),
+                                    st.config.machine_id.clone(),
+                                    st.config.machine_name.clone(),
+                                    bound_port,
+                                    paired.clone(),
+                                )
+                            })
+                            .collect()
+                    };
+                    for (peer, my_id, my_name, my_port, paired_ids) in to_dial {
+                        let should_dial = {
+                            let mut map = dial_set.lock().unwrap();
+                            let ok = map
+                                .get(&peer.id)
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1400));
+                            if ok {
+                                map.insert(peer.id.clone(), Instant::now());
+                            }
+                            ok
+                        };
+                        if should_dial {
+                            let tx_c = ev_tx_d.clone();
+                            let drv_c = Arc::clone(&driver_d);
+                            let sht_c = Arc::clone(&shutdown_d);
+                            thread::spawn(move || {
+                                run_outbound_link(
+                                    peer, my_id, my_name, my_port, paired_ids, drv_c, tx_c, sht_c,
+                                )
+                            });
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(350));
+                }
+            })
+            .ok();
+    }
+
+    // 4. Main Coordinator Loop (handles local input, remote events, UI commands, edge physics)
+    {
+        let shared_m = Arc::clone(&shared);
+        let snap_m = Arc::clone(&snapshot);
+        let ctl_m = Arc::clone(&capture_ctl);
+        let drv_m = Arc::clone(&driver);
+        let sht_m = Arc::clone(&shutdown);
+        let ev_tx_m = ev_tx.clone();
+        thread::Builder::new()
+            .name("winglide-coordinator".into())
+            .spawn(move || {
+                run_coordinator_loop(
+                    shared_m, snap_m, ctl_m, drv_m, cmd_rx, ev_rx, ev_tx_m, capture_rx, bound_port,
+                    sht_m,
+                )
+            })
+            .map_err(|e| format!("Failed to spawn coordinator: {e}"))?;
+    }
+
+    Ok(MeshHandle { cmd_tx, snapshot })
+}
+
+fn handle_incoming_tcp(
+    mut stream: TcpStream,
+    shared: Arc<Mutex<SharedCore>>,
+    ev_tx: Sender<InternalEvent>,
+    driver: Arc<dyn InputDriver>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+
+    let mut head5 = [0u8; 5];
+    if stream.read_exact(&mut head5).is_err() {
+        return;
+    }
+
+    if &head5 == LINK_MAGIC {
+        let mut rest = [0u8; PREAMBLE_LEN - 5];
+        if stream.read_exact(&mut rest).is_err() {
+            return;
+        }
+        let mut full = [0u8; PREAMBLE_LEN];
+        full[0..5].copy_from_slice(&head5);
+        full[5..].copy_from_slice(&rest);
+        run_inbound_link(stream, full, peer_ip, shared, ev_tx, driver);
+    } else {
+        // First 4 bytes are big-endian length of `PairStart`, 5th byte is `head5[4]`.
+        let len = u32::from_be_bytes([head5[0], head5[1], head5[2], head5[3]]) as usize;
+        if !(2..=2048).contains(&len) {
+            return;
+        }
+        let mut payload = vec![0u8; len];
+        payload[0] = head5[4];
+        if stream.read_exact(&mut payload[1..]).is_err() {
+            return;
+        }
+        let Ok(first_msg) = serde_json::from_slice::<PairWireMsg>(&payload) else {
+            return;
+        };
+        handle_incoming_pair_exchange(stream, first_msg, peer_ip, shared, ev_tx);
+    }
+}
+
+fn handle_incoming_pair_exchange(
+    mut stream: TcpStream,
+    first_msg: PairWireMsg,
+    peer_ip: String,
+    shared: Arc<Mutex<SharedCore>>,
+    ev_tx: Sender<InternalEvent>,
+) {
+    let arrived_at = Instant::now();
+    let PairWireMsg::PairStart {
+        pair_id,
+        nonce,
+        share,
+        id,
+        name,
+        port,
+        hw_mac,
+    } = first_msg
+    else {
+        return;
+    };
+
+    let (pin, host_ident, side_to_assign) = {
+        let mut st = shared.lock().unwrap();
+        if st.config.peers.len() >= MAX_PEERS && !st.config.peers.iter().any(|p| p.id == id) {
+            let _ = write_pair_msg(
+                &mut stream,
+                &PairWireMsg::PairAnswer {
+                    ok: false,
+                    error: "Host peer limit reached".into(),
+                    share: String::new(),
+                    tag: String::new(),
+                    id: String::new(),
+                    name: String::new(),
+                    port: 0,
+                    hw_mac: String::new(),
+                },
+            );
+            return;
+        }
+        let Some(ph) = st.pair_host.as_mut() else {
+            let _ = write_pair_msg(
+                &mut stream,
+                &PairWireMsg::PairAnswer {
+                    ok: false,
+                    error: "No active pairing code on host".into(),
+                    share: String::new(),
+                    tag: String::new(),
+                    id: String::new(),
+                    name: String::new(),
+                    port: 0,
+                    hw_mac: String::new(),
+                },
+            );
+            return;
+        };
+        if ph.consumed || Instant::now() >= ph.expires_at || (!pair_id.is_empty() && pair_id != ph.pair_id) {
+            let _ = write_pair_msg(
+                &mut stream,
+                &PairWireMsg::PairAnswer {
+                    ok: false,
+                    error: "Pairing code expired or already used".into(),
+                    share: String::new(),
+                    tag: String::new(),
+                    id: String::new(),
+                    name: String::new(),
+                    port: 0,
+                    hw_mac: String::new(),
+                },
+            );
+            return;
+        }
+        // Single-attempt enforcement per code
+        ph.consumed = true;
+        let pin = ph.pin.clone();
+        let actual_pair_id = ph.pair_id.clone();
+        let host_ident = PairIdentity {
+            id: st.config.machine_id.clone(),
+            name: st.config.machine_name.clone(),
+            port: st.config.listen_port,
+            hw_mac: String::new(),
+        };
+        let free_side = st.config.next_free_side();
+        drop(st);
+        ((pin, actual_pair_id), host_ident, free_side)
+    };
+
+    let req_ident = PairIdentity {
+        id: id.clone(),
+        name: config::truncate_chars(name.trim(), 48),
+        port,
+        hw_mac: hw_mac.clone(),
+    };
+
+    let Ok((pending, masked_b, tag_b)) = crypto::host_answer_start(
+        &pin.1,
+        &pin.0,
+        &nonce,
+        &share,
+        req_ident,
+        &host_ident,
+    ) else {
+        let _ = ev_tx.send(InternalEvent::PairFailed("Invalid pairing request".into()));
+        return;
+    };
+
+    // Constant 50 ms pacing to eliminate timing side-channels
+    let elapsed = arrived_at.elapsed();
+    if elapsed < Duration::from_millis(50) {
+        thread::sleep(Duration::from_millis(50) - elapsed);
+    }
+
+    if write_pair_msg(
+        &mut stream,
+        &PairWireMsg::PairAnswer {
+            ok: true,
+            share: masked_b,
+            tag: tag_b,
+            id: host_ident.id,
+            name: host_ident.name,
+            port: host_ident.port,
+            hw_mac: String::new(),
+            error: String::new(),
+        },
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    let Ok(PairWireMsg::PairConfirm { tag, .. }) = read_pair_msg(&mut stream) else {
+        let _ = ev_tx.send(InternalEvent::PairFailed(
+            "Peer aborted pairing (check the 6-digit code)".into(),
+        ));
+        return;
+    };
+
+    if let Err(e) = pending.verify_confirm(&tag) {
+        let _ = write_pair_msg(
+            &mut stream,
+            &PairWireMsg::PairDone {
+                ok: false,
+                tag: String::new(),
+                error: e.into(),
+            },
+        );
+        let _ = ev_tx.send(InternalEvent::PairFailed(e.into()));
+        return;
+    }
+
+    let peer_entry = PeerEntry {
+        id: pending.req_ident.id.clone(),
+        name: pending.req_ident.name.clone(),
+        label: String::new(),
+        host: peer_ip,
+        host_pinned: false,
+        port: pending.req_ident.port,
+        token: pending.token.clone(),
+        side: side_to_assign,
+        source_monitor: None,
+        side_set_at: if side_to_assign.is_some() {
+            config::unix_now()
+        } else {
+            0
+        },
+        side_by: String::new(),
+        send_enabled: true,
+        allow_drive: true,
+        paired_at: config::unix_now(),
+        hw_mac,
+        paired_with: Vec::new(),
+    };
+
+    // Commit peer into `shared` BEFORE sending `PairDone` (matching Beamer WIRE.md rule 5)
+    // so an immediate sub-millisecond link dial from the requester authenticates on first try!
+    {
+        let mut st = shared.lock().unwrap();
+        let my_id = st.config.machine_id.clone();
+        let mut to_store = peer_entry.clone();
+        if to_store.side.is_some() && to_store.side_by.is_empty() {
+            to_store.side_by = my_id;
+        }
+        if let Some(existing) = st.config.peers.iter_mut().find(|p| p.id == to_store.id) {
+            let keep_side = existing.side.or(to_store.side);
+            *existing = to_store;
+            existing.side = keep_side;
+        } else {
+            st.config.peers.push(to_store);
+        }
+        st.config.normalize();
+        let _ = st.config.save_to(&st.settings_path);
+    }
+
+    let _ = write_pair_msg(
+        &mut stream,
+        &PairWireMsg::PairDone {
+            ok: true,
+            tag: pending.tag_done_b64,
+            error: String::new(),
+        },
+    );
+    let _ = ev_tx.send(InternalEvent::PairCompleted {
+        peer: peer_entry,
+        as_host: true,
+    });
+}
+
+fn run_join_pair_client(
+    host: String,
+    port: u16,
+    pin: String,
+    pair_id_hint: Option<String>,
+    req_ident: PairIdentity,
+    free_side: Option<Side>,
+    ev_tx: Sender<InternalEvent>,
+) {
+    let addr_str = format!("{host}:{port}");
+    let Ok(sock_addr) = addr_str.parse::<SocketAddr>().or_else(|_| {
+        use std::net::ToSocketAddrs;
+        addr_str
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or(())
+    }) else {
+        let _ = ev_tx.send(InternalEvent::PairFailed(format!(
+            "Invalid address: {host}:{port}"
+        )));
+        return;
+    };
+
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) else {
+        let _ = ev_tx.send(InternalEvent::PairFailed(format!(
+            "Could not reach {host}:{port} — check LAN / Windows Firewall"
+        )));
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // Note: when joining by manual IP without UDP beacon, `pair_id_hint` is derived from PIN
+    // only if beacon wasn't heard? Wait: EKE mask uses `pair_id`! So if `pair_id_hint` is empty,
+    // let's make `pair_id` deterministic `"direct"` when empty OR even better: let's have `pair_id`
+    // in EKE mask be `"winglide-pair"` so manual IP + 6-digit PIN works even across VLANs/VPNs
+    // where UDP broadcast is blocked!
+    let pair_id = pair_id_hint.unwrap_or_default();
+    let (client, nonce_b64, share_b64) =
+        PairClientState::start(pair_id.clone(), pin, req_ident.clone());
+
+    if write_pair_msg(
+        &mut stream,
+        &PairWireMsg::PairStart {
+            pair_id: pair_id.clone(),
+            nonce: nonce_b64,
+            share: share_b64,
+            id: req_ident.id,
+            name: req_ident.name,
+            port: req_ident.port,
+            hw_mac: req_ident.hw_mac,
+        },
+    )
+    .is_err()
+    {
+        let _ = ev_tx.send(InternalEvent::PairFailed("Connection closed during pairing".into()));
+        return;
+    }
+
+    let Ok(PairWireMsg::PairAnswer {
+        ok,
+        share,
+        tag,
+        id,
+        name,
+        port: host_port,
+        hw_mac,
+        error,
+    }) = read_pair_msg(&mut stream)
+    else {
+        let _ = ev_tx.send(InternalEvent::PairFailed("No pairing response from host".into()));
+        return;
+    };
+
+    if !ok {
+        let _ = ev_tx.send(InternalEvent::PairFailed(if error.is_empty() {
+            "Host refused pairing".into()
+        } else {
+            error
+        }));
+        return;
+    }
+
+    let host_ident = PairIdentity {
+        id: id.clone(),
+        name: config::truncate_chars(name.trim(), 48),
+        port: host_port,
+        hw_mac: hw_mac.clone(),
+    };
+
+    let verified = match client.verify_answer(&share, &tag, host_ident) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = write_pair_msg(
+                &mut stream,
+                &PairWireMsg::PairConfirm {
+                    pair_id,
+                    tag: String::new(),
+                },
+            );
+            let _ = ev_tx.send(InternalEvent::PairFailed(e.into()));
+            return;
+        }
+    };
+
+    if write_pair_msg(
+        &mut stream,
+        &PairWireMsg::PairConfirm {
+            pair_id,
+            tag: verified.tag_a_b64.clone(),
+        },
+    )
+    .is_err()
+    {
+        let _ = ev_tx.send(InternalEvent::PairFailed("Lost connection confirming pair".into()));
+        return;
+    }
+
+    match read_pair_msg(&mut stream) {
+        Ok(PairWireMsg::PairDone { ok: true, tag, .. }) => {
+            if let Err(e) = verified.verify_done(&tag) {
+                let _ = ev_tx.send(InternalEvent::PairFailed(e.into()));
+                return;
+            }
+            let peer = PeerEntry {
+                id: verified.host_ident.id,
+                name: verified.host_ident.name,
+                label: String::new(),
+                host,
+                host_pinned: false,
+                port: if verified.host_ident.port > 0 {
+                    verified.host_ident.port
+                } else {
+                    port
+                },
+                token: verified.token,
+                side: free_side,
+                source_monitor: None,
+                side_set_at: if free_side.is_some() {
+                    config::unix_now()
+                } else {
+                    0
+                },
+                side_by: String::new(),
+                send_enabled: true,
+                allow_drive: true,
+                paired_at: config::unix_now(),
+                hw_mac,
+                paired_with: Vec::new(),
+            };
+            let _ = ev_tx.send(InternalEvent::PairCompleted {
+                peer,
+                as_host: false,
+            });
+        }
+        Ok(PairWireMsg::PairDone { error, .. }) => {
+            let _ = ev_tx.send(InternalEvent::PairFailed(if error.is_empty() {
+                "Host rejected pairing confirmation".into()
+            } else {
+                error
+            }));
+        }
+        _ => {
+            let _ = ev_tx.send(InternalEvent::PairFailed(
+                "Did not receive final pairing receipt".into(),
+            ));
+        }
+    }
+}
+
+fn run_inbound_link(
+    mut stream: TcpStream,
+    raw_pre: [u8; PREAMBLE_LEN],
+    peer_ip: String,
+    shared: Arc<Mutex<SharedCore>>,
+    ev_tx: Sender<InternalEvent>,
+    driver: Arc<dyn InputDriver>,
+) {
+    let Ok(init_pre) = Preamble::decode(&raw_pre) else {
+        return;
+    };
+    let matched = {
+        let st = shared.lock().unwrap();
+        let peer = st
+            .config
+            .peers
+            .iter()
+            .find(|p| crypto::constant_time_eq(&crypto::key_id_from_token(&p.token), &init_pre.key_id))
+            .cloned();
+        peer.map(|p| {
+            (
+                p,
+                st.config.machine_id.clone(),
+                st.config.machine_name.clone(),
+                st.paired_ids(),
+            )
+        })
+    };
+    let Some((peer, my_id, my_name, paired_ids)) = matched else {
+        return;
+    };
+
+    let sec_r = crypto::random_bytes::<32>();
+    let mut prefix_r = crypto::random_bytes::<8>();
+    while prefix_r == init_pre.nonce_prefix {
+        prefix_r = crypto::random_bytes::<8>();
+    }
+    let resp_pre = Preamble {
+        nonce_prefix: prefix_r,
+        key_id: init_pre.key_id,
+        pub_share: x25519(sec_r, X25519_BASEPOINT_BYTES),
+    };
+    if stream.write_all(&resp_pre.encode()).is_err() {
+        return;
+    }
+
+    let Ok((mut sealer, mut opener)) =
+        crypto::derive_link_ciphers(&peer.token, sec_r, &init_pre, &resp_pre, false)
+    else {
+        return;
+    };
+
+    let Ok(WireMsg::Hello {
+        version,
+        id,
+        name,
+        port,
+        paired_ids: remote_paired,
+        ..
+    }) = read_encrypted_msg(&mut stream, &mut opener, 8192)
+    else {
+        return;
+    };
+    if version != LINK_VERSION || id != peer.id {
+        let _ = write_encrypted_msg(
+            &mut stream,
+            &mut sealer,
+            &WireMsg::Welcome {
+                version: LINK_VERSION,
+                id: my_id,
+                name: my_name,
+                accepts: false,
+                monitors: Vec::new(),
+                paired_ids: Vec::new(),
+                error: Some("wrong_id".into()),
+            },
+        );
+        return;
+    }
+
+    let welcome = WireMsg::Welcome {
+        version: LINK_VERSION,
+        id: my_id,
+        name: my_name,
+        accepts: peer.allow_drive,
+        monitors: driver.monitors(),
+        paired_ids,
+        error: None,
+    };
+    if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
+        return;
+    }
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(3500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+
+    let (out_tx, out_rx) = mpsc::channel::<WireMsg>();
+    let _ = ev_tx.send(InternalEvent::InLinkUp {
+        peer_id: peer.id.clone(),
+        name,
+        host_ip: peer_ip,
+        port,
+        paired_ids: remote_paired,
+        tx: out_tx.clone(),
+    });
+
+    let writer = thread::spawn(move || {
+        while let Ok(msg) = out_rx.recv() {
+            if write_encrypted_msg(&mut write_stream, &mut sealer, &msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        match read_encrypted_msg(&mut stream, &mut opener, MAX_CLIPBOARD_FRAME) {
+            Ok(WireMsg::Ping { probe_id, sent_us }) => {
+                let _ = out_tx.send(WireMsg::Pong { probe_id, sent_us });
+            }
+            Ok(msg) => {
+                let _ = ev_tx.send(InternalEvent::InLinkMsg {
+                    peer_id: peer.id.clone(),
+                    msg,
+                });
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = ev_tx.send(InternalEvent::InLinkDown { peer_id: peer.id });
+    drop(out_tx);
+    let _ = writer.join();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_outbound_link(
+    peer: PeerEntry,
+    my_id: String,
+    my_name: String,
+    my_port: u16,
+    paired_ids: Vec<String>,
+    driver: Arc<dyn InputDriver>,
+    ev_tx: Sender<InternalEvent>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let addr_str = format!("{}:{}", peer.host, peer.port);
+    let Ok(sock_addr) = addr_str.parse::<SocketAddr>().or_else(|_| {
+        use std::net::ToSocketAddrs;
+        addr_str
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+            .ok_or(())
+    }) else {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Unresolvable address".into(),
+        });
+        return;
+    };
+
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200)) else {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Offline / unreachable".into(),
+        });
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let sec_i = crypto::random_bytes::<32>();
+    let init_pre = Preamble {
+        nonce_prefix: crypto::random_bytes::<8>(),
+        key_id: crypto::key_id_from_token(&peer.token),
+        pub_share: x25519(sec_i, X25519_BASEPOINT_BYTES),
+    };
+    if stream.write_all(&init_pre.encode()).is_err() {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Handshake send failed".into(),
+        });
+        return;
+    }
+
+    let mut raw_resp = [0u8; PREAMBLE_LEN];
+    if stream.read_exact(&mut raw_resp).is_err() {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Peer closed handshake (re-pair if removed)".into(),
+        });
+        return;
+    }
+    let Ok(resp_pre) = Preamble::decode(&raw_resp) else {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Protocol mismatch".into(),
+        });
+        return;
+    };
+    if resp_pre.key_id != init_pre.key_id {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Key ID mismatch".into(),
+        });
+        return;
+    }
+
+    let Ok((mut sealer, mut opener)) =
+        crypto::derive_link_ciphers(&peer.token, sec_i, &init_pre, &resp_pre, true)
+    else {
+        return;
+    };
+
+    let hello = WireMsg::Hello {
+        version: LINK_VERSION,
+        id: my_id.clone(),
+        name: my_name,
+        port: my_port,
+        hw_mac: String::new(),
+        monitors: driver.monitors(),
+        paired_ids: paired_ids.clone(),
+    };
+    if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
+        return;
+    }
+
+    let Ok(WireMsg::Welcome {
+        version,
+        id,
+        name,
+        accepts,
+        monitors,
+        paired_ids: remote_paired,
+        error,
+    }) = read_encrypted_msg(&mut stream, &mut opener, 8192)
+    else {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Authentication failed".into(),
+        });
+        return;
+    };
+
+    if let Some(err) = error {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: format!("Refused: {err}"),
+        });
+        return;
+    }
+    if version != LINK_VERSION || id != peer.id {
+        let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            peer_id: peer.id,
+            reason: "Unexpected machine ID".into(),
+        });
+        return;
+    }
+
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(3500)));
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+
+    let (out_tx, out_rx) = mpsc::channel::<WireMsg>();
+    if let Some(side) = peer.side {
+        let _ = out_tx.send(WireMsg::Arrangement {
+            side_facing_you: Some(side),
+            set_at: peer.side_set_at,
+            by: if peer.side_by.is_empty() {
+                my_id.clone()
+            } else {
+                peer.side_by.clone()
+            },
+            paired_ids,
+        });
+    }
+
+    let _ = ev_tx.send(InternalEvent::OutLinkUp {
+        peer_id: peer.id.clone(),
+        name,
+        accepts,
+        monitors,
+        paired_ids: remote_paired,
+        tx: out_tx.clone(),
+    });
+
+    // Heartbeat & RTT probe thread (every 900 ms)
+    let hb_tx = out_tx.clone();
+    let sht_hb = Arc::clone(&shutdown);
+    thread::spawn(move || {
+        let mut probe_id = 1u64;
+        while !sht_hb.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(900));
+            let now_us = monotonic_ms() * 1000;
+            if hb_tx
+                .send(WireMsg::Ping {
+                    probe_id,
+                    sent_us: now_us,
+                })
+                .is_err()
+            {
+                break;
+            }
+            probe_id += 1;
+        }
+    });
+
+    let writer = thread::spawn(move || {
+        while let Ok(msg) = out_rx.recv() {
+            if write_encrypted_msg(&mut write_stream, &mut sealer, &msg).is_err() {
+                break;
+            }
+        }
+    });
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match read_encrypted_msg(&mut stream, &mut opener, MAX_CLIPBOARD_FRAME) {
+            Ok(msg) => {
+                let _ = ev_tx.send(InternalEvent::OutLinkMsg {
+                    peer_id: peer.id.clone(),
+                    msg,
+                });
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = ev_tx.send(InternalEvent::OutLinkDown {
+        peer_id: peer.id,
+        reason: "Disconnected".into(),
+    });
+    drop(out_tx);
+    let _ = writer.join();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_coordinator_loop(
+    shared: Arc<Mutex<SharedCore>>,
+    snapshot: Arc<RwLock<MeshSnapshot>>,
+    capture_ctl: Arc<CaptureControl>,
+    driver: Arc<dyn InputDriver>,
+    cmd_rx: Receiver<MeshCommand>,
+    ev_rx: Receiver<InternalEvent>,
+    ev_tx: Sender<InternalEvent>,
+    capture_rx: Receiver<CapturedEvent>,
+    bound_port: u16,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut local_edge = EdgeEngine::new(120);
+    let mut driven_edge = EdgeEngine::new(120);
+    let mut cached_monitors = driver.monitors();
+    let mut last_mon_refresh = Instant::now();
+    let mut last_snap_sync = Instant::now();
+    let mut last_ack_sent = Instant::now();
+    let mut highest_in_seq: u64 = 0;
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if last_mon_refresh.elapsed() >= Duration::from_secs(2) {
+            let fresh = driver.monitors();
+            if fresh != cached_monitors {
+                cached_monitors = fresh.clone();
+                let st = shared.lock().unwrap();
+                for l in st.out_links.values() {
+                    let _ = l.tx.send(WireMsg::MonitorsUpdate {
+                        monitors: fresh.clone(),
+                    });
+                }
+                for l in st.in_links.values() {
+                    let _ = l.tx.send(WireMsg::MonitorsUpdate {
+                        monitors: fresh.clone(),
+                    });
+                }
+            }
+            last_mon_refresh = Instant::now();
+        }
+
+        let mut dirty = false;
+
+        // 1. Drain UI Commands
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            dirty = true;
+            match cmd {
+                MeshCommand::Shutdown => {
+                    shutdown.store(true, Ordering::SeqCst);
+                    capture_ctl.set_redirecting(false);
+                    driver.release_all_injected();
+                    return;
+                }
+                MeshCommand::SetPaused(paused) => {
+                    let mut st = shared.lock().unwrap();
+                    st.config.paused = paused;
+                    let _ = st.config.save_to(&st.settings_path);
+                    capture_ctl.paused.store(paused, Ordering::Relaxed);
+                    if paused {
+                        end_driving(&mut st, &capture_ctl);
+                        end_driven(&mut st, &driver, true);
+                        st.log("Crossing paused");
+                    } else {
+                        st.log("Crossing resumed");
+                    }
+                }
+                MeshCommand::UpdateConfig(mut next_cfg) => {
+                    let mut st = shared.lock().unwrap();
+                    next_cfg.machine_id = st.config.machine_id.clone();
+                    next_cfg.peers = st.config.peers.clone();
+                    next_cfg.normalize();
+                    capture_ctl.paused.store(next_cfg.paused, Ordering::Relaxed);
+                    capture_ctl.apply_trigger_config(
+                        next_cfg.shortcut_enabled,
+                        next_cfg.trigger_vk,
+                        next_cfg.trigger_style,
+                        next_cfg.double_tap_ms,
+                    );
+                    st.config = next_cfg;
+                    let _ = st.config.save_to(&st.settings_path);
+                }
+                MeshCommand::AssignSide { peer_id, side } => {
+                    let mut st = shared.lock().unwrap();
+                    let assigned = st.config.assign_peer_side(&peer_id, side);
+                    let _ = st.config.save_to(&st.settings_path);
+                    let set_at = config::unix_now();
+                    let my_id = st.config.machine_id.clone();
+                    let paired_ids = st.paired_ids();
+                    if let Some(link) = st.out_links.get(&peer_id) {
+                        let _ = link.tx.send(WireMsg::Arrangement {
+                            side_facing_you: assigned,
+                            set_at,
+                            by: my_id,
+                            paired_ids,
+                        });
+                    }
+                }
+                MeshCommand::AssignPeerMonitor {
+                    peer_id,
+                    source_monitor,
+                } => {
+                    let mut st = shared.lock().unwrap();
+                    let cur_side = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == peer_id)
+                        .and_then(|p| p.side);
+                    st.config
+                        .assign_peer_side_scoped(&peer_id, cur_side, source_monitor);
+                    let _ = st.config.save_to(&st.settings_path);
+                }
+                MeshCommand::SetPeerFlags {
+                    peer_id,
+                    send_enabled,
+                    allow_drive,
+                } => {
+                    let mut st = shared.lock().unwrap();
+                    if let Some(p) = st.config.peers.iter_mut().find(|p| p.id == peer_id) {
+                        p.send_enabled = send_enabled;
+                        p.allow_drive = allow_drive;
+                    }
+                    let _ = st.config.save_to(&st.settings_path);
+                    if !send_enabled && st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                        end_driving(&mut st, &capture_ctl);
+                    }
+                    if !send_enabled {
+                        st.out_links.remove(&peer_id);
+                    }
+                    if !allow_drive && st.driven_by.as_ref().is_some_and(|(id, _)| id == &peer_id) {
+                        end_driven(&mut st, &driver, true);
+                    }
+                    if let Some(in_l) = st.in_links.get(&peer_id) {
+                        let _ = in_l.tx.send(WireMsg::AcceptsUpdate {
+                            accepts: allow_drive,
+                        });
+                    }
+                }
+                MeshCommand::RemovePeer(peer_id) => {
+                    let mut st = shared.lock().unwrap();
+                    if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                        end_driving(&mut st, &capture_ctl);
+                    }
+                    if st.driven_by.as_ref().is_some_and(|(id, _)| id == &peer_id) {
+                        end_driven(&mut st, &driver, false);
+                    }
+                    st.out_links.remove(&peer_id);
+                    st.in_links.remove(&peer_id);
+                    st.config.peers.retain(|p| p.id != peer_id);
+                    let _ = st.config.save_to(&st.settings_path);
+                    st.log("Removed paired laptop");
+                }
+                MeshCommand::StartPairHost => {
+                    let mut st = shared.lock().unwrap();
+                    let pin = crypto::generate_six_digit_pin();
+                    // Note: empty `pair_id` in EKE mask makes both UDP-discovered and direct-IP
+                    // pairing work seamlessly without requiring broadcast visibility!
+                    let pair_id = String::new();
+                    st.pair_host = Some(ActivePairHost {
+                        pin: pin.clone(),
+                        pair_id,
+                        expires_at: Instant::now() + Duration::from_secs(60),
+                        consumed: false,
+                    });
+                    st.pair_notice = None;
+                    st.log(format!("Showing 6-digit pairing code {pin} (60s)"));
+                }
+                MeshCommand::CancelPairHost => {
+                    let mut st = shared.lock().unwrap();
+                    st.pair_host = None;
+                }
+                MeshCommand::JoinPair { host, port, pin } => {
+                    let (req_ident, free_side) = {
+                        let mut st = shared.lock().unwrap();
+                        st.pair_notice = Some((true, format!("Pairing with {host}:{port}…"), Instant::now()));
+                        (
+                            PairIdentity {
+                                id: st.config.machine_id.clone(),
+                                name: st.config.machine_name.clone(),
+                                port: bound_port,
+                                hw_mac: String::new(),
+                            },
+                            st.config.next_free_side(),
+                        )
+                    };
+                    let tx_p = ev_tx.clone();
+                    thread::spawn(move || {
+                        run_join_pair_client(
+                            host,
+                            port,
+                            pin,
+                            Some(String::new()),
+                            req_ident,
+                            free_side,
+                            tx_p,
+                        )
+                    });
+                }
+                MeshCommand::SendInputTo(peer_id) => {
+                    let mut st = shared.lock().unwrap();
+                    start_driving_peer(&mut st, &peer_id, None, 0.5, &capture_ctl);
+                }
+                MeshCommand::BringInputHome => {
+                    let mut st = shared.lock().unwrap();
+                    if st.driving_peer.is_some() {
+                        end_driving(&mut st, &capture_ctl);
+                        local_edge.arm_arrival_grace(Instant::now());
+                    }
+                    if st.driven_by.is_some() {
+                        end_driven(&mut st, &driver, true);
+                    }
+                }
+                MeshCommand::WakePeer(peer_id) => {
+                    let mac = {
+                        let st = shared.lock().unwrap();
+                        st.config
+                            .peers
+                            .iter()
+                            .find(|p| p.id == peer_id)
+                            .map(|p| p.hw_mac.clone())
+                            .unwrap_or_default()
+                    };
+                    if send_wol(&mac) {
+                        shared.lock().unwrap().log("Sent Wake-on-LAN magic packet");
+                    }
+                }
+            }
+        }
+
+        // 2. Drain Network & Pairing Events
+        while let Ok(ev) = ev_rx.try_recv() {
+            dirty = true;
+            let mut st = shared.lock().unwrap();
+            match ev {
+                InternalEvent::BeaconSeen { from_ip, beacon } => {
+                    let key = beacon
+                        .machine_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{from_ip}:{}", beacon.port));
+                    // Auto-heal unpinned peer IP if laptop moved DHCP addresses
+                    if let Some(mid) = &beacon.machine_id {
+                        let not_linked = !st.out_links.contains_key(mid);
+                        if not_linked
+                            && let Some(peer) = st
+                                .config
+                                .peers
+                                .iter_mut()
+                                .find(|p| &p.id == mid && !p.host_pinned)
+                            && peer.host != from_ip
+                        {
+                            peer.host = from_ip.clone();
+                            let _ = st.config.save_to(&st.settings_path);
+                        }
+                    }
+                    st.nearby.insert(
+                        key,
+                        NearbyRecord {
+                            name: beacon.name,
+                            host: from_ip,
+                            port: beacon.port,
+                            pair_id: beacon.pair_id,
+                            machine_id: beacon.machine_id,
+                            seen_at: Instant::now(),
+                        },
+                    );
+                }
+                InternalEvent::PairCompleted { mut peer, as_host } => {
+                    st.pair_host = None;
+                    let my_id = st.config.machine_id.clone();
+                    if peer.side.is_some() && peer.side_by.is_empty() {
+                        peer.side_by = my_id;
+                    }
+                    let peer_name = peer.name.clone();
+                    let peer_side = peer.side;
+                    if let Some(existing) = st.config.peers.iter_mut().find(|p| p.id == peer.id) {
+                        let keep_side = existing.side.or(peer.side);
+                        *existing = peer;
+                        existing.side = keep_side;
+                    } else {
+                        st.config.peers.push(peer);
+                    }
+                    st.config.normalize();
+                    let _ = st.config.save_to(&st.settings_path);
+                    let side_msg = peer_side
+                        .map(|s| format!(" on {} edge", s.title()))
+                        .unwrap_or_default();
+                    let summary = format!("Paired with {peer_name}{side_msg}");
+                    st.pair_notice = Some((true, summary.clone(), Instant::now()));
+                    st.log(if as_host {
+                        format!("{summary} (hosted code)")
+                    } else {
+                        summary
+                    });
+                }
+                InternalEvent::PairFailed(err) => {
+                    st.pair_host = None;
+                    st.pair_notice = Some((false, err.clone(), Instant::now()));
+                    st.log(format!("Pairing failed: {err}"));
+                }
+                InternalEvent::OutLinkUp {
+                    peer_id,
+                    name,
+                    accepts,
+                    monitors,
+                    paired_ids,
+                    tx,
+                } => {
+                    if let Some(p) = st.config.peers.iter_mut().find(|p| p.id == peer_id) {
+                        p.name = name.clone();
+                        p.paired_with = paired_ids;
+                    }
+                    st.out_links.insert(
+                        peer_id.clone(),
+                        OutLinkEntry {
+                            tx,
+                            accepts,
+                            rtt_us: None,
+                            status: "Connected".into(),
+                            monitors,
+                        },
+                    );
+                    st.log(format!("Connected to {name}"));
+                    // Refresh `reach` on any currently driven machine so 3-laptop chaining knows `peer_id` is live!
+                    refresh_driven_reach(&mut st);
+                }
+                InternalEvent::OutLinkDown { peer_id, reason } => {
+                    st.out_links.remove(&peer_id);
+                    if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                        end_driving(&mut st, &capture_ctl);
+                        local_edge.arm_arrival_grace(Instant::now());
+                        st.log("Active remote link dropped — input returned home");
+                    } else if let Some(entry) = st.out_links.get_mut(&peer_id) {
+                        entry.status = reason;
+                    }
+                    refresh_driven_reach(&mut st);
+                }
+                InternalEvent::OutLinkMsg { peer_id, msg } => match msg {
+                    WireMsg::Pong { sent_us, .. } => {
+                        let now_us = monotonic_ms() * 1000;
+                        let rtt = now_us.saturating_sub(sent_us);
+                        if let Some(l) = st.out_links.get_mut(&peer_id) {
+                            l.rtt_us = Some(rtt);
+                        }
+                        if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                            capture_ctl.touch_heartbeat();
+                        }
+                    }
+                    WireMsg::Ack { held_us, .. } => {
+                        let _ = held_us;
+                        if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                            capture_ctl.touch_heartbeat();
+                        }
+                    }
+                    WireMsg::Accept { route } => {
+                        if st.driving_peer.as_deref() == Some(peer_id.as_str())
+                            && route == st.route_counter
+                        {
+                            capture_ctl.touch_heartbeat();
+                        }
+                    }
+                    WireMsg::Refuse { route, reason } => {
+                        if st.driving_peer.as_deref() == Some(peer_id.as_str())
+                            && route == st.route_counter
+                        {
+                            end_driving(&mut st, &capture_ctl);
+                            local_edge.arm_arrival_grace(Instant::now());
+                            st.log(format!("Remote laptop refused focus ({reason})"));
+                        }
+                    }
+                    WireMsg::AcceptsUpdate { accepts } => {
+                        if let Some(l) = st.out_links.get_mut(&peer_id) {
+                            l.accepts = accepts;
+                        }
+                        if !accepts && st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                            end_driving(&mut st, &capture_ctl);
+                        }
+                        refresh_driven_reach(&mut st);
+                    }
+                    WireMsg::MonitorsUpdate { monitors } => {
+                        if let Some(l) = st.out_links.get_mut(&peer_id) {
+                            l.monitors = monitors;
+                        }
+                    }
+                    WireMsg::Arrangement {
+                        side_facing_you,
+                        set_at,
+                        by,
+                        paired_ids,
+                    } => {
+                        apply_incoming_arrangement(
+                            &mut st,
+                            &peer_id,
+                            side_facing_you,
+                            set_at,
+                            &by,
+                            paired_ids,
+                        );
+                    }
+                    WireMsg::Clipboard {
+                        hash,
+                        text,
+                        image_zlib_b64,
+                        width,
+                        height,
+                    } => {
+                        if st.config.clipboard_sync {
+                            st.last_clipboard_hash_by_peer.insert(peer_id.clone(), hash);
+                            let payload = clipboard_sync::ClipboardPayload {
+                                hash,
+                                text,
+                                image_b64: image_zlib_b64,
+                                width,
+                                height,
+                            };
+                            let _ = clipboard_sync::apply_remote_clipboard(&payload);
+                        }
+                    }
+                    WireMsg::Switch {
+                        next,
+                        arrival_side,
+                        offset,
+                        ..
+                    } => {
+                        if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                            if next == st.config.machine_id {
+                                // Crossing back home to this laptop!
+                                end_driving(&mut st, &capture_ctl);
+                                if let Some(arr) = arrival_side {
+                                    let (lx, ly) = landing_position(&cached_monitors, arr, offset);
+                                    driver.set_cursor_pos(lx, ly);
+                                    let mon = active_edge_monitor(&cached_monitors, (lx, ly), arr);
+                                    if st.config.edge_glow {
+                                        st.glow = Some((arr, mon, 1.0, true, Instant::now()));
+                                    }
+                                }
+                                local_edge.arm_arrival_grace(Instant::now());
+                            } else {
+                                // 3-Laptop Direct Chain Handover (`A` was driving `B`, `B` hit edge toward `C` -> `A` now drives `C`!)
+                                let can_hop = st.out_links.get(&next).is_some_and(|l| l.accepts);
+                                if can_hop {
+                                    // Let go of B first, naming C
+                                    let new_route = st.route_counter + 1;
+                                    if let Some(old_link) = st.out_links.get(&peer_id) {
+                                        let _ = old_link.tx.send(WireMsg::Focus {
+                                            route: new_route,
+                                            target: next.clone(),
+                                            arrival_side: None,
+                                            offset: 0.5,
+                                            resistance_px: st.config.resistance_px,
+                                            reach: Vec::new(),
+                                        });
+                                    }
+                                    st.driving_peer = None;
+                                    start_driving_peer(
+                                        &mut st,
+                                        &next,
+                                        arrival_side,
+                                        offset,
+                                        &capture_ctl,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                InternalEvent::InLinkUp {
+                    peer_id,
+                    name,
+                    host_ip,
+                    port,
+                    paired_ids,
+                    tx,
+                    ..
+                } => {
+                    let mut saved = false;
+                    if let Some(p) = st.config.peers.iter_mut().find(|p| p.id == peer_id) {
+                        p.name = name;
+                        p.paired_with = paired_ids;
+                        if port > 0 && !p.host_pinned && !host_ip.is_empty() && p.host != host_ip {
+                            p.host = host_ip;
+                            saved = true;
+                        }
+                    }
+                    if saved {
+                        let _ = st.config.save_to(&st.settings_path);
+                    }
+                    st.in_links.insert(peer_id, InLinkEntry { tx });
+                }
+                InternalEvent::InLinkDown { peer_id } => {
+                    st.in_links.remove(&peer_id);
+                    if st.driven_by.as_ref().is_some_and(|(id, _)| id == &peer_id) {
+                        end_driven(&mut st, &driver, false);
+                        st.log("Remote controller disconnected — released input");
+                    }
+                }
+                InternalEvent::InLinkMsg { peer_id, msg } => {
+                    handle_inbound_peer_msg(
+                        &mut st,
+                        &peer_id,
+                        msg,
+                        &driver,
+                        &cached_monitors,
+                        &mut driven_edge,
+                        &mut highest_in_seq,
+                        &mut last_ack_sent,
+                    );
+                }
+            }
+        }
+
+        // 3. Drain Local Hardware Input Events (Raw Mouse Deltas, Keys, Buttons, Trigger)
+        let mut processed_input = 0usize;
+        while processed_input < 256 {
+            let Ok(cev) = capture_rx.try_recv() else {
+                break;
+            };
+            processed_input += 1;
+            let mut st = shared.lock().unwrap();
+            match cev {
+                CapturedEvent::PanicHome => {
+                    end_driving(&mut st, &capture_ctl);
+                    end_driven(&mut st, &driver, true);
+                    local_edge.arm_arrival_grace(Instant::now());
+                    st.log("Emergency shortcut pressed — input returned home");
+                    dirty = true;
+                }
+                CapturedEvent::TriggerToggle => {
+                    dirty = true;
+                    if st.driving_peer.is_some() {
+                        end_driving(&mut st, &capture_ctl);
+                        local_edge.arm_arrival_grace(Instant::now());
+                    } else if st.driven_by.is_some() {
+                        end_driven(&mut st, &driver, true);
+                    } else if let Some(target) = pick_shortcut_peer(&st) {
+                        start_driving_peer(&mut st, &target, None, 0.5, &capture_ctl);
+                    }
+                }
+                CapturedEvent::TriggerHold(down) => {
+                    dirty = true;
+                    if down {
+                        if st.driving_peer.is_none()
+                            && st.driven_by.is_none()
+                            && let Some(target) = pick_shortcut_peer(&st)
+                        {
+                            start_driving_peer(&mut st, &target, None, 0.5, &capture_ctl);
+                        }
+                    } else if st.driving_peer.is_some() {
+                        end_driving(&mut st, &capture_ctl);
+                        local_edge.arm_arrival_grace(Instant::now());
+                    }
+                }
+                CapturedEvent::RawDelta { dx, dy } => {
+                    if let Some(peer_id) = st.driving_peer.clone() {
+                        // Stream scaled relative motion directly to the active remote laptop
+                        let spd = st.config.pointer_speed;
+                        let sx = dx as f32 * spd + st.frac_x;
+                        let sy = dy as f32 * spd + st.frac_y;
+                        let ix = sx.trunc() as i32;
+                        let iy = sy.trunc() as i32;
+                        st.frac_x = sx - ix as f32;
+                        st.frac_y = sy - iy as f32;
+                        if ix != 0 || iy != 0 {
+                            st.seq_counter += 1;
+                            let seq = st.seq_counter;
+                            if let Some(link) = st.out_links.get(&peer_id) {
+                                let _ = link.tx.send(WireMsg::MouseMove {
+                                    seq,
+                                    dx: ix,
+                                    dy: iy,
+                                });
+                            }
+                        }
+                    } else if let Some((owner_id, route)) = st.driven_by.clone() {
+                        // Local physical mouse moved on a driven laptop -> check return/onward edge!
+                        check_driven_edge_crossing(
+                            &mut st,
+                            &owner_id,
+                            route,
+                            dx,
+                            dy,
+                            &driver,
+                            &cached_monitors,
+                            &mut driven_edge,
+                        );
+                    } else if !st.config.paused {
+                        // Local home desktop: check outer screen edges for crossing to Laptop 2 or 3!
+                        let zones: Vec<EdgeZoneConfig> = st
+                            .config
+                            .peers
+                            .iter()
+                            .filter_map(|p| {
+                                let side = p.side?;
+                                if p.send_enabled
+                                    && st.out_links.get(&p.id).is_some_and(|l| l.accepts)
+                                {
+                                    Some(EdgeZoneConfig {
+                                        peer_id: p.id.clone(),
+                                        side,
+                                        source_monitor: p.source_monitor,
+                                    })
+                                } else {
+                                    None
+                                }
+                            })
+                            .collect();
+                        local_edge.set_zones(&zones, st.config.resistance_px);
+
+                        let dragging_blocked = st.config.block_while_dragging
+                            && capture_ctl.held_buttons_mask.load(Ordering::Relaxed) != 0;
+                        let fullscreen_blocked = st.config.hold_fullscreen
+                            && driver.is_fullscreen_active(&cached_monitors);
+                        let pos = driver.cursor_pos();
+
+                        match local_edge.feed(
+                            &cached_monitors,
+                            pos,
+                            dx,
+                            dy,
+                            dragging_blocked || fullscreen_blocked,
+                            Instant::now(),
+                        ) {
+                            EdgeOutcome::Pass { max_pressure } => {
+                                if max_pressure <= 0.01
+                                    && st.glow.as_ref().is_some_and(|g| !g.3 && g.4.elapsed() > Duration::from_millis(90))
+                                {
+                                    st.glow = None;
+                                    dirty = true;
+                                }
+                            }
+                            EdgeOutcome::Hold {
+                                side,
+                                pressure,
+                                clamped_pos,
+                                ..
+                            } => {
+                                driver.set_cursor_pos(clamped_pos.0, clamped_pos.1);
+                                if st.config.edge_glow && pressure > 0.02 {
+                                    let mon = active_edge_monitor(&cached_monitors, clamped_pos, side);
+                                    st.glow = Some((side, mon, pressure, false, Instant::now()));
+                                    dirty = true;
+                                }
+                            }
+                            EdgeOutcome::Cross {
+                                peer_id,
+                                departure_side,
+                                arrival_side,
+                                offset,
+                            } => {
+                                if st.config.edge_glow {
+                                    let mon = active_edge_monitor(&cached_monitors, pos, departure_side);
+                                    st.glow = Some((departure_side, mon, 1.0, true, Instant::now()));
+                                }
+                                start_driving_peer(
+                                    &mut st,
+                                    &peer_id,
+                                    Some(arrival_side),
+                                    offset,
+                                    &capture_ctl,
+                                );
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+                CapturedEvent::Key {
+                    vk,
+                    scan,
+                    extended,
+                    down,
+                } => {
+                    if let Some(peer_id) = st.driving_peer.clone() {
+                        st.seq_counter += 1;
+                        let seq = st.seq_counter;
+                        if let Some(link) = st.out_links.get(&peer_id) {
+                            let _ = link.tx.send(WireMsg::Key {
+                                seq,
+                                vk,
+                                scan,
+                                extended,
+                                down,
+                            });
+                        }
+                    }
+                }
+                CapturedEvent::MouseButton { button, down } => {
+                    if let Some(peer_id) = st.driving_peer.clone() {
+                        st.seq_counter += 1;
+                        let seq = st.seq_counter;
+                        if let Some(link) = st.out_links.get(&peer_id) {
+                            let _ = link.tx.send(WireMsg::MouseButton { seq, button, down });
+                        }
+                    }
+                }
+                CapturedEvent::MouseWheel { horizontal, delta } => {
+                    if let Some(peer_id) = st.driving_peer.clone() {
+                        st.seq_counter += 1;
+                        let seq = st.seq_counter;
+                        let mut scaled = (delta as f32 * st.config.scroll_speed).round() as i32;
+                        if st.config.natural_scroll {
+                            scaled = -scaled;
+                        }
+                        if scaled != 0
+                            && let Some(link) = st.out_links.get(&peer_id)
+                        {
+                            let _ = link.tx.send(WireMsg::MouseWheel {
+                                seq,
+                                horizontal,
+                                delta: scaled,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Periodic cleanup & Snapshot publish for GPUI
+        if dirty || last_snap_sync.elapsed() >= Duration::from_millis(80) {
+            let mut st = shared.lock().unwrap();
+            if st
+                .pair_host
+                .as_ref()
+                .is_some_and(|p| p.consumed || Instant::now() >= p.expires_at)
+            {
+                st.pair_host = None;
+            }
+            if st
+                .glow
+                .as_ref()
+                .is_some_and(|g| g.4.elapsed() >= Duration::from_millis(if g.3 { 280 } else { 140 }))
+            {
+                st.glow = None;
+            }
+            st.nearby
+                .retain(|_, n| n.seen_at.elapsed() < Duration::from_secs(12));
+
+            let mut peer_status = BTreeMap::new();
+            for p in &st.config.peers {
+                let out = st.out_links.get(&p.id);
+                let in_l = st.in_links.contains_key(&p.id);
+                let connected_out = out.is_some();
+                let accepts = out.is_some_and(|l| l.accepts);
+                let rtt_ms = out.and_then(|l| l.rtt_us).map(|u| u as f32 / 1000.0);
+                let status_text = if !p.send_enabled && !p.allow_drive {
+                    "Directions off".into()
+                } else if st.driving_peer.as_deref() == Some(p.id.as_str()) {
+                    "Controlling now".into()
+                } else if st.driven_by.as_ref().is_some_and(|(id, _)| id == &p.id) {
+                    "Controlling this PC".into()
+                } else if connected_out && accepts {
+                    "Connected · Ready".into()
+                } else if connected_out {
+                    "Connected (receive-only)".into()
+                } else if in_l {
+                    "Inbound link up".into()
+                } else {
+                    "Reconnecting…".into()
+                };
+                peer_status.insert(
+                    p.id.clone(),
+                    PeerRuntimeStatus {
+                        connected_out,
+                        connected_in: in_l,
+                        accepts_input: accepts,
+                        rtt_ms,
+                        status_text,
+                        monitors: out.map(|l| l.monitors.clone()).unwrap_or_default(),
+                    },
+                );
+            }
+
+            let nearby: Vec<NearbyLaptop> = st
+                .nearby
+                .values()
+                .filter(|n| {
+                    n.machine_id
+                        .as_ref()
+                        .is_none_or(|id| !st.config.peers.iter().any(|p| &p.id == id))
+                })
+                .map(|n| NearbyLaptop {
+                    name: n.name.clone(),
+                    host: n.host.clone(),
+                    port: n.port,
+                    pair_id: n.pair_id.clone(),
+                    machine_id: n.machine_id.clone(),
+                    last_seen_secs_ago: n.seen_at.elapsed().as_secs(),
+                })
+                .collect();
+
+            let active_pair_code = st.pair_host.as_ref().map(|p| PairSessionView {
+                pin: p.pin.clone(),
+                pair_id: p.pair_id.clone(),
+                seconds_left: p.expires_at.saturating_duration_since(Instant::now()).as_secs(),
+            });
+
+            let active_glow = st.glow.as_ref().map(|(side, mon, pressure, flash, _)| ActiveGlow {
+                side: *side,
+                monitor: *mon,
+                pressure: *pressure,
+                flash: *flash,
+            });
+
+            let pair_notice = st
+                .pair_notice
+                .as_ref()
+                .filter(|(_, _, at)| at.elapsed() < Duration::from_secs(10))
+                .map(|(ok, msg, _)| (*ok, msg.clone()));
+
+            if let Ok(mut snap) = snapshot.write() {
+                snap.config = st.config.clone();
+                snap.local_monitors = cached_monitors.clone();
+                snap.driving_peer = st.driving_peer.clone();
+                snap.driven_by_peer = st.driven_by.as_ref().map(|(id, _)| id.clone());
+                snap.peer_status = peer_status;
+                snap.nearby = nearby;
+                snap.active_pair_code = active_pair_code;
+                snap.pair_notice = pair_notice;
+                snap.active_glow = active_glow;
+                snap.logs = st.logs.clone();
+            }
+            last_snap_sync = Instant::now();
+        }
+
+        thread::sleep(Duration::from_millis(4));
+    }
+}
+
+fn pick_shortcut_peer(st: &SharedCore) -> Option<String> {
+    if let Some(last) = &st.last_target_peer
+        && st.out_links.get(last).is_some_and(|l| l.accepts)
+    {
+        return Some(last.clone());
+    }
+    st.config
+        .peers
+        .iter()
+        .find(|p| p.send_enabled && st.out_links.get(&p.id).is_some_and(|l| l.accepts))
+        .map(|p| p.id.clone())
+}
+
+fn start_driving_peer(
+    st: &mut SharedCore,
+    peer_id: &str,
+    arrival_side: Option<Side>,
+    offset: f32,
+    capture_ctl: &Arc<CaptureControl>,
+) {
+    if st.config.paused {
+        return;
+    }
+    if !st.out_links.get(peer_id).is_some_and(|l| l.accepts) {
+        return;
+    }
+    st.route_counter += 1;
+    let route = st.route_counter;
+    let reach = st.connected_reachable_peers(peer_id);
+
+    // Prepare optional clipboard sync before input starts
+    let clip_msg = if st.config.clipboard_sync {
+        clipboard_sync::capture_local_clipboard().and_then(|cp| {
+            let prev = st.last_clipboard_hash_by_peer.get(peer_id).copied();
+            if prev == Some(cp.hash) {
+                None
+            } else {
+                st.last_clipboard_hash_by_peer
+                    .insert(peer_id.to_string(), cp.hash);
+                Some(WireMsg::Clipboard {
+                    hash: cp.hash,
+                    text: cp.text,
+                    image_zlib_b64: cp.image_b64,
+                    width: cp.width,
+                    height: cp.height,
+                })
+            }
+        })
+    } else {
+        None
+    };
+
+    if let Some(link) = st.out_links.get(peer_id) {
+        let _ = link.tx.send(WireMsg::Focus {
+            route,
+            target: peer_id.to_string(),
+            arrival_side,
+            offset,
+            resistance_px: st.config.resistance_px,
+            reach,
+        });
+        if let Some(cm) = clip_msg {
+            let _ = link.tx.send(cm);
+        }
+    }
+
+    st.driving_peer = Some(peer_id.to_string());
+    st.last_target_peer = Some(peer_id.to_string());
+    st.frac_x = 0.0;
+    st.frac_y = 0.0;
+    capture_ctl.set_redirecting(true);
+}
+
+fn end_driving(st: &mut SharedCore, capture_ctl: &Arc<CaptureControl>) {
+    capture_ctl.set_redirecting(false);
+    let Some(old_peer) = st.driving_peer.take() else {
+        return;
+    };
+    st.route_counter += 1;
+    let route = st.route_counter;
+    let my_id = st.config.machine_id.clone();
+    if let Some(link) = st.out_links.get(&old_peer) {
+        let _ = link.tx.send(WireMsg::Focus {
+            route,
+            target: my_id,
+            arrival_side: None,
+            offset: 0.5,
+            resistance_px: st.config.resistance_px,
+            reach: Vec::new(),
+        });
+    }
+}
+
+fn end_driven(st: &mut SharedCore, driver: &Arc<dyn InputDriver>, notify_owner: bool) {
+    driver.release_all_injected();
+    let Some((owner_id, route)) = st.driven_by.take() else {
+        return;
+    };
+    st.driven_reach.clear();
+    if notify_owner
+        && let Some(in_l) = st.in_links.get(&owner_id)
+    {
+        let _ = in_l.tx.send(WireMsg::Switch {
+            route,
+            next: owner_id,
+            arrival_side: None,
+            offset: 0.5,
+        });
+    }
+}
+
+fn refresh_driven_reach(st: &mut SharedCore) {
+    let Some(active) = st.driving_peer.clone() else {
+        return;
+    };
+    st.route_counter += 1;
+    let route = st.route_counter;
+    let reach = st.connected_reachable_peers(&active);
+    if let Some(link) = st.out_links.get(&active) {
+        let _ = link.tx.send(WireMsg::Focus {
+            route,
+            target: active,
+            arrival_side: None,
+            offset: 0.5,
+            resistance_px: st.config.resistance_px,
+            reach,
+        });
+    }
+}
+
+fn apply_incoming_arrangement(
+    st: &mut SharedCore,
+    peer_id: &str,
+    side_facing_me: Option<Side>,
+    set_at: u64,
+    by: &str,
+    paired_ids: Vec<String>,
+) {
+    let mirrored = side_facing_me.map(Side::opposite);
+    let mut changed = false;
+    if let Some(peer) = st.config.peers.iter_mut().find(|p| p.id == peer_id) {
+        peer.paired_with = paired_ids;
+        let newer = set_at > peer.side_set_at
+            || (set_at == peer.side_set_at && by > peer.side_by.as_str());
+        if newer && peer.side != mirrored {
+            peer.side = mirrored;
+            peer.side_set_at = set_at;
+            peer.side_by = by.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        // Ensure no other peer shares `mirrored`
+        if let Some(ms) = mirrored {
+            for other in &mut st.config.peers {
+                if other.id != peer_id && other.side == Some(ms) {
+                    other.side = None;
+                }
+            }
+        }
+        let _ = st.config.save_to(&st.settings_path);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_peer_msg(
+    st: &mut SharedCore,
+    peer_id: &str,
+    msg: WireMsg,
+    driver: &Arc<dyn InputDriver>,
+    monitors: &[MonitorRect],
+    driven_edge: &mut EdgeEngine,
+    highest_in_seq: &mut u64,
+    last_ack_sent: &mut Instant,
+) {
+    match msg {
+        WireMsg::Arrangement {
+            side_facing_you,
+            set_at,
+            by,
+            paired_ids,
+        } => {
+            apply_incoming_arrangement(st, peer_id, side_facing_you, set_at, &by, paired_ids);
+        }
+        WireMsg::Focus {
+            route,
+            target,
+            arrival_side,
+            offset,
+            resistance_px,
+            reach,
+        } => {
+            if target == st.config.machine_id {
+                let allowed = st
+                    .config
+                    .peers
+                    .iter()
+                    .find(|p| p.id == peer_id)
+                    .is_some_and(|p| p.allow_drive)
+                    && !st.config.paused
+                    && st.driving_peer.is_none();
+
+                let other_active = st.driven_by.as_ref().is_some_and(|(cur, _)| {
+                    cur != peer_id && st.driven_last_input_at.elapsed() < Duration::from_secs(3)
+                });
+
+                if !allowed || other_active {
+                    if let Some(in_l) = st.in_links.get(peer_id) {
+                        let _ = in_l.tx.send(WireMsg::Refuse {
+                            route,
+                            reason: if !allowed {
+                                "not_allowed".into()
+                            } else {
+                                "busy".into()
+                            },
+                        });
+                    }
+                    return;
+                }
+
+                if st
+                    .driven_by
+                    .as_ref()
+                    .is_some_and(|(cur, _)| cur != peer_id)
+                {
+                    end_driven(st, driver, true);
+                }
+
+                let is_fresh_take = st
+                    .driven_by
+                    .as_ref()
+                    .is_none_or(|(cur, _)| cur != peer_id);
+
+                st.driven_by = Some((peer_id.to_string(), route));
+                st.driven_last_input_at = Instant::now();
+                st.driven_reach = reach;
+                st.driven_resistance_px = resistance_px;
+
+                if let Some(in_l) = st.in_links.get(peer_id) {
+                    let _ = in_l.tx.send(WireMsg::Accept { route });
+                }
+
+                if is_fresh_take {
+                    if let Some(arr) = arrival_side {
+                        let (lx, ly) = landing_position(monitors, arr, offset);
+                        driver.set_cursor_pos(lx, ly);
+                        if st.config.edge_glow {
+                            let mon = active_edge_monitor(monitors, (lx, ly), arr);
+                            st.glow = Some((arr, mon, 1.0, true, Instant::now()));
+                        }
+                    }
+                    driven_edge.arm_arrival_grace(Instant::now());
+                }
+            } else if st
+                .driven_by
+                .as_ref()
+                .is_some_and(|(cur, _)| cur == peer_id)
+            {
+                // Owner released this laptop (returning home or hopping to Laptop 3) — send updated clipboard back if changed!
+                driver.release_all_injected();
+                st.driven_by = None;
+                st.driven_reach.clear();
+                if st.config.clipboard_sync
+                    && let Some(cp) = clipboard_sync::capture_local_clipboard()
+                    && st.last_clipboard_hash_by_peer.get(peer_id).copied() != Some(cp.hash)
+                {
+                    st.last_clipboard_hash_by_peer
+                        .insert(peer_id.to_string(), cp.hash);
+                    if let Some(in_l) = st.in_links.get(peer_id) {
+                        let _ = in_l.tx.send(WireMsg::Clipboard {
+                            hash: cp.hash,
+                            text: cp.text,
+                            image_zlib_b64: cp.image_b64,
+                            width: cp.width,
+                            height: cp.height,
+                        });
+                    }
+                }
+            }
+        }
+        WireMsg::Clipboard {
+            hash,
+            text,
+            image_zlib_b64,
+            width,
+            height,
+        } => {
+            if st.driven_by.as_ref().is_some_and(|(cur, _)| cur == peer_id)
+                && st.config.clipboard_sync
+            {
+                st.last_clipboard_hash_by_peer
+                    .insert(peer_id.to_string(), hash);
+                let payload = clipboard_sync::ClipboardPayload {
+                    hash,
+                    text,
+                    image_b64: image_zlib_b64,
+                    width,
+                    height,
+                };
+                let _ = clipboard_sync::apply_remote_clipboard(&payload);
+            }
+        }
+        WireMsg::Key {
+            seq,
+            vk,
+            scan,
+            extended,
+            down,
+        } => {
+            if st.driven_by.as_ref().is_some_and(|(cur, _)| cur == peer_id) {
+                st.driven_last_input_at = Instant::now();
+                driver.inject_key(vk, scan, extended, down);
+                maybe_ack(st, peer_id, seq, highest_in_seq, last_ack_sent);
+            }
+        }
+        WireMsg::MouseButton { seq, button, down } => {
+            if st.driven_by.as_ref().is_some_and(|(cur, _)| cur == peer_id) {
+                st.driven_last_input_at = Instant::now();
+                driver.inject_mouse_button(button, down);
+                maybe_ack(st, peer_id, seq, highest_in_seq, last_ack_sent);
+            }
+        }
+        WireMsg::MouseWheel {
+            seq,
+            horizontal,
+            delta,
+        } => {
+            if st.driven_by.as_ref().is_some_and(|(cur, _)| cur == peer_id) {
+                st.driven_last_input_at = Instant::now();
+                driver.inject_mouse_wheel(horizontal, delta);
+                maybe_ack(st, peer_id, seq, highest_in_seq, last_ack_sent);
+            }
+        }
+        WireMsg::MouseMove { seq, dx, dy } => {
+            if let Some((owner_id, route)) = st.driven_by.clone()
+                && owner_id == peer_id
+            {
+                st.driven_last_input_at = Instant::now();
+                driver.inject_mouse_move(dx, dy);
+                check_driven_edge_crossing(
+                    st,
+                    &owner_id,
+                    route,
+                    dx,
+                    dy,
+                    driver,
+                    monitors,
+                    driven_edge,
+                );
+                maybe_ack(st, peer_id, seq, highest_in_seq, last_ack_sent);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_driven_edge_crossing(
+    st: &mut SharedCore,
+    owner_id: &str,
+    route: u64,
+    dx: i32,
+    dy: i32,
+    driver: &Arc<dyn InputDriver>,
+    monitors: &[MonitorRect],
+    driven_edge: &mut EdgeEngine,
+) {
+    // Arm zones that lead back to `owner_id` OR onward to any peer in `owner`'s `reach` (3-PC chain!)
+    let zones: Vec<EdgeZoneConfig> = st
+        .config
+        .peers
+        .iter()
+        .filter_map(|p| {
+            let side = p.side?;
+            if p.id == owner_id || st.driven_reach.contains(&p.id) {
+                Some(EdgeZoneConfig {
+                    peer_id: p.id.clone(),
+                    side,
+                    source_monitor: p.source_monitor,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    driven_edge.set_zones(&zones, st.driven_resistance_px);
+
+    let pos = driver.cursor_pos();
+    match driven_edge.feed(monitors, pos, dx, dy, false, Instant::now()) {
+        EdgeOutcome::Hold {
+            side,
+            pressure,
+            clamped_pos,
+            ..
+        } => {
+            driver.set_cursor_pos(clamped_pos.0, clamped_pos.1);
+            if st.config.edge_glow && pressure > 0.02 {
+                let mon = active_edge_monitor(monitors, clamped_pos, side);
+                st.glow = Some((side, mon, pressure, false, Instant::now()));
+            }
+        }
+        EdgeOutcome::Cross {
+            peer_id: next_peer,
+            departure_side,
+            arrival_side,
+            offset,
+        } => {
+            if st.config.edge_glow {
+                let mon = active_edge_monitor(monitors, pos, departure_side);
+                st.glow = Some((departure_side, mon, 1.0, true, Instant::now()));
+            }
+            driven_edge.arm_arrival_grace(Instant::now());
+            if let Some(in_l) = st.in_links.get(owner_id) {
+                let _ = in_l.tx.send(WireMsg::Switch {
+                    route,
+                    next: next_peer,
+                    arrival_side: Some(arrival_side),
+                    offset,
+                });
+            }
+        }
+        EdgeOutcome::Pass { .. } => {}
+    }
+}
+
+fn maybe_ack(
+    st: &SharedCore,
+    peer_id: &str,
+    seq: u64,
+    highest: &mut u64,
+    last_sent: &mut Instant,
+) {
+    if seq > *highest {
+        *highest = seq;
+    }
+    if last_sent.elapsed() >= Duration::from_millis(15) {
+        if let Some(in_l) = st.in_links.get(peer_id) {
+            let _ = in_l.tx.send(WireMsg::Ack {
+                seq: *highest,
+                held_us: 0,
+            });
+        }
+        *last_sent = Instant::now();
+    }
+}
+
+fn send_wol(mac: &str) -> bool {
+    let bytes: Vec<u8> = mac
+        .split([':', '-'])
+        .filter_map(|part| u8::from_str_radix(part.trim(), 16).ok())
+        .collect();
+    if bytes.len() != 6 {
+        return false;
+    }
+    let mut pkt = Vec::with_capacity(102);
+    pkt.extend_from_slice(&[0xFF; 6]);
+    for _ in 0..16 {
+        pkt.extend_from_slice(&bytes);
+    }
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    let _ = sock.set_broadcast(true);
+    sock.send_to(&pkt, "255.255.255.255:9").is_ok()
+}
+
+// =========================================================================
+// End-to-End 3-Laptop Loopback Integration Test (`Left <-> Center <-> Right`)
+// =========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win_input::VirtualDriver;
+
+    fn spawn_sim_laptop(name: &str, temp_file: PathBuf) -> (MeshHandle, Sender<CapturedEvent>, Arc<VirtualDriver>) {
+        let mons = vec![MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        let drv = Arc::new(VirtualDriver::new(mons, (960, 540)));
+        let (cap_tx, cap_rx) = mpsc::channel();
+        let ctl = Arc::new(CaptureControl::default());
+        let cfg = AppConfig {
+            machine_id: crypto::generate_machine_id(),
+            machine_name: name.into(),
+            listen_port: 0, // OS-assigned loopback port
+            resistance_px: 40,
+            clipboard_sync: false, // Never touch OS clipboard in parallel unit tests
+            ..AppConfig::default()
+        };
+        let handle = start_mesh(cfg, temp_file, drv.clone(), cap_rx, ctl, false).expect("start mesh");
+        (handle, cap_tx, drv)
+    }
+
+    fn pair_two(host: &MeshHandle, joiner: &MeshHandle) {
+        host.cmd_tx.send(MeshCommand::StartPairHost).unwrap();
+        let (port, pin) = loop {
+            let s = host.snapshot.read().unwrap();
+            if let Some(code) = &s.active_pair_code {
+                break (s.bound_port, code.pin.clone());
+            }
+            drop(s);
+            thread::sleep(Duration::from_millis(15));
+        };
+        joiner
+            .cmd_tx
+            .send(MeshCommand::JoinPair {
+                host: "127.0.0.1".into(),
+                port,
+                pin,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let host_id = host.snapshot.read().unwrap().config.machine_id.clone();
+        loop {
+            let ready = joiner
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&host_id)
+                .is_some_and(|st| st.connected_out && st.accepts_input);
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Timed out waiting for paired link");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn three_windows_laptops_pair_and_chain_left_to_center_to_right_and_back() {
+        let tmp = std::env::temp_dir().join(format!("winglide-test-{}", crypto::generate_pair_id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let (left, left_cap, left_drv) = spawn_sim_laptop("Laptop-Left", tmp.join("left.json"));
+        let (center, _center_cap, _center_drv) = spawn_sim_laptop("Laptop-Center", tmp.join("center.json"));
+        let (right, _right_cap, right_drv) = spawn_sim_laptop("Laptop-Right", tmp.join("right.json"));
+
+        let left_id = left.snapshot.read().unwrap().config.machine_id.clone();
+        let center_id = center.snapshot.read().unwrap().config.machine_id.clone();
+        let right_id = right.snapshot.read().unwrap().config.machine_id.clone();
+
+        // Full 3-laptop mesh pairing: Left <-> Center, Center <-> Right, Left <-> Right
+        pair_two(&center, &left);
+        pair_two(&right, &center);
+        pair_two(&right, &left);
+
+        // Configure desk arrangement: [ Left ] <-> [ Center ] <-> [ Right ]
+        left.cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: center_id.clone(),
+                side: Some(Side::Right),
+            })
+            .unwrap();
+        center
+            .cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: left_id.clone(),
+                side: Some(Side::Left),
+            })
+            .unwrap();
+        center
+            .cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: right_id.clone(),
+                side: Some(Side::Right),
+            })
+            .unwrap();
+        right
+            .cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: center_id.clone(),
+                side: Some(Side::Left),
+            })
+            .unwrap();
+
+        // Wait for bidirectional links to settle
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let c_has_r = center
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&right_id)
+                .is_some_and(|s| s.connected_out);
+            let l_has_r = left
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&right_id)
+                .is_some_and(|s| s.connected_out && s.accepts_input);
+            if c_has_r && l_has_r {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Mesh links did not settle");
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(80));
+
+        // 1. Place Laptop-Left's cursor at its right outer edge and push right -> crosses to Laptop-Center!
+        left_drv.set_cursor_pos(1919, 540);
+        left_cap.send(CapturedEvent::RawDelta { dx: 60, dy: 0 }).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if left.snapshot.read().unwrap().driving_peer.as_deref() == Some(center_id.as_str()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Left did not cross to Center");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Wait past arrival grace (320 ms), sweep across Laptop-Center to its right edge, and push through -> hops to Laptop-Right!
+        thread::sleep(Duration::from_millis(330));
+        for _ in 0..20 {
+            left_cap.send(CapturedEvent::RawDelta { dx: 110, dy: 0 }).unwrap();
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if left.snapshot.read().unwrap().driving_peer.as_deref() == Some(right_id.as_str()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Did not chain from Center onto Right");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // 2. Type 'A' (VK 0x41) on Laptop-Left's keyboard -> verify Laptop-Right receives it!
+        left_cap
+            .send(CapturedEvent::Key {
+                vk: 0x41,
+                scan: 0x1E,
+                extended: false,
+                down: true,
+            })
+            .unwrap();
+        left_cap
+            .send(CapturedEvent::Key {
+                vk: 0x41,
+                scan: 0x1E,
+                extended: false,
+                down: false,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if right_drv.recorded_keys().contains(&(0x41, true)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Keystroke did not arrive on Laptop-Right");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // 3. Bring input home cleanly and shut down all 3 simulated laptops
+        left.cmd_tx.send(MeshCommand::BringInputHome).unwrap();
+        thread::sleep(Duration::from_millis(60));
+        assert!(left.snapshot.read().unwrap().driving_peer.is_none());
+
+        let _ = left.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = center.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = right.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dual_monitor_center_pc_crosses_internal_seam_locally_and_chains_both_outer_edges() {
+        let tmp = std::env::temp_dir().join(format!("winglide-mm-{}", crypto::generate_pair_id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        let (left, left_cap, left_drv) = spawn_sim_laptop("Laptop-Left", tmp.join("left.json"));
+        let (right, _right_cap, _right_drv) = spawn_sim_laptop("Laptop-Right", tmp.join("right.json"));
+
+        // Center PC has TWO monitors side-by-side: Display 1 (0..1920x1080) + Display 2 (1920..4480x1440)
+        let center_mons = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorRect {
+                x: 1920,
+                y: -180,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+        let center_drv = Arc::new(VirtualDriver::new(center_mons, (960, 540)));
+        let (_center_cap, center_rx) = mpsc::channel();
+        let center = start_mesh(
+            AppConfig {
+                machine_id: crypto::generate_machine_id(),
+                machine_name: "Center-DualMonitor-PC".into(),
+                listen_port: 0,
+                resistance_px: 40,
+                clipboard_sync: false,
+                ..AppConfig::default()
+            },
+            tmp.join("center.json"),
+            center_drv.clone(),
+            center_rx,
+            Arc::new(CaptureControl::default()),
+            false,
+        )
+        .expect("start dual-monitor center mesh");
+
+        let left_id = left.snapshot.read().unwrap().config.machine_id.clone();
+        let center_id = center.snapshot.read().unwrap().config.machine_id.clone();
+        let right_id = right.snapshot.read().unwrap().config.machine_id.clone();
+
+        pair_two(&center, &left);
+        pair_two(&right, &center);
+        pair_two(&right, &left);
+
+        left.cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: center_id.clone(),
+                side: Some(Side::Right),
+            })
+            .unwrap();
+        center
+            .cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: left_id.clone(),
+                side: Some(Side::Left),
+            })
+            .unwrap();
+        center
+            .cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: right_id.clone(),
+                side: Some(Side::Right),
+            })
+            .unwrap();
+        right
+            .cmd_tx
+            .send(MeshCommand::AssignSide {
+                peer_id: center_id.clone(),
+                side: Some(Side::Left),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ok = center
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&right_id)
+                .is_some_and(|s| s.connected_out)
+                && left
+                    .snapshot
+                    .read()
+                    .unwrap()
+                    .peer_status
+                    .get(&right_id)
+                    .is_some_and(|s| s.connected_out && s.accepts_input);
+            if ok {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Multi-monitor mesh links timed out");
+            thread::sleep(Duration::from_millis(25));
+        }
+        thread::sleep(Duration::from_millis(80));
+
+        // Step 1: Cross from Laptop-Left onto Center PC's Display 1 (lands near x = 1)
+        left_drv.set_cursor_pos(1919, 540);
+        left_cap.send(CapturedEvent::RawDelta { dx: 60, dy: 0 }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if left.snapshot.read().unwrap().driving_peer.as_deref() == Some(center_id.as_str()) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Step 2: Move 2,400 px right across Center PC's INTERNAL seam (Display 1 1919 -> Display 2 1920..2400).
+        // Must cross smoothly onto Center PC's Display 2 WITHOUT prematurely jumping to Laptop-Right!
+        thread::sleep(Duration::from_millis(330));
+        for _ in 0..24 {
+            left_cap.send(CapturedEvent::RawDelta { dx: 100, dy: 0 }).unwrap();
+            thread::sleep(Duration::from_millis(6));
+        }
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            left.snapshot.read().unwrap().driving_peer.as_deref(),
+            Some(center_id.as_str()),
+            "Internal seam between Display 1 and Display 2 must stay on Center PC!"
+        );
+        let c_pos = center_drv.cursor_pos();
+        assert!(
+            c_pos.0 >= 1920 && c_pos.0 < 4479,
+            "Expected cursor on Center Display 2, got {c_pos:?}"
+        );
+
+        // Step 3: Continue another 2,200 px right past Center Display 2's outer wall (x = 4479) -> chains to Laptop-Right!
+        for _ in 0..22 {
+            left_cap.send(CapturedEvent::RawDelta { dx: 105, dy: 0 }).unwrap();
+            thread::sleep(Duration::from_millis(6));
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if left.snapshot.read().unwrap().driving_peer.as_deref() == Some(right_id.as_str()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Did not cross outer wall of Display 2 to Laptop-Right");
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        // Step 4: Sweep left across Laptop-Right back to x=0 and push through -> lands on Center Display 2's outer right wall (x = 4478)!
+        thread::sleep(Duration::from_millis(330));
+        for _ in 0..10 {
+            left_cap.send(CapturedEvent::RawDelta { dx: -80, dy: 0 }).unwrap();
+            thread::sleep(Duration::from_millis(25));
+            if left.snapshot.read().unwrap().driving_peer.as_deref() == Some(center_id.as_str()) {
+                break;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if left.snapshot.read().unwrap().driving_peer.as_deref() == Some(center_id.as_str()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Did not return from Laptop-Right to Center Display 2");
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            center_drv.cursor_pos().0 >= 4350,
+            "Expected arrival on Display 2 outer right wall, got {:?}",
+            center_drv.cursor_pos()
+        );
+
+        let _ = left.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = center.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = right.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

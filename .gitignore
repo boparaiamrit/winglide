@@ -1,0 +1,6 @@
+/target
+/dist
+/winglide-data
+portable.txt
+*.pdb
+*.log

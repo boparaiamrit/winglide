@@ -1,0 +1,964 @@
+//! Native Win32 input driver, multi-monitor enumeration, dedicated high-priority
+//! `WH_KEYBOARD_LL` + `WH_MOUSE_LL` + `WM_INPUT` (`RIDEV_INPUTSINK`) capture thread,
+//! lock-free fail-open safety watchdog, and DWM click-through overlay helpers.
+
+use crate::config::TriggerStyle;
+use crate::edge::MonitorRect;
+use crate::protocol::MouseBtn;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+/// Magic `dwExtraInfo` stamp on every `SendInput` emitted by WinGlide so neither our
+/// low-level hooks nor our `WM_INPUT` Raw Input sink ever re-captures injected input.
+pub const INJECTED_MARK: usize = 0x5747_4C44; // "WGLD"
+
+/// Monotonic millisecond clock shared by the lock-free hook safety fence.
+pub fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Lock-free state read directly inside the Win32 low-level hook callbacks.
+/// Never blocks, never locks a mutex: if `heartbeat_ms` ages past 1,800 ms,
+/// `is_redirecting_live()` immediately returns `false` and restores local control.
+pub struct CaptureControl {
+    pub redirecting: AtomicBool,
+    pub paused: AtomicBool,
+    pub heartbeat_ms: AtomicU64,
+    pub shortcut_enabled: AtomicBool,
+    pub trigger_vk: AtomicU16,
+    pub trigger_style: AtomicU8, // 0 = DoubleTap, 1 = Hold
+    pub double_tap_ms: AtomicU32,
+    pub held_buttons_mask: AtomicU8,
+}
+
+impl Default for CaptureControl {
+    fn default() -> Self {
+        Self {
+            redirecting: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            heartbeat_ms: AtomicU64::new(monotonic_ms()),
+            shortcut_enabled: AtomicBool::new(true),
+            trigger_vk: AtomicU16::new(0xA3),
+            trigger_style: AtomicU8::new(0),
+            double_tap_ms: AtomicU32::new(300),
+            held_buttons_mask: AtomicU8::new(0),
+        }
+    }
+}
+
+impl CaptureControl {
+    pub fn touch_heartbeat(&self) {
+        self.heartbeat_ms.store(monotonic_ms(), Ordering::Relaxed);
+    }
+
+    pub fn set_redirecting(&self, active: bool) {
+        if active {
+            self.touch_heartbeat();
+        }
+        self.redirecting.store(active, Ordering::SeqCst);
+    }
+
+    #[inline]
+    pub fn is_redirecting_live(&self) -> bool {
+        if !self.redirecting.load(Ordering::Relaxed) || self.paused.load(Ordering::Relaxed) {
+            return false;
+        }
+        let age = monotonic_ms().saturating_sub(self.heartbeat_ms.load(Ordering::Relaxed));
+        if age > 1800 {
+            self.redirecting.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    pub fn apply_trigger_config(
+        &self,
+        enabled: bool,
+        vk: u16,
+        style: TriggerStyle,
+        double_tap_ms: u32,
+    ) {
+        self.shortcut_enabled.store(enabled, Ordering::Relaxed);
+        self.trigger_vk.store(vk, Ordering::Relaxed);
+        self.trigger_style.store(
+            match style {
+                TriggerStyle::DoubleTap => 0,
+                TriggerStyle::Hold => 1,
+            },
+            Ordering::Relaxed,
+        );
+        self.double_tap_ms.store(double_tap_ms, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum CapturedEvent {
+    RawDelta {
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        down: bool,
+    },
+    MouseButton {
+        button: MouseBtn,
+        down: bool,
+    },
+    MouseWheel {
+        horizontal: bool,
+        delta: i32,
+    },
+    TriggerToggle,
+    TriggerHold(bool),
+    PanicHome,
+}
+
+/// Abstract OS input/display interface so production uses real Win32 APIs while
+/// automated tests run 3-laptop meshes in memory without moving the user's cursor.
+pub trait InputDriver: Send + Sync {
+    fn monitors(&self) -> Vec<MonitorRect>;
+    fn cursor_pos(&self) -> (i32, i32);
+    fn set_cursor_pos(&self, x: i32, y: i32);
+    fn is_fullscreen_active(&self, monitors: &[MonitorRect]) -> bool;
+    fn inject_key(&self, vk: u16, scan: u16, extended: bool, down: bool);
+    fn inject_mouse_move(&self, dx: i32, dy: i32);
+    fn inject_mouse_button(&self, button: MouseBtn, down: bool);
+    fn inject_mouse_wheel(&self, horizontal: bool, delta: i32);
+    fn release_all_injected(&self);
+}
+
+// =========================================================================
+// VirtualDriver (deterministic in-memory driver for unit/integration tests)
+// =========================================================================
+
+#[derive(Default)]
+struct VirtualState {
+    monitors: Vec<MonitorRect>,
+    cursor: (i32, i32),
+    keys_down: HashSet<u16>,
+    buttons_down: HashSet<MouseBtn>,
+    pub key_log: Vec<(u16, bool)>,
+}
+
+pub struct VirtualDriver {
+    inner: Mutex<VirtualState>,
+}
+
+impl VirtualDriver {
+    pub fn new(monitors: Vec<MonitorRect>, start_pos: (i32, i32)) -> Self {
+        Self {
+            inner: Mutex::new(VirtualState {
+                monitors,
+                cursor: start_pos,
+                keys_down: HashSet::new(),
+                buttons_down: HashSet::new(),
+                key_log: Vec::new(),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn recorded_keys(&self) -> Vec<(u16, bool)> {
+        self.inner.lock().unwrap().key_log.clone()
+    }
+}
+
+impl InputDriver for VirtualDriver {
+    fn monitors(&self) -> Vec<MonitorRect> {
+        self.inner.lock().unwrap().monitors.clone()
+    }
+
+    fn cursor_pos(&self) -> (i32, i32) {
+        self.inner.lock().unwrap().cursor
+    }
+
+    fn set_cursor_pos(&self, x: i32, y: i32) {
+        let mut st = self.inner.lock().unwrap();
+        if st.monitors.iter().any(|m| m.contains(x, y)) {
+            st.cursor = (x, y);
+        } else {
+            let bounds = MonitorRect::union(&st.monitors);
+            st.cursor = (
+                x.clamp(bounds.x, bounds.right()),
+                y.clamp(bounds.y, bounds.bottom()),
+            );
+        }
+    }
+
+    fn is_fullscreen_active(&self, _monitors: &[MonitorRect]) -> bool {
+        false
+    }
+
+    fn inject_key(&self, vk: u16, _scan: u16, _extended: bool, down: bool) {
+        let mut st = self.inner.lock().unwrap();
+        if down {
+            st.keys_down.insert(vk);
+        } else {
+            st.keys_down.remove(&vk);
+        }
+        st.key_log.push((vk, down));
+    }
+
+    fn inject_mouse_move(&self, dx: i32, dy: i32) {
+        let mut st = self.inner.lock().unwrap();
+        st.cursor = crate::edge::step_cursor_across_monitors(&st.monitors, st.cursor, dx, dy);
+    }
+
+    fn inject_mouse_button(&self, button: MouseBtn, down: bool) {
+        let mut st = self.inner.lock().unwrap();
+        if down {
+            st.buttons_down.insert(button);
+        } else {
+            st.buttons_down.remove(&button);
+        }
+    }
+
+    fn inject_mouse_wheel(&self, _horizontal: bool, _delta: i32) {}
+
+    fn release_all_injected(&self) {
+        let mut st = self.inner.lock().unwrap();
+        let held: Vec<u16> = st.keys_down.drain().collect();
+        for vk in held {
+            st.key_log.push((vk, false));
+        }
+        st.buttons_down.clear();
+    }
+}
+
+// =========================================================================
+// Win32Driver (Production Windows driver)
+// =========================================================================
+
+#[derive(Default)]
+struct HeldInjected {
+    keys: HashSet<(u16, u16, bool)>,
+    buttons: HashSet<MouseBtn>,
+}
+
+#[derive(Default)]
+pub struct Win32Driver {
+    held: Mutex<HeldInjected>,
+}
+
+impl Win32Driver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(windows)]
+impl InputDriver for Win32Driver {
+    fn monitors(&self) -> Vec<MonitorRect> {
+        enumerate_monitors_win32()
+    }
+
+    fn cursor_pos(&self) -> (i32, i32) {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                (pt.x, pt.y)
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    fn set_cursor_pos(&self, x: i32, y: i32) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        unsafe {
+            let _ = SetCursorPos(x, y);
+        }
+    }
+
+    fn is_fullscreen_active(&self, monitors: &[MonitorRect]) -> bool {
+        is_foreground_fullscreen_win32(monitors)
+    }
+
+    fn inject_key(&self, vk: u16, scan: u16, extended: bool, down: bool) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            SendInput,
+        };
+        {
+            let mut held = self.held.lock().unwrap();
+            if down {
+                held.keys.insert((vk, scan, extended));
+            } else {
+                held.keys.retain(|&(k, _, _)| k != vk);
+            }
+        }
+        let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MARK,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn inject_mouse_move(&self, dx: i32, dy: i32) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+        };
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MARK,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn inject_mouse_button(&self, button: MouseBtn, down: bool) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+        };
+        {
+            let mut held = self.held.lock().unwrap();
+            if down {
+                held.buttons.insert(button);
+            } else {
+                held.buttons.remove(&button);
+            }
+        }
+        let (flags, data) = match (button, down) {
+            (MouseBtn::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
+            (MouseBtn::Left, false) => (MOUSEEVENTF_LEFTUP, 0u32),
+            (MouseBtn::Right, true) => (MOUSEEVENTF_RIGHTDOWN, 0u32),
+            (MouseBtn::Right, false) => (MOUSEEVENTF_RIGHTUP, 0u32),
+            (MouseBtn::Middle, true) => (MOUSEEVENTF_MIDDLEDOWN, 0u32),
+            (MouseBtn::Middle, false) => (MOUSEEVENTF_MIDDLEUP, 0u32),
+            (MouseBtn::Back, true) => (MOUSEEVENTF_XDOWN, 1u32),
+            (MouseBtn::Back, false) => (MOUSEEVENTF_XUP, 1u32),
+            (MouseBtn::Forward, true) => (MOUSEEVENTF_XDOWN, 2u32),
+            (MouseBtn::Forward, false) => (MOUSEEVENTF_XUP, 2u32),
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MARK,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn inject_mouse_wheel(&self, horizontal: bool, delta: i32) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            SendInput,
+        };
+        if delta == 0 {
+            return;
+        }
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta as u32,
+                    dwFlags: if horizontal {
+                        MOUSEEVENTF_HWHEEL
+                    } else {
+                        MOUSEEVENTF_WHEEL
+                    },
+                    time: 0,
+                    dwExtraInfo: INJECTED_MARK,
+                },
+            },
+        };
+        unsafe {
+            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn release_all_injected(&self) {
+        let (keys, buttons) = {
+            let mut held = self.held.lock().unwrap();
+            let k: Vec<(u16, u16, bool)> = held.keys.drain().collect();
+            let b: Vec<MouseBtn> = held.buttons.drain().collect();
+            (k, b)
+        };
+        for btn in buttons {
+            self.inject_mouse_button(btn, false);
+        }
+        for (vk, scan, ext) in keys {
+            self.inject_key(vk, scan, ext, false);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl InputDriver for Win32Driver {
+    fn monitors(&self) -> Vec<MonitorRect> {
+        vec![MonitorRect::primary_fallback()]
+    }
+    fn cursor_pos(&self) -> (i32, i32) {
+        (0, 0)
+    }
+    fn set_cursor_pos(&self, _x: i32, _y: i32) {}
+    fn is_fullscreen_active(&self, _monitors: &[MonitorRect]) -> bool {
+        false
+    }
+    fn inject_key(&self, _vk: u16, _scan: u16, _extended: bool, _down: bool) {}
+    fn inject_mouse_move(&self, _dx: i32, _dy: i32) {}
+    fn inject_mouse_button(&self, _button: MouseBtn, _down: bool) {}
+    fn inject_mouse_wheel(&self, _horizontal: bool, _delta: i32) {}
+    fn release_all_injected(&self) {}
+}
+
+#[cfg(windows)]
+pub fn enable_per_monitor_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enable_per_monitor_dpi_awareness() {}
+
+#[cfg(windows)]
+pub fn enumerate_monitors_win32() -> Vec<MonitorRect> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> i32 {
+        unsafe {
+            let list = &mut *(data as *mut Vec<(bool, MonitorRect)>);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &mut info) != 0 {
+                let r = info.rcMonitor;
+                let rect = MonitorRect {
+                    x: r.left,
+                    y: r.top,
+                    width: (r.right - r.left).max(1),
+                    height: (r.bottom - r.top).max(1),
+                };
+                list.push(((info.dwFlags & 1) != 0, rect));
+            }
+            1
+        }
+    }
+
+    let mut raw: Vec<(bool, MonitorRect)> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_proc),
+            &mut raw as *mut Vec<(bool, MonitorRect)> as LPARAM,
+        );
+    }
+    // Deterministic order: Primary Display #1 first, then left-to-right, top-to-bottom.
+    raw.sort_by_key(|(primary, r)| (!*primary, r.x, r.y));
+    let mut out: Vec<MonitorRect> = raw.into_iter().map(|(_, r)| r).collect();
+    if out.is_empty() {
+        out.push(MonitorRect::primary_fallback());
+    }
+    out
+}
+
+#[cfg(windows)]
+fn is_foreground_fullscreen_win32(monitors: &[MonitorRect]) -> bool {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if matches!(name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+                return false;
+            }
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        monitors.iter().any(|m| {
+            rc.left <= m.x
+                && rc.top <= m.y
+                && rc.right >= m.x + m.width
+                && rc.bottom >= m.y + m.height
+        })
+    }
+}
+
+// =========================================================================
+// Dedicated High-Priority Win32 Capture Thread (Hooks + Raw Input)
+// =========================================================================
+
+#[cfg(windows)]
+struct HookContext {
+    ctl: Arc<CaptureControl>,
+    tx: Sender<CapturedEvent>,
+    trigger_down: AtomicBool,
+    trigger_last_tap_ms: AtomicU64,
+    swallow_trigger_up: AtomicBool,
+}
+
+#[cfg(windows)]
+static HOOK_CTX: OnceLock<HookContext> = OnceLock::new();
+
+#[cfg(windows)]
+pub fn start_win32_capture_thread(
+    ctl: Arc<CaptureControl>,
+    tx: Sender<CapturedEvent>,
+) -> Result<(), String> {
+    use std::ptr::null_mut;
+    use std::sync::mpsc;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+        RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_END, VK_HOME, VK_MENU,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HC_ACTION,
+        HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+        MSLLHOOKSTRUCT, RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    };
+
+    let _ = HOOK_CTX.set(HookContext {
+        ctl,
+        tx,
+        trigger_down: AtomicBool::new(false),
+        trigger_last_tap_ms: AtomicU64::new(0),
+        swallow_trigger_up: AtomicBool::new(false),
+    });
+
+    unsafe extern "system" fn raw_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_INPUT
+                && let Some(ctx) = HOOK_CTX.get()
+            {
+                let mut size: u32 = std::mem::size_of::<RAWINPUT>() as u32;
+                let mut raw: RAWINPUT = std::mem::zeroed();
+                let copied = GetRawInputData(
+                    lparam as HRAWINPUT,
+                    RID_INPUT,
+                    &mut raw as *mut _ as *mut _,
+                    &mut size,
+                    std::mem::size_of::<RAWINPUTHEADER>() as u32,
+                );
+                if copied != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE {
+                    let mouse = raw.data.mouse;
+                    let is_abs = (mouse.usFlags & 0x01) != 0;
+                    let is_ours = mouse.ulExtraInformation as usize == INJECTED_MARK;
+                    let dx = mouse.lLastX;
+                    let dy = mouse.lLastY;
+                    if !is_abs && !is_ours && (dx != 0 || dy != 0) && !ctx.ctl.paused.load(Ordering::Relaxed) {
+                        let _ = ctx.tx.send(CapturedEvent::RawDelta { dx, dy });
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    unsafe extern "system" fn keyboard_hook_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if code != HC_ACTION as i32 {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+            let Some(ctx) = HOOK_CTX.get() else {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            };
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if (kb.flags & LLKHF_INJECTED) != 0 && kb.dwExtraInfo == INJECTED_MARK {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+
+            let msg = wparam as u32;
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if !down && !up {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+
+            let vk = kb.vkCode as u16;
+            let scan = kb.scanCode as u16;
+            let extended = (kb.flags & LLKHF_EXTENDED) != 0;
+
+            // Fail-safe local panic rescue: Ctrl + Alt + Home or Ctrl + Alt + End
+            if down && (vk == VK_HOME || vk == VK_END) {
+                let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                let alt = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+                if ctrl && alt {
+                    ctx.ctl.set_redirecting(false);
+                    let _ = ctx.tx.send(CapturedEvent::PanicHome);
+                    return 1;
+                }
+            }
+
+            let redirecting = ctx.ctl.is_redirecting_live();
+
+            // Trigger key handling (Double-Tap or Hold, default Right Ctrl)
+            if ctx.ctl.shortcut_enabled.load(Ordering::Relaxed)
+                && !ctx.ctl.paused.load(Ordering::Relaxed)
+                && vk == ctx.ctl.trigger_vk.load(Ordering::Relaxed)
+            {
+                let style = ctx.ctl.trigger_style.load(Ordering::Relaxed);
+                if style == 1 {
+                    // Hold mode
+                    let was = ctx.trigger_down.swap(down, Ordering::Relaxed);
+                    if down != was {
+                        let _ = ctx.tx.send(CapturedEvent::TriggerHold(down));
+                    }
+                    return 1;
+                } else {
+                    // Double-tap mode
+                    let was_down = ctx.trigger_down.swap(down, Ordering::Relaxed);
+                    if down && !was_down {
+                        let now = monotonic_ms();
+                        let prev = ctx.trigger_last_tap_ms.swap(now, Ordering::Relaxed);
+                        let win_ms = ctx.ctl.double_tap_ms.load(Ordering::Relaxed) as u64;
+                        if prev > 0 && now.saturating_sub(prev) <= win_ms {
+                            ctx.trigger_last_tap_ms.store(0, Ordering::Relaxed);
+                            ctx.swallow_trigger_up.store(true, Ordering::Relaxed);
+                            let _ = ctx.tx.send(CapturedEvent::TriggerToggle);
+                            return 1;
+                        }
+                    } else if up && ctx.swallow_trigger_up.swap(false, Ordering::Relaxed) {
+                        return 1;
+                    }
+                    if redirecting {
+                        return 1;
+                    }
+                }
+            }
+
+            if redirecting {
+                let _ = ctx.tx.send(CapturedEvent::Key {
+                    vk,
+                    scan,
+                    extended,
+                    down,
+                });
+                return 1;
+            }
+
+            CallNextHookEx(null_mut(), code, wparam, lparam)
+        }
+    }
+
+    unsafe extern "system" fn mouse_hook_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if code != HC_ACTION as i32 {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+            let Some(ctx) = HOOK_CTX.get() else {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            };
+            let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+            let msg = wparam as u32;
+            if (ms.flags & LLMHF_INJECTED) != 0
+                && (msg == WM_MOUSEMOVE || ms.dwExtraInfo == INJECTED_MARK)
+            {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+
+            // Track physical mouse buttons so drag-protection knows when a drag is active.
+            let btn_event: Option<(MouseBtn, bool, u8)> = match msg {
+                WM_LBUTTONDOWN => Some((MouseBtn::Left, true, 1 << 0)),
+                WM_LBUTTONUP => Some((MouseBtn::Left, false, 1 << 0)),
+                WM_RBUTTONDOWN => Some((MouseBtn::Right, true, 1 << 1)),
+                WM_RBUTTONUP => Some((MouseBtn::Right, false, 1 << 1)),
+                WM_MBUTTONDOWN => Some((MouseBtn::Middle, true, 1 << 2)),
+                WM_MBUTTONUP => Some((MouseBtn::Middle, false, 1 << 2)),
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    let down = msg == WM_XBUTTONDOWN;
+                    let hi = ((ms.mouseData >> 16) & 0xFFFF) as u16;
+                    match hi {
+                        1 => Some((MouseBtn::Back, down, 1 << 3)),
+                        2 => Some((MouseBtn::Forward, down, 1 << 4)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((_, down, bit)) = btn_event {
+                if down {
+                    ctx.ctl.held_buttons_mask.fetch_or(bit, Ordering::Relaxed);
+                } else {
+                    ctx.ctl.held_buttons_mask.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
+
+            if !ctx.ctl.is_redirecting_live() {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+
+            if msg == WM_MOUSEMOVE {
+                // Swallow local cursor travel while redirecting (WM_INPUT supplies true relative deltas).
+                return 1;
+            }
+            if let Some((button, down, _)) = btn_event {
+                let _ = ctx.tx.send(CapturedEvent::MouseButton { button, down });
+                return 1;
+            }
+            if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+                let raw_hi = ((ms.mouseData >> 16) & 0xFFFF) as i16 as i32;
+                let _ = ctx.tx.send(CapturedEvent::MouseWheel {
+                    horizontal: msg == WM_MOUSEHWHEEL,
+                    delta: raw_hi,
+                });
+                return 1;
+            }
+
+            CallNextHookEx(null_mut(), code, wparam, lparam)
+        }
+    }
+
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+    std::thread::Builder::new()
+        .name("winglide-hooks".into())
+        .spawn(move || unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+            let class_name: Vec<u16> = "WinGlideRawInputSink\0".encode_utf16().collect();
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(raw_wnd_proc);
+            wc.lpszClassName = class_name.as_ptr();
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                class_name.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            );
+            if hwnd.is_null() {
+                let _ = ready_tx.send(Err("Failed to create RawInput message window".into()));
+                return;
+            }
+
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            if RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RAWINPUTDEVICE>() as u32) == 0
+            {
+                let _ = ready_tx.send(Err("Failed to register Win32 RawInput mouse sink".into()));
+                return;
+            }
+
+            let hk_kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), null_mut(), 0);
+            let hk_ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), null_mut(), 0);
+            if hk_kb.is_null() || hk_ms.is_null() {
+                if !hk_kb.is_null() {
+                    UnhookWindowsHookEx(hk_kb);
+                }
+                if !hk_ms.is_null() {
+                    UnhookWindowsHookEx(hk_ms);
+                }
+                let _ = ready_tx.send(Err("Failed to install Win32 low-level hooks".into()));
+                return;
+            }
+
+            let _ = ready_tx.send(Ok(()));
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            UnhookWindowsHookEx(hk_kb);
+            UnhookWindowsHookEx(hk_ms);
+        })
+        .map_err(|e| format!("Failed to spawn hook thread: {e}"))?;
+
+    ready_rx
+        .recv()
+        .unwrap_or_else(|_| Err("Hook thread exited before initialization".into()))
+}
+
+#[cfg(not(windows))]
+pub fn start_win32_capture_thread(
+    _ctl: Arc<CaptureControl>,
+    _tx: Sender<CapturedEvent>,
+) -> Result<(), String> {
+    Ok(())
+}
+
+/// Strip Windows 11 DWM border ring on frameless `WindowKind::PopUp` overlay windows and make them
+/// click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE`) + topmost so edge glow
+/// never intercepts clicks or steals keyboard focus.
+#[cfg(windows)]
+pub fn style_click_through_popups() {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowThreadProcessId,
+        HWND_TOPMOST, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+    const WS_POPUP_VISIBLE: isize = (0x8000_0000u32 | 0x1000_0000u32) as isize;
+
+    unsafe extern "system" fn cb(hwnd: HWND, pid_param: LPARAM) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == pid_param as u32 {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if (ex & WS_EX_TOOLWINDOW) == 0 {
+                    return 1;
+                }
+                SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP_VISIBLE);
+                let new_ex = ex
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW;
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+
+                let no_border = DWMWA_COLOR_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    &no_border as *const u32 as *const c_void,
+                    4,
+                );
+                let no_round = DWMWCP_DONOTROUND;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &no_round as *const u32 as *const c_void,
+                    4,
+                );
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+            1
+        }
+    }
+
+    unsafe {
+        EnumWindows(Some(cb), std::process::id() as LPARAM);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn style_click_through_popups() {}

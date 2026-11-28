@@ -1,0 +1,769 @@
+//! WinGlide — Control up to three Windows laptops from one keyboard and mouse across
+//! screen edges over LAN. Native single-binary Rust + GPUI Kit desktop application.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app_views;
+mod canvas;
+mod clipboard_sync;
+mod config;
+mod crypto;
+mod edge;
+mod mesh;
+mod overlay;
+mod protocol;
+mod tray;
+mod ui;
+mod win_input;
+
+// GPUI's `actions!` macro expands `gpui::`; alias `gpui_kit` as `gpui` just like `tez-app` & `voicebar`.
+extern crate gpui_kit as gpui;
+
+use crate::config::{AppConfig, INSTANCE_PORT, is_autostart_enabled, set_autostart};
+use crate::mesh::{MeshCommand, MeshHandle, MeshSnapshot};
+use crate::overlay::GlowWindowState;
+use crate::tray::{Tray, TrayAction, TrayMood};
+use crate::win_input::{CaptureControl, Win32Driver, start_win32_capture_thread};
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::*;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Page {
+    #[default]
+    Overview,
+    Pair,
+    Crossing,
+    System,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub tone: ui::Tone,
+    pub at: Instant,
+}
+
+pub struct AppState {
+    pub snap: MeshSnapshot,
+    pub page: Page,
+    pub back: Vec<Page>,
+    pub fwd: Vec<Page>,
+    pub scroll: ScrollHandle,
+    pub menu_open: Option<String>,
+    pub close_hint: bool,
+    pub autostart: bool,
+    pub dark_applied: Option<bool>,
+    pub join_host: String,
+    pub join_port: String,
+    pub join_pin: String,
+    pub name_draft: String,
+    pub canvas_drag: Option<canvas::DragSession>,
+    pub selected_peer: Option<String>,
+    pub toast: Option<Toast>,
+    pub toast_seq: u64,
+}
+impl Global for AppState {}
+
+struct MeshGlobal(MeshHandle);
+impl Global for MeshGlobal {}
+
+struct TrayGlobal(Option<Tray>);
+impl Global for TrayGlobal {}
+
+struct MainWindow(Option<AnyWindowHandle>);
+impl Global for MainWindow {}
+
+static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+static NAV_REQUEST: Mutex<Option<String>> = Mutex::new(None);
+
+gpui_kit::actions!(
+    winglide,
+    [
+        GoOverview,
+        GoPair,
+        GoCrossing,
+        GoSystem,
+        GoBack,
+        GoForward,
+        Dismiss,
+        QuitApp
+    ]
+);
+
+pub fn app(cx: &App) -> &AppState {
+    cx.global::<AppState>()
+}
+
+pub fn send_cmd(cx: &App, cmd: MeshCommand) {
+    let _ = cx.global::<MeshGlobal>().0.cmd_tx.send(cmd);
+}
+
+pub fn update_cfg(cx: &mut App, f: impl FnOnce(&mut AppConfig)) {
+    let mut cfg = cx.global::<AppState>().snap.config.clone();
+    f(&mut cfg);
+    cx.global_mut::<AppState>().snap.config = cfg.clone();
+    send_cmd(cx, MeshCommand::UpdateConfig(cfg));
+    cx.refresh_windows();
+}
+
+pub fn notify(cx: &mut App, tone: ui::Tone, msg: impl Into<String>) {
+    let s = cx.global_mut::<AppState>();
+    s.toast_seq += 1;
+    s.toast = Some(Toast {
+        id: s.toast_seq,
+        text: msg.into(),
+        tone,
+        at: Instant::now(),
+    });
+    cx.refresh_windows();
+}
+
+pub fn go(cx: &mut App, target: Page) {
+    let s = cx.global_mut::<AppState>();
+    if s.page != target {
+        let prev = s.page;
+        s.back.push(prev);
+        s.fwd.clear();
+        if s.back.len() > 32 {
+            s.back.remove(0);
+        }
+        s.page = target;
+    }
+    s.menu_open = None;
+    cx.refresh_windows();
+}
+
+pub fn go_back(cx: &mut App) {
+    let s = cx.global_mut::<AppState>();
+    if let Some(prev) = s.back.pop() {
+        let cur = s.page;
+        s.fwd.push(cur);
+        s.page = prev;
+        s.menu_open = None;
+        cx.refresh_windows();
+    }
+}
+
+pub fn go_forward(cx: &mut App) {
+    let s = cx.global_mut::<AppState>();
+    if let Some(next) = s.fwd.pop() {
+        let cur = s.page;
+        s.back.push(cur);
+        s.page = next;
+        s.menu_open = None;
+        cx.refresh_windows();
+    }
+}
+
+pub fn set_theme(cx: &mut App, choice: String) {
+    update_cfg(cx, |c| c.theme = choice);
+    apply_theme(cx, true);
+}
+
+pub fn toggle_autostart(cx: &mut App) {
+    let target = !cx.global::<AppState>().autostart;
+    match set_autostart(target) {
+        Ok(()) => {
+            cx.global_mut::<AppState>().autostart = target;
+            notify(
+                cx,
+                ui::Tone::Ok,
+                if target {
+                    "Enabled Start at Windows Sign-In"
+                } else {
+                    "Disabled Start at Windows Sign-In"
+                },
+            );
+        }
+        Err(e) => notify(cx, ui::Tone::Err, e),
+    }
+}
+
+pub fn apply_theme(cx: &mut App, force: bool) {
+    let choice = app(cx).snap.config.theme.clone();
+    let dark = match choice.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+    };
+    if !force && app(cx).dark_applied == Some(dark) {
+        return;
+    }
+    cx.global_mut::<AppState>().dark_applied = Some(dark);
+    let p = if dark { ui::Pal::dark() } else { ui::Pal::light() };
+    cx.set_global(ui::PalHolder(p));
+    Theme::change(
+        if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        },
+        None,
+        cx,
+    );
+    let th = cx.global_mut::<Theme>();
+    th.font_family = ui::sans().into();
+    th.mono_font_family = ui::MONO.into();
+    th.font_size = px(ui::BODY);
+    th.radius = px(7.);
+    let c = &mut th.colors;
+    c.background = p.bg;
+    c.foreground = p.text;
+    c.border = p.line2;
+    c.input = p.line2;
+    c.muted = p.surface2;
+    c.muted_foreground = p.text3;
+    c.primary = p.accent;
+    c.primary_hover = p.accent_hi;
+    c.primary_active = p.accent;
+    c.primary_foreground = p.accent_fg;
+    c.ring = p.accent_hi;
+    c.popover = p.surface2;
+    c.popover_foreground = p.text;
+    c.caret = p.text;
+    c.accent = p.surface2;
+    c.accent_foreground = p.text;
+    cx.refresh_windows();
+}
+
+fn bind_shortcuts(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-1", GoOverview, None),
+        KeyBinding::new("ctrl-2", GoPair, None),
+        KeyBinding::new("ctrl-3", GoCrossing, None),
+        KeyBinding::new("ctrl-4", GoSystem, None),
+        KeyBinding::new("ctrl-p", GoPair, None),
+        KeyBinding::new("alt-left", GoBack, None),
+        KeyBinding::new("alt-right", GoForward, None),
+        KeyBinding::new("escape", Dismiss, None),
+        KeyBinding::new("ctrl-q", QuitApp, None),
+    ]);
+    cx.on_action(|_: &GoOverview, cx| go(cx, Page::Overview));
+    cx.on_action(|_: &GoPair, cx| go(cx, Page::Pair));
+    cx.on_action(|_: &GoCrossing, cx| go(cx, Page::Crossing));
+    cx.on_action(|_: &GoSystem, cx| go(cx, Page::System));
+    cx.on_action(|_: &GoBack, cx| go_back(cx));
+    cx.on_action(|_: &GoForward, cx| go_forward(cx));
+    cx.on_action(|_: &Dismiss, cx| {
+        let s = cx.global_mut::<AppState>();
+        s.menu_open = None;
+        s.close_hint = false;
+        cx.refresh_windows();
+    });
+    cx.on_action(|_: &QuitApp, cx| {
+        send_cmd(cx, MeshCommand::Shutdown);
+        cx.quit();
+    });
+}
+
+struct MainView;
+
+impl Render for MainView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        app_views::root(window, cx)
+    }
+}
+
+pub fn show_main_window(cx: &mut App) {
+    if let Some(h) = cx.global::<MainWindow>().0
+        && h.update(cx, |_, win, _| win.activate_window()).is_ok()
+    {
+        return;
+    }
+
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1100.), px(740.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(820.), px(560.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("WinGlide".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        app_id: Some("dev.winglide.app".into()),
+        window_background: if ui::window_material() {
+            WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        ..Default::default()
+    };
+
+    match gpui_kit::open_window(opts, cx, |window, cx| {
+        window.on_window_should_close(cx, |_win, cx| {
+            if app(cx).snap.config.close_hint_seen {
+                return true;
+            }
+            cx.global_mut::<AppState>().close_hint = true;
+            cx.refresh_windows();
+            false
+        });
+        cx.new(|_| MainView)
+    }) {
+        Ok((h, _)) => {
+            cx.global_mut::<MainWindow>().0 = Some(h);
+            cx.activate(true);
+        }
+        Err(e) => eprintln!("winglide: failed to open window: {e}"),
+    }
+}
+
+pub fn close_main_window(window: &mut Window, cx: &mut App, quit_app: bool) {
+    update_cfg(cx, |c| c.close_hint_seen = true);
+    cx.global_mut::<AppState>().close_hint = false;
+    if quit_app {
+        send_cmd(cx, MeshCommand::Shutdown);
+        cx.quit();
+    } else {
+        window.remove_window();
+    }
+}
+
+fn handle_nav_command(cx: &mut App, cmd: &str) {
+    let mut parts = cmd.trim().splitn(2, ':');
+    let head = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("");
+    match head {
+        "overview" | "home" => go(cx, Page::Overview),
+        "pair" => go(cx, Page::Pair),
+        "crossing" => go(cx, Page::Crossing),
+        "system" => go(cx, Page::System),
+        "theme" if !arg.is_empty() => set_theme(cx, arg.to_string()),
+        "quit" => {
+            send_cmd(cx, MeshCommand::Shutdown);
+            cx.quit();
+        }
+        _ => {}
+    }
+}
+
+fn start_ui_loop(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut tick = 0u64;
+        loop {
+            let _ = cx.update(|cx| {
+                if SHOW_REQUESTED.swap(false, Ordering::SeqCst) {
+                    show_main_window(cx);
+                }
+                if let Some(target) = NAV_REQUEST.lock().ok().and_then(|mut g| g.take()) {
+                    handle_nav_command(cx, &target);
+                }
+
+                // Drain tray actions
+                let actions = cx
+                    .global::<TrayGlobal>()
+                    .0
+                    .as_ref()
+                    .map(|t| t.poll())
+                    .unwrap_or_default();
+                for act in actions {
+                    match act {
+                        TrayAction::OpenWindow => show_main_window(cx),
+                        TrayAction::BringHome => send_cmd(cx, MeshCommand::BringInputHome),
+                        TrayAction::PairLaptop => {
+                            show_main_window(cx);
+                            go(cx, Page::Pair);
+                        }
+                        TrayAction::TogglePause => {
+                            let next = !app(cx).snap.config.paused;
+                            send_cmd(cx, MeshCommand::SetPaused(next));
+                        }
+                        TrayAction::SendToPeer(pid) => send_cmd(cx, MeshCommand::SendInputTo(pid)),
+                        TrayAction::ToggleAutostart => toggle_autostart(cx),
+                        TrayAction::OpenDataFolder => config::open_folder(&config::data_dir()),
+                        TrayAction::Quit => {
+                            send_cmd(cx, MeshCommand::Shutdown);
+                            cx.quit();
+                        }
+                    }
+                }
+
+                // Pull fresh MeshSnapshot (in `--demo-state`, preserve synthetic demo telemetry)
+                let demo = std::env::args().any(|a| a == "--demo-state");
+                let latest = if demo {
+                    None
+                } else {
+                    cx.global::<MeshGlobal>()
+                        .0
+                        .snapshot
+                        .read()
+                        .ok()
+                        .map(|s| s.clone())
+                };
+                if let Some(snap) = latest {
+                    let glow = snap.active_glow.clone();
+                    let accent = snap.config.glow_accent;
+                    overlay::sync_glow_overlay(cx, glow.as_ref(), accent);
+                    overlay::tick_identify_displays(cx);
+
+                    let mood = if snap.config.paused {
+                        TrayMood::Idle
+                    } else if snap.driving_peer.is_some() {
+                        TrayMood::Driving
+                    } else if snap.driven_by_peer.is_some() {
+                        TrayMood::Driven
+                    } else if snap
+                        .peer_status
+                        .values()
+                        .any(|s| s.connected_out || s.connected_in)
+                    {
+                        TrayMood::Ready
+                    } else {
+                        TrayMood::Idle
+                    };
+
+                    let tip = if snap.config.paused {
+                        "WinGlide · Crossing Paused".to_string()
+                    } else if let Some(pid) = &snap.driving_peer {
+                        let n = snap
+                            .config
+                            .peers
+                            .iter()
+                            .find(|p| &p.id == pid)
+                            .map(|p| p.display_name())
+                            .unwrap_or("Remote Laptop");
+                        format!("WinGlide · Controlling {n}")
+                    } else if let Some(pid) = &snap.driven_by_peer {
+                        let n = snap
+                            .config
+                            .peers
+                            .iter()
+                            .find(|p| &p.id == pid)
+                            .map(|p| p.display_name())
+                            .unwrap_or("Remote Laptop");
+                        format!("WinGlide · Controlled by {n}")
+                    } else {
+                        let c = snap
+                            .peer_status
+                            .values()
+                            .filter(|s| s.connected_out)
+                            .count();
+                        format!("WinGlide · {c} laptop{} connected", if c == 1 { "" } else { "s" })
+                    };
+
+                    let peer_menu_rows: Vec<(String, String, bool)> = snap
+                        .config
+                        .peers
+                        .iter()
+                        .map(|p| {
+                            let ok = snap
+                                .peer_status
+                                .get(&p.id)
+                                .is_some_and(|s| s.connected_out && s.accepts_input);
+                            (p.id.clone(), p.display_name().to_string(), ok)
+                        })
+                        .collect();
+
+                    let paused = snap.config.paused;
+                    let autostart = app(cx).autostart;
+                    if let Some(tray) = cx.global_mut::<TrayGlobal>().0.as_mut() {
+                        tray.sync(mood, &tip, paused, autostart, &peer_menu_rows);
+                    }
+
+                    cx.global_mut::<AppState>().snap = snap;
+                }
+
+                // Expire toast
+                if let Some(t) = &app(cx).toast {
+                    let keep = if t.tone == ui::Tone::Err { 7 } else { 4 };
+                    if t.at.elapsed() > Duration::from_secs(keep) {
+                        cx.global_mut::<AppState>().toast = None;
+                    }
+                }
+
+                if tick % 12 == 0 {
+                    apply_theme(cx, false);
+                }
+                if tick % 3 == 0 {
+                    cx.refresh_windows();
+                }
+            });
+
+            cx.background_executor().timer(Duration::from_millis(80)).await;
+            tick += 1;
+        }
+    })
+    .detach();
+}
+
+fn main() {
+    win_input::enable_per_monitor_dpi_awareness();
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("winglide {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    // Single-instance local lock (brings existing WinGlide window forward on second launch)
+    match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
+        Ok(listener) => {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                for mut conn in listener.incoming().flatten() {
+                    let _ = conn.set_read_timeout(Some(Duration::from_millis(150)));
+                    let mut buf = [0u8; 256];
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+                    match msg.trim().strip_prefix("go ") {
+                        Some(target) => {
+                            if let Ok(mut g) = NAV_REQUEST.lock() {
+                                *g = Some(target.to_string());
+                            }
+                        }
+                        None => SHOW_REQUESTED.store(true, Ordering::SeqCst),
+                    }
+                }
+            });
+        }
+        Err(_) => {
+            if !args.iter().any(|a| a == "--background") {
+                let _ = std::net::TcpStream::connect(("127.0.0.1", INSTANCE_PORT));
+            }
+            return;
+        }
+    }
+
+    let background = args.iter().any(|a| a == "--background");
+    let demo_mode = args.iter().any(|a| a == "--demo-state");
+    let cfg = if demo_mode {
+        build_demo_config()
+    } else {
+        AppConfig::load()
+    };
+    let capture_ctl = Arc::new(CaptureControl::default());
+    let (cap_tx, cap_rx) = mpsc::channel();
+    if !demo_mode
+        && let Err(e) = start_win32_capture_thread(Arc::clone(&capture_ctl), cap_tx)
+    {
+        eprintln!("winglide warning: {e}");
+    }
+
+    let settings_path = if demo_mode {
+        std::env::temp_dir().join("winglide-demo-settings.json")
+    } else {
+        config::settings_file_path()
+    };
+
+    let driver: Arc<dyn crate::win_input::InputDriver> = if demo_mode {
+        Arc::new(crate::win_input::VirtualDriver::new(
+            vec![
+                crate::edge::MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                crate::edge::MonitorRect {
+                    x: 2560,
+                    y: 180,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+            (1280, 720),
+        ))
+    } else {
+        Arc::new(Win32Driver::new())
+    };
+    let mesh = mesh::start_mesh(
+        cfg.clone(),
+        settings_path,
+        driver,
+        cap_rx,
+        Arc::clone(&capture_ctl),
+        !demo_mode,
+    )
+    .unwrap_or_else(|_| {
+        // Fallback to OS-assigned port if 24840 is temporarily occupied
+        let mut alt = cfg.clone();
+        alt.listen_port = 0;
+        let (_, dummy_rx) = mpsc::channel();
+        mesh::start_mesh(
+            alt,
+            config::settings_file_path(),
+            Arc::new(Win32Driver::new()),
+            dummy_rx,
+            capture_ctl,
+            false,
+        )
+        .expect("Failed to initialize WinGlide mesh runtime")
+    });
+
+    if demo_mode {
+        populate_demo_snapshot(&mesh);
+    }
+
+    let initial_snap = mesh.snapshot.read().unwrap().clone();
+    let autostart = is_autostart_enabled();
+
+    application().with_assets(assets::AllAssets).run(move |cx| {
+        init(cx);
+        let _ = cx.text_system().add_fonts(vec![
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-400.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-500.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-600.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/Inter-700.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-400.ttf").as_slice()),
+            Cow::Borrowed(include_bytes!("../assets/fonts/JetBrainsMono-500.ttf").as_slice()),
+        ]);
+        cx.set_quit_mode(QuitMode::Explicit);
+
+        let tray = Tray::new(initial_snap.config.paused, autostart);
+        let default_port = initial_snap.bound_port.to_string();
+        let name_draft = initial_snap.config.machine_name.clone();
+
+        cx.set_global(AppState {
+            snap: initial_snap,
+            page: Page::Overview,
+            back: Vec::new(),
+            fwd: Vec::new(),
+            scroll: ScrollHandle::new(),
+            menu_open: None,
+            close_hint: false,
+            autostart,
+            dark_applied: None,
+            join_host: String::new(),
+            join_port: default_port,
+            join_pin: String::new(),
+            name_draft,
+            canvas_drag: None,
+            selected_peer: None,
+            toast: None,
+            toast_seq: 0,
+        });
+        cx.set_global(GlowWindowState {
+            handle: None,
+            current: None,
+            pressure: 0.0,
+            flash: false,
+            accent: cfg.glow_accent,
+        });
+        cx.set_global(overlay::IdentifyState {
+            handles: Vec::new(),
+            hide_at: None,
+        });
+        cx.set_global(MeshGlobal(mesh));
+        cx.set_global(TrayGlobal(tray));
+        cx.set_global(MainWindow(None));
+
+        bind_shortcuts(cx);
+        apply_theme(cx, true);
+        start_ui_loop(cx);
+
+        if !background {
+            show_main_window(cx);
+        }
+    });
+}
+
+fn build_demo_config() -> AppConfig {
+    use crate::config::PeerEntry;
+    use crate::edge::Side;
+    let tok = crypto::b64_encode(&[7u8; 32]);
+    AppConfig {
+        machine_id: crypto::generate_machine_id(),
+        machine_name: "Zephyrus-Center".into(),
+        listen_port: 0,
+        theme: "dark".into(),
+        peers: vec![
+            PeerEntry {
+                id: "peer-left-demo-0001".into(),
+                name: "Surface-Laptop-Left".into(),
+                label: String::new(),
+                host: "192.168.1.24".into(),
+                host_pinned: true,
+                port: 24840,
+                token: tok.clone(),
+                side: Some(Side::Left),
+                source_monitor: Some(0),
+                side_set_at: 1,
+                side_by: String::new(),
+                send_enabled: true,
+                allow_drive: true,
+                paired_at: 1,
+                hw_mac: String::new(),
+                paired_with: vec!["peer-right-demo-0002".into()],
+            },
+            PeerEntry {
+                id: "peer-right-demo-0002".into(),
+                name: "ThinkPad-X1-Right".into(),
+                label: String::new(),
+                host: "192.168.1.38".into(),
+                host_pinned: true,
+                port: 24840,
+                token: tok,
+                side: Some(Side::Right),
+                source_monitor: Some(1),
+                side_set_at: 1,
+                side_by: String::new(),
+                send_enabled: true,
+                allow_drive: true,
+                paired_at: 1,
+                hw_mac: String::new(),
+                paired_with: vec!["peer-left-demo-0001".into()],
+            },
+        ],
+        ..AppConfig::default()
+    }
+}
+
+fn populate_demo_snapshot(mesh: &MeshHandle) {
+    use crate::edge::MonitorRect;
+    use crate::mesh::{NearbyLaptop, PairSessionView, PeerRuntimeStatus};
+    let Ok(mut s) = mesh.snapshot.write() else {
+        return;
+    };
+    s.lan_ip = "192.168.1.15".into();
+    s.bound_port = 24840;
+    s.peer_status.insert(
+        "peer-left-demo-0001".into(),
+        PeerRuntimeStatus {
+            connected_out: true,
+            connected_in: true,
+            accepts_input: true,
+            rtt_ms: Some(0.6),
+            status_text: "Connected · Ready".into(),
+            monitors: vec![MonitorRect::primary_fallback()],
+        },
+    );
+    s.peer_status.insert(
+        "peer-right-demo-0002".into(),
+        PeerRuntimeStatus {
+            connected_out: true,
+            connected_in: true,
+            accepts_input: true,
+            rtt_ms: Some(0.8),
+            status_text: "Connected · Ready".into(),
+            monitors: vec![MonitorRect::primary_fallback(), MonitorRect::primary_fallback()],
+        },
+    );
+    s.active_pair_code = Some(PairSessionView {
+        pin: "482910".into(),
+        pair_id: String::new(),
+        seconds_left: 54,
+    });
+    s.nearby = vec![NearbyLaptop {
+        name: "Legion-Pro-Studio".into(),
+        host: "192.168.1.51".into(),
+        port: 24840,
+        pair_id: Some("ready".into()),
+        machine_id: None,
+        last_seen_secs_ago: 1,
+    }];
+    s.logs.clear();
+    s.logs.push_back("[14:20:01] WinGlide listening on 192.168.1.15:24840 (Per-Monitor DPI v2)".into());
+    s.logs.push_back("[14:20:02] Connected to Surface-Laptop-Left (0.6 ms · ChaCha20-Poly1305)".into());
+    s.logs.push_back("[14:20:02] Connected to ThinkPad-X1-Right (0.8 ms · 2 displays)".into());
+    s.logs.push_back("[14:20:05] Full 3-laptop mesh verified: Left <-> Center <-> Right".into());
+}

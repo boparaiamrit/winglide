@@ -1,0 +1,475 @@
+//! Persistent settings, peer roster, portable data directory, Windows sign-in
+//! autostart, and LAN IPv4 / Firewall helpers for WinGlide.
+
+use crate::crypto;
+use crate::edge::Side;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::{IpAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PORT: u16 = 24840;
+pub const INSTANCE_PORT: u16 = 24849;
+pub const MAX_PEERS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerStyle {
+    #[default]
+    DoubleTap,
+    Hold,
+}
+
+impl TriggerStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DoubleTap => "double_tap",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GlowAccent {
+    #[default]
+    Cyan,
+    Violet,
+    Emerald,
+    Amber,
+}
+
+impl GlowAccent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cyan => "cyan",
+            Self::Violet => "violet",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "violet" => Self::Violet,
+            "emerald" => Self::Emerald,
+            "amber" => Self::Amber,
+            _ => Self::Cyan,
+        }
+    }
+
+    pub fn rgb_hex(self) -> u32 {
+        match self {
+            Self::Cyan => 0x22d3ee,
+            Self::Violet => 0xa78bfa,
+            Self::Emerald => 0x34d399,
+            Self::Amber => 0xfbbf24,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    pub host: String,
+    #[serde(default)]
+    pub host_pinned: bool,
+    pub port: u16,
+    pub token: String,
+    #[serde(default)]
+    pub side: Option<Side>,
+    /// Optional 0-based local display index (`None` = any exposed outer edge on `side`;
+    /// `Some(i)` = only cross from local Display `i + 1`'s exposed `side` wall).
+    #[serde(default)]
+    pub source_monitor: Option<usize>,
+    #[serde(default)]
+    pub side_set_at: u64,
+    #[serde(default)]
+    pub side_by: String,
+    #[serde(default = "default_true")]
+    pub send_enabled: bool,
+    #[serde(default = "default_true")]
+    pub allow_drive: bool,
+    #[serde(default)]
+    pub paired_at: u64,
+    #[serde(default)]
+    pub hw_mac: String,
+    /// IDs of other Windows laptops that this peer is also paired with (for 3-PC mesh checks).
+    #[serde(default)]
+    pub paired_with: Vec<String>,
+}
+
+impl PeerEntry {
+    pub fn display_name(&self) -> &str {
+        if !self.label.trim().is_empty() {
+            self.label.trim()
+        } else {
+            &self.name
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_port() -> u16 {
+    DEFAULT_PORT
+}
+fn default_resistance() -> u32 {
+    120
+}
+fn default_trigger_vk() -> u16 {
+    0xA3 // VK_RCONTROL (Right Ctrl)
+}
+fn default_tap_ms() -> u32 {
+    300
+}
+fn default_unit_speed() -> f32 {
+    1.0
+}
+fn default_theme() -> String {
+    "system".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default = "default_port")]
+    pub listen_port: u16,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default = "default_resistance")]
+    pub resistance_px: u32,
+    #[serde(default = "default_true")]
+    pub block_while_dragging: bool,
+    #[serde(default)]
+    pub hold_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub clipboard_sync: bool,
+    #[serde(default = "default_true")]
+    pub shortcut_enabled: bool,
+    #[serde(default = "default_trigger_vk")]
+    pub trigger_vk: u16,
+    #[serde(default)]
+    pub trigger_style: TriggerStyle,
+    #[serde(default = "default_tap_ms")]
+    pub double_tap_ms: u32,
+    #[serde(default = "default_true")]
+    pub edge_glow: bool,
+    #[serde(default)]
+    pub glow_accent: GlowAccent,
+    #[serde(default = "default_unit_speed")]
+    pub pointer_speed: f32,
+    #[serde(default = "default_unit_speed")]
+    pub scroll_speed: f32,
+    #[serde(default)]
+    pub natural_scroll: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default)]
+    pub close_hint_seen: bool,
+    #[serde(default)]
+    pub peers: Vec<PeerEntry>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            machine_id: crypto::generate_machine_id(),
+            machine_name: default_computer_name(),
+            listen_port: DEFAULT_PORT,
+            paused: false,
+            resistance_px: 120,
+            block_while_dragging: true,
+            hold_fullscreen: false,
+            clipboard_sync: true,
+            shortcut_enabled: true,
+            trigger_vk: 0xA3,
+            trigger_style: TriggerStyle::DoubleTap,
+            double_tap_ms: 300,
+            edge_glow: true,
+            glow_accent: GlowAccent::Cyan,
+            pointer_speed: 1.0,
+            scroll_speed: 1.0,
+            natural_scroll: false,
+            theme: "system".into(),
+            close_hint_seen: false,
+            peers: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        Self::load_from(&settings_file_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        let mut cfg: Self = fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        cfg.normalize();
+        let _ = cfg.save_to(path);
+        cfg
+    }
+
+    pub fn normalize(&mut self) {
+        if !crypto::is_valid_machine_id(&self.machine_id) {
+            self.machine_id = crypto::generate_machine_id();
+        }
+        if self.machine_name.trim().is_empty() {
+            self.machine_name = default_computer_name();
+        }
+        self.machine_name = truncate_chars(self.machine_name.trim(), 48);
+        if self.listen_port == 0 {
+            self.listen_port = DEFAULT_PORT;
+        }
+        self.resistance_px = self.resistance_px.min(500);
+        self.double_tap_ms = self.double_tap_ms.clamp(150, 700);
+        self.pointer_speed = self.pointer_speed.clamp(0.25, 3.0);
+        self.scroll_speed = self.scroll_speed.clamp(0.25, 3.0);
+        if self.peers.len() > MAX_PEERS {
+            self.peers.truncate(MAX_PEERS);
+        }
+        // Enforce at most one peer per (side, source_monitor) stretch so zones never collide.
+        let mut used_stretches: Vec<(Side, Option<usize>)> = Vec::new();
+        for p in &mut self.peers {
+            if let Some(s) = p.side {
+                let conflict = used_stretches.iter().any(|&(us, um)| {
+                    us == s && (um.is_none() || p.source_monitor.is_none() || um == p.source_monitor)
+                });
+                if conflict {
+                    p.side = None;
+                } else {
+                    used_stretches.push((s, p.source_monitor));
+                }
+            }
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&settings_file_path())
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json).map_err(|e| format!("Failed to write temp settings: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Failed to commit settings: {e}"))
+    }
+
+    /// Assign `side` (and optional `source_monitor` scope) to `peer_id` and stamp it.
+    pub fn assign_peer_side_scoped(
+        &mut self,
+        peer_id: &str,
+        side: Option<Side>,
+        source_monitor: Option<usize>,
+    ) -> Option<Side> {
+        let now = unix_now();
+        if let Some(target_side) = side {
+            for other in &mut self.peers {
+                if other.id != peer_id
+                    && other.side == Some(target_side)
+                    && (other.source_monitor.is_none()
+                        || source_monitor.is_none()
+                        || other.source_monitor == source_monitor)
+                {
+                    other.side = None;
+                }
+            }
+        }
+        let my_id = self.machine_id.clone();
+        if let Some(peer) = self.peers.iter_mut().find(|p| p.id == peer_id) {
+            peer.side = side;
+            peer.source_monitor = source_monitor;
+            peer.side_set_at = now.max(peer.side_set_at.saturating_add(1));
+            peer.side_by = my_id;
+            return peer.side;
+        }
+        None
+    }
+
+    pub fn assign_peer_side(&mut self, peer_id: &str, side: Option<Side>) -> Option<Side> {
+        let existing_mon = self
+            .peers
+            .iter()
+            .find(|p| p.id == peer_id)
+            .and_then(|p| p.source_monitor);
+        self.assign_peer_side_scoped(peer_id, side, existing_mon)
+    }
+
+    /// Auto-pick the best free screen side for a newly paired laptop (`Right`, then `Left`,
+    /// then `Top`, then `Bottom`) so a 3-laptop desk (`Center` + `Right` + `Left`) works out of the box.
+    pub fn next_free_side(&self) -> Option<Side> {
+        for candidate in [Side::Right, Side::Left, Side::Top, Side::Bottom] {
+            if !self.peers.iter().any(|p| p.side == Some(candidate)) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
+}
+
+pub fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+pub fn default_computer_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Windows-Laptop".into())
+}
+
+pub fn is_portable_mode() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    dir.join("portable.txt").exists() || dir.join("winglide-data").is_dir()
+}
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && (dir.join("portable.txt").exists() || dir.join("winglide-data").is_dir())
+    {
+        return dir.join("winglide-data");
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("winglide");
+    }
+    PathBuf::from(".").join("winglide-data")
+}
+
+pub fn settings_file_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+/// Detect the primary private LAN IPv4 address via a non-transmitting UDP route lookup.
+pub fn primary_lan_ipv4() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+        && sock.connect("192.0.2.1:80").is_ok()
+        && let Ok(addr) = sock.local_addr()
+        && let IpAddr::V4(v4) = addr.ip()
+        && !v4.is_loopback()
+        && !v4.is_unspecified()
+    {
+        return v4.to_string();
+    }
+    "127.0.0.1".into()
+}
+
+pub fn trigger_vk_label(vk: u16) -> &'static str {
+    match vk {
+        0xA3 => "Right Ctrl",
+        0xA5 => "Right Alt",
+        0xA1 => "Right Shift",
+        0x91 => "Scroll Lock",
+        0x13 => "Pause / Break",
+        _ => "Right Ctrl",
+    }
+}
+
+pub const TRIGGER_VK_CHOICES: &[(u16, &str)] = &[
+    (0xA3, "Right Ctrl"),
+    (0xA5, "Right Alt"),
+    (0xA1, "Right Shift"),
+    (0x91, "Scroll Lock"),
+    (0x13, "Pause"),
+];
+
+pub fn firewall_powershell_command(port: u16) -> String {
+    format!(
+        "New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Discovery' -Direction Inbound -Profile Private -Action Allow -Protocol UDP -LocalPort {port}"
+    )
+}
+
+#[cfg(windows)]
+pub fn open_folder(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = fs::create_dir_all(path);
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(path)
+        .creation_flags(0x0800_0000)
+        .spawn();
+}
+
+#[cfg(not(windows))]
+pub fn open_folder(_path: &Path) {}
+
+#[cfg(windows)]
+pub fn is_autostart_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "WinGlide",
+        ])
+        .creation_flags(0x0800_0000)
+        .output();
+    out.map(|o| o.status.success()).unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enable {
+        let exe = std::env::current_exe().map_err(|e| format!("Cannot locate winglide.exe: {e}"))?;
+        let value = format!("\"{}\" --background", exe.display());
+        let status = std::process::Command::new("reg")
+            .args([
+                "add", run_key, "/v", "WinGlide", "/t", "REG_SZ", "/d", &value, "/f",
+            ])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|e| format!("Failed to update startup registry: {e}"))?;
+        if !status.success() {
+            return Err("Registry rejected startup entry".into());
+        }
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args(["delete", run_key, "/v", "WinGlide", "/f"])
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart(_enable: bool) -> Result<(), String> {
+    Ok(())
+}

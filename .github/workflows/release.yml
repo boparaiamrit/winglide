@@ -1,0 +1,89 @@
+name: Release
+
+# Push a tag like v0.1.0: run unit + 3-laptop multi-monitor tests, build winglide.exe,
+# compile the Inno Setup installer, smoke-test install/run/uninstall, and publish both artifacts.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit & 3-laptop multi-monitor tests
+        env:
+          CARGO_PROFILE_RELEASE_PANIC: unwind
+        run: cargo test --release
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Version check
+        shell: pwsh
+        run: |
+          $p = Start-Process .\target\release\winglide.exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Package portable zip (Windows x64)
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}"
+          New-Item -ItemType Directory -Force dist\winglide | Out-Null
+          Copy-Item target\release\winglide.exe, README.md, LICENSE dist\winglide
+          Compress-Archive -Path dist\winglide\* -DestinationPath "winglide-$v-windows-x64.zip" -Force
+
+      - name: Build Inno Setup installer (Windows x64)
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}"
+          $ver = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'winglide').version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DAppVersion=$ver" "/DOutputName=winglide-$v-windows-x64-setup" packaging\windows\winglide.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item "dist\winglide-$v-windows-x64-setup.exe" .
+
+      - name: Installer smoke test (install, version check, Start menu, uninstall)
+        shell: pwsh
+        run: |
+          $setup = Get-Item "winglide-*-setup.exe"
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!autostart', '/LOG=installer.log' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content installer.log -Tail 40; exit 1 }
+          $bin = "$env:LOCALAPPDATA\winglide\bin"
+          $vp = Start-Process "$bin\winglide.exe" -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+          if ($vp.ExitCode -ne 0) { "winglide --version exited $($vp.ExitCode)"; exit 1 }
+          $lnk = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\WinGlide.lnk"
+          if (-not (Test-Path $lnk)) { 'Start menu shortcut missing'; exit 1 }
+          $un = Get-ChildItem "$bin\unins*.exe" | Select-Object -First 1
+          Start-Process $un.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path "$bin\winglide.exe"); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path "$bin\winglide.exe") { 'uninstalling left winglide.exe'; exit 1 }
+          if (Test-Path $lnk) { 'uninstalling left the Start menu shortcut'; exit 1 }
+          'installer: install, run and uninstall ok'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: winglide-windows-x64
+          path: |
+            winglide-*.zip
+            winglide-*-setup.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            winglide-*.zip
+            winglide-*-setup.exe
+          generate_release_notes: true
