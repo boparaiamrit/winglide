@@ -31,6 +31,33 @@ impl TriggerStyle {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MicShareMode {
+    #[default]
+    Off,
+    FollowCursor,
+    AlwaysStream,
+}
+
+impl MicShareMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::FollowCursor => "follow_cursor",
+            Self::AlwaysStream => "always_stream",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "follow_cursor" => Self::FollowCursor,
+            "always_stream" => Self::AlwaysStream,
+            _ => Self::Off,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GlowAccent {
     #[default]
@@ -134,6 +161,9 @@ fn default_unit_speed() -> f32 {
 fn default_theme() -> String {
     "system".into()
 }
+fn default_mic_target() -> String {
+    "auto".into()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -167,10 +197,18 @@ pub struct AppConfig {
     pub glow_accent: GlowAccent,
     #[serde(default = "default_unit_speed")]
     pub pointer_speed: f32,
+    #[serde(default = "default_true")]
+    pub dpi_aware_pointer: bool,
     #[serde(default = "default_unit_speed")]
     pub scroll_speed: f32,
     #[serde(default)]
     pub natural_scroll: bool,
+    #[serde(default)]
+    pub mic_share_mode: MicShareMode,
+    #[serde(default = "default_true")]
+    pub allow_remote_mic: bool,
+    #[serde(default = "default_mic_target")]
+    pub mic_output_target: String,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -197,8 +235,12 @@ impl Default for AppConfig {
             edge_glow: true,
             glow_accent: GlowAccent::Cyan,
             pointer_speed: 1.0,
+            dpi_aware_pointer: true,
             scroll_speed: 1.0,
             natural_scroll: false,
+            mic_share_mode: MicShareMode::Off,
+            allow_remote_mic: true,
+            mic_output_target: "auto".into(),
             theme: "system".into(),
             close_hint_seen: false,
             peers: Vec::new(),
@@ -234,8 +276,11 @@ impl AppConfig {
         }
         self.resistance_px = self.resistance_px.min(500);
         self.double_tap_ms = self.double_tap_ms.clamp(150, 700);
-        self.pointer_speed = self.pointer_speed.clamp(0.25, 3.0);
+        self.pointer_speed = self.pointer_speed.clamp(0.20, 4.0);
         self.scroll_speed = self.scroll_speed.clamp(0.25, 3.0);
+        if self.mic_output_target.trim().is_empty() {
+            self.mic_output_target = "auto".into();
+        }
         if self.peers.len() > MAX_PEERS {
             self.peers.truncate(MAX_PEERS);
         }
@@ -408,6 +453,10 @@ pub fn firewall_powershell_command(port: u16) -> String {
     format!(
         "New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Discovery' -Direction Inbound -Profile Private -Action Allow -Protocol UDP -LocalPort {port}"
     )
+}
+
+pub fn virtual_cable_powershell_command() -> &'static str {
+    "winget install --id VB-Audio.Cable --exact --accept-package-agreements --accept-source-agreements"
 }
 
 #[cfg(windows)]

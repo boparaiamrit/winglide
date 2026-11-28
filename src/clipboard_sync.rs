@@ -1,10 +1,13 @@
-//! Clipboard synchronization across Windows laptops (UTF-8 text up to 256 KiB and
-//! RGBA images up to 4 MiB raw, deduplicated by 64-bit FNV-1a content hash).
+//! Non-blocking clipboard synchronization across Windows laptops (UTF-8 text up to 256 KiB and
+//! RGBA images up to 4 MiB raw, deduplicated by 64-bit FNV-1a content hash and gated by
+//! Win32 `GetClipboardSequenceNumber()` so unchanged clipboards take 0 locks and 0 ms).
 
 use arboard::{Clipboard, ImageData};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use std::borrow::Cow;
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 
 pub const MAX_TEXT_BYTES: usize = 256 * 1024;
 pub const MAX_IMAGE_RAW_BYTES: usize = 4 * 1024 * 1024;
@@ -16,6 +19,82 @@ pub struct ClipboardPayload {
     pub image_b64: Option<String>,
     pub width: u32,
     pub height: u32,
+}
+
+pub enum ClipboardJob {
+    CaptureForPeer {
+        peer_id: String,
+        reply: Box<dyn FnOnce(String, ClipboardPayload) + Send + 'static>,
+    },
+    ApplyFromPeer(ClipboardPayload),
+}
+
+/// Dedicated background clipboard thread so Win32 `OpenClipboard` / 4K bitmap hashing
+/// NEVER blocks mouse movement or edge crossing by even 1 microsecond!
+#[derive(Clone)]
+pub struct ClipboardWorker {
+    tx: Sender<ClipboardJob>,
+}
+
+impl ClipboardWorker {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<ClipboardJob>();
+        let _ = thread::Builder::new()
+            .name("winglide-clipboard".into())
+            .spawn(move || {
+                let mut last_seq: u32 = 0;
+                let mut cached_payload: Option<ClipboardPayload> = None;
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        ClipboardJob::CaptureForPeer { peer_id, reply } => {
+                            let cur_seq = clipboard_sequence_number();
+                            if cur_seq != 0 && cur_seq == last_seq {
+                                if let Some(cp) = &cached_payload {
+                                    reply(peer_id, cp.clone());
+                                }
+                                continue;
+                            }
+                            if let Some(cp) = capture_local_clipboard() {
+                                last_seq = clipboard_sequence_number();
+                                cached_payload = Some(cp.clone());
+                                reply(peer_id, cp);
+                            }
+                        }
+                        ClipboardJob::ApplyFromPeer(payload) => {
+                            if apply_remote_clipboard(&payload) {
+                                last_seq = clipboard_sequence_number();
+                                cached_payload = Some(payload);
+                            }
+                        }
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    pub fn capture_async<F>(&self, peer_id: String, on_ready: F)
+    where
+        F: FnOnce(String, ClipboardPayload) + Send + 'static,
+    {
+        let _ = self.tx.send(ClipboardJob::CaptureForPeer {
+            peer_id,
+            reply: Box::new(on_ready),
+        });
+    }
+
+    pub fn apply_async(&self, payload: ClipboardPayload) {
+        let _ = self.tx.send(ClipboardJob::ApplyFromPeer(payload));
+    }
+}
+
+#[cfg(windows)]
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_sequence_number() -> u32 {
+    0
 }
 
 fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
@@ -41,7 +120,9 @@ pub fn capture_local_clipboard() -> Option<ClipboardPayload> {
     let mut height = 0u32;
     let mut img_hash_bytes: Vec<u8> = Vec::new();
 
-    if let Ok(img) = cb.get_image() {
+    if text.is_none()
+        && let Ok(img) = cb.get_image()
+    {
         let raw = img.bytes.as_ref();
         if !raw.is_empty()
             && raw.len() <= MAX_IMAGE_RAW_BYTES
@@ -86,7 +167,10 @@ pub fn apply_remote_clipboard(payload: &ClipboardPayload) -> bool {
         && payload.width > 0
         && payload.height > 0
         && let Ok(raw) = STANDARD.decode(b64)
-        && raw.len() == (payload.width as usize).saturating_mul(payload.height as usize).saturating_mul(4)
+        && raw.len()
+            == (payload.width as usize)
+                .saturating_mul(payload.height as usize)
+                .saturating_mul(4)
     {
         let _ = cb.set_image(ImageData {
             width: payload.width as usize,

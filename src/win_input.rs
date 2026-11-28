@@ -27,6 +27,7 @@ pub fn monotonic_ms() -> u64 {
 pub struct CaptureControl {
     pub redirecting: AtomicBool,
     pub paused: AtomicBool,
+    pub has_active_peers: AtomicBool,
     pub heartbeat_ms: AtomicU64,
     pub shortcut_enabled: AtomicBool,
     pub trigger_vk: AtomicU16,
@@ -40,6 +41,7 @@ impl Default for CaptureControl {
         Self {
             redirecting: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            has_active_peers: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(monotonic_ms()),
             shortcut_enabled: AtomicBool::new(true),
             trigger_vk: AtomicU16::new(0xA3),
@@ -125,6 +127,9 @@ pub enum CapturedEvent {
 pub trait InputDriver: Send + Sync {
     fn monitors(&self) -> Vec<MonitorRect>;
     fn cursor_pos(&self) -> (i32, i32);
+    fn cursor_dpi(&self) -> u32 {
+        96
+    }
     fn set_cursor_pos(&self, x: i32, y: i32);
     fn is_fullscreen_active(&self, monitors: &[MonitorRect]) -> bool;
     fn inject_key(&self, vk: u16, scan: u16, extended: bool, down: bool);
@@ -269,6 +274,26 @@ impl InputDriver for Win32Driver {
             } else {
                 (0, 0)
             }
+        }
+    }
+
+    fn cursor_dpi(&self) -> u32 {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+        use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut pt);
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            if !hmon.is_null() {
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 {
+                    return dpi_x.clamp(72, 480);
+                }
+            }
+            96
         }
     }
 
@@ -465,6 +490,19 @@ pub fn enable_per_monitor_dpi_awareness() {
 pub fn enable_per_monitor_dpi_awareness() {}
 
 #[cfg(windows)]
+pub fn elevate_input_thread_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn elevate_input_thread_priority() {}
+
+#[cfg(windows)]
 pub fn enumerate_monitors_win32() -> Vec<MonitorRect> {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -631,7 +669,14 @@ pub fn start_win32_capture_thread(
                     let is_ours = mouse.ulExtraInformation as usize == INJECTED_MARK;
                     let dx = mouse.lLastX;
                     let dy = mouse.lLastY;
-                    if !is_abs && !is_ours && (dx != 0 || dy != 0) && !ctx.ctl.paused.load(Ordering::Relaxed) {
+                    let active = ctx.ctl.is_redirecting_live()
+                        || ctx.ctl.has_active_peers.load(Ordering::Relaxed);
+                    if !is_abs
+                        && !is_ours
+                        && (dx != 0 || dy != 0)
+                        && active
+                        && !ctx.ctl.paused.load(Ordering::Relaxed)
+                    {
                         let _ = ctx.tx.send(CapturedEvent::RawDelta { dx, dy });
                     }
                 }

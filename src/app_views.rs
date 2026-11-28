@@ -5,8 +5,8 @@
 //! 4. Network & System (Identity, Port, Startup, Theme, Windows Firewall Helper, Live Log)
 
 use crate::config::{
-    self, GlowAccent, TRIGGER_VK_CHOICES, TriggerStyle, firewall_powershell_command,
-    trigger_vk_label,
+    self, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle, firewall_powershell_command,
+    trigger_vk_label, virtual_cable_powershell_command,
 };
 use crate::edge::Side;
 use crate::mesh::MeshCommand;
@@ -172,12 +172,19 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
             .flex()
             .items_center()
             .justify_center()
+            .gap(px(8.))
             .window_control_area(WindowControlArea::Drag)
             .when_some(driving_name, |d, n| {
                 d.child(pill(&pp, Tone::Accent, format!("Controlling {n}"), true))
             })
             .when_some(driven_name, |d, n| {
                 d.child(pill(&pp, Tone::Info, format!("Controlled by {n}"), true))
+            })
+            .when(st.snap.mic_tx_active, |d| {
+                d.child(pill(&pp, Tone::Ok, "Mic Sharing · 24 kHz", true))
+            })
+            .when(st.snap.mic_rx_active, |d| {
+                d.child(pill(&pp, Tone::Info, "Remote Mic Live", true))
             }),
     );
 
@@ -1248,23 +1255,26 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
 // =========================================================================
 
 fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
-    let cfg = app(cx).snap.config.clone();
+    let snap = app(cx).snap.clone();
+    let cfg = snap.config.clone();
     let res_str = match cfg.resistance_px {
         0 => "0",
         1..=80 => "60",
         81..=165 => "120",
         _ => "220",
     };
-    let spd_str = if cfg.pointer_speed < 0.85 {
-        "0.75"
-    } else if cfg.pointer_speed < 1.15 {
+    let spd_str = if cfg.pointer_speed < 0.58 {
+        "0.45"
+    } else if cfg.pointer_speed < 0.85 {
+        "0.7"
+    } else if cfg.pointer_speed < 1.18 {
         "1.0"
-    } else if cfg.pointer_speed < 1.4 {
-        "1.25"
-    } else if cfg.pointer_speed < 1.75 {
-        "1.5"
+    } else if cfg.pointer_speed < 1.55 {
+        "1.35"
+    } else if cfg.pointer_speed < 2.1 {
+        "1.75"
     } else {
-        "2.0"
+        "2.5"
     };
 
     let trig_opts: Vec<(&str, &str)> = TRIGGER_VK_CHOICES
@@ -1294,6 +1304,32 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let sc_on = cfg.shortcut_enabled;
     let glow_on = cfg.edge_glow;
     let nat_on = cfg.natural_scroll;
+    let dpi_on = cfg.dpi_aware_pointer;
+    let rx_mic_on = cfg.allow_remote_mic;
+    let mic_target_cur = if cfg.mic_output_target == "speakers" {
+        "speakers"
+    } else {
+        "auto"
+    };
+    let detected_vcable = snap.audio_inventory.detected_virtual_cable.clone();
+    let vcable_cmd = virtual_cable_powershell_command().to_string();
+
+    let mic_level_pct = if snap.mic_tx_active {
+        snap.mic_tx_level
+    } else if snap.mic_rx_active {
+        snap.mic_rx_level
+    } else {
+        0
+    };
+    let mic_status_label = if snap.mic_tx_active {
+        format!("Streaming: {}", snap.mic_tx_device)
+    } else if snap.mic_rx_active {
+        format!("Receiving -> {}", snap.mic_rx_sink)
+    } else if let Some(vc) = &detected_vcable {
+        format!("Virtual Mic Ready: {vc}")
+    } else {
+        "Idle · Enable Follow Cursor or Always Stream above".into()
+    };
 
     div()
         .flex()
@@ -1304,16 +1340,48 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(h1(p, "Crossing & Input Feel"))
+                .child(h1(p, "Crossing, Mouse DPI & Microphone Sharing"))
                 .child(sub(
                     p,
-                    "Tune edge push resistance, keyboard jump shortcuts, drag protection, and pointer speed.",
+                    "Sub-millisecond binary input, high-DPI mouse & screen calibration, and live 24 kHz microphone sharing across laptops.",
                 )),
         )
         .child(
             cardbox(p).child(rows(
                 p,
                 vec![
+                    field(
+                        p,
+                        "Match Screen DPI Across Laptops",
+                        Some("Auto-scales cursor speed across mixed-DPI screens (e.g. 100% 1080p <-> 150%/200% 4K) via GetDpiForMonitor"),
+                        switch("sw-dpi-match", p, dpi_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.dpi_aware_pointer = !dpi_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Mouse DPI / Sensitivity Multiplier",
+                        Some("Lower for 1600–3200+ DPI gaming mice; raise for touchpads or wide multi-monitor setups"),
+                        seg(
+                            "ptr-spd",
+                            p,
+                            &[
+                                ("0.45", "0.45×"),
+                                ("0.7", "0.7×"),
+                                ("1.0", "1.0×"),
+                                ("1.35", "1.35×"),
+                                ("1.75", "1.75×"),
+                                ("2.5", "2.5×"),
+                            ],
+                            spd_str,
+                            Rc::new(|v, cx| {
+                                let sp = v.parse::<f32>().unwrap_or(1.0);
+                                update_cfg(cx, move |c| c.pointer_speed = sp);
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
                     field(
                         p,
                         "Edge Push Resistance",
@@ -1337,6 +1405,127 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
+                        "Reverse (Natural) Remote Scroll",
+                        Some("Invert wheel direction when scrolling on remote laptops"),
+                        switch("sw-nat", p, nat_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.natural_scroll = !nat_on);
+                        }),
+                    )
+                    .into_any_element(),
+                ],
+            )),
+        )
+        .child(
+            cardbox(p).child(rows(
+                p,
+                vec![
+                    field(
+                        p,
+                        "Share This Laptop's Microphone (24 kHz Live)",
+                        Some("Follow Cursor streams your mic to whichever laptop you are controlling; Always Stream broadcasts continuously"),
+                        seg(
+                            "mic-share-mode",
+                            p,
+                            &[
+                                ("off", "Off"),
+                                ("follow_cursor", "Follow Cursor"),
+                                ("always_stream", "Always Stream"),
+                            ],
+                            cfg.mic_share_mode.as_str(),
+                            Rc::new(|v, cx| {
+                                let m = MicShareMode::from_str_lossy(&v);
+                                update_cfg(cx, move |c| c.mic_share_mode = m);
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Receive Remote Laptop Microphone",
+                        Some("Play or route incoming 24 kHz voice when another paired laptop shares its mic to this PC"),
+                        switch("sw-rx-mic", p, rx_mic_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.allow_remote_mic = !rx_mic_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Incoming Mic Audio Routing",
+                        Some("Auto feeds VB-Audio Virtual Cable (so Zoom, Teams & Discord see it as a real mic) or falls back to speakers"),
+                        seg(
+                            "mic-out-target",
+                            p,
+                            &[
+                                ("auto", "Auto (Virtual Mic / Speakers)"),
+                                ("speakers", "Speakers Only"),
+                            ],
+                            mic_target_cur,
+                            Rc::new(|v, cx| {
+                                update_cfg(cx, move |c| c.mic_output_target = v.clone());
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Live Voice Level & Virtual Mic Cable Setup",
+                        Some(&mic_status_label),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .w(px(116.))
+                                    .h(px(8.))
+                                    .rounded_full()
+                                    .bg(p.code)
+                                    .border_1()
+                                    .border_color(p.line2)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px((mic_level_pct as f32 * 1.14).clamp(0.0, 114.0)))
+                                            .rounded_full()
+                                            .bg(p.green),
+                                    ),
+                            )
+                            .child(if detected_vcable.is_some() {
+                                pill(p, Tone::Ok, "Virtual Cable Ready", true).into_any_element()
+                            } else {
+                                button(
+                                    "btn-copy-vcable",
+                                    p,
+                                    Kind::Secondary,
+                                    true,
+                                    Some("terminal"),
+                                    Some("Copy Virtual Mic Install"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        vcable_cmd.clone(),
+                                    ));
+                                    notify(
+                                        cx,
+                                        Tone::Ok,
+                                        "Copied winget VB-Audio Virtual Cable install command",
+                                    );
+                                })
+                                .into_any_element()
+                            }),
+                    )
+                    .into_any_element(),
+                ],
+            )),
+        )
+        .child(
+            cardbox(p).child(rows(
+                p,
+                vec![
+                    field(
+                        p,
                         "Hold Edge While Dragging",
                         Some("Never switch laptops while holding a mouse button to drag windows or text"),
                         switch("sw-drag", p, drag_on).on_click(move |_, _, cx| {
@@ -1356,19 +1545,12 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     field(
                         p,
                         "Sync Clipboard on Crossing",
-                        Some("Carry copied text (up to 256 KB) and images (up to 4 MB) automatically"),
+                        Some("Non-blocking background sync of text (256 KB) and images (4 MB) via GetClipboardSequenceNumber"),
                         switch("sw-cb", p, cb_on).on_click(move |_, _, cx| {
                             update_cfg(cx, move |c| c.clipboard_sync = !cb_on);
                         }),
                     )
                     .into_any_element(),
-                ],
-            )),
-        )
-        .child(
-            cardbox(p).child(rows(
-                p,
-                vec![
                     field(
                         p,
                         "Keyboard Switch Shortcut",
@@ -1380,112 +1562,73 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Trigger Key",
+                        "Trigger Key & Action",
                         Some("Emergency local rescue Ctrl+Alt+Home is always active regardless"),
-                        seg(
-                            "trig-vk",
-                            p,
-                            &trig_opts,
-                            cur_trig,
-                            Rc::new(|v, cx| {
-                                let vk = match v.as_str() {
-                                    "ralt" => 0xA5,
-                                    "rshift" => 0xA1,
-                                    "scroll" => 0x91,
-                                    "pause" => 0x13,
-                                    _ => 0xA3,
-                                };
-                                update_cfg(cx, move |c| c.trigger_vk = vk);
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(seg(
+                                "trig-vk",
+                                p,
+                                &trig_opts,
+                                cur_trig,
+                                Rc::new(|v, cx| {
+                                    let vk = match v.as_str() {
+                                        "ralt" => 0xA5,
+                                        "rshift" => 0xA1,
+                                        "scroll" => 0x91,
+                                        "pause" => 0x13,
+                                        _ => 0xA3,
+                                    };
+                                    update_cfg(cx, move |c| c.trigger_vk = vk);
+                                }),
+                            ))
+                            .child(seg(
+                                "trig-style",
+                                p,
+                                &[("double_tap", "Double-Tap"), ("hold", "Hold")],
+                                cfg.trigger_style.as_str(),
+                                Rc::new(|v, cx| {
+                                    let st = if v == "hold" {
+                                        TriggerStyle::Hold
+                                    } else {
+                                        TriggerStyle::DoubleTap
+                                    };
+                                    update_cfg(cx, move |c| c.trigger_style = st);
+                                }),
+                            )),
                     )
                     .into_any_element(),
                     field(
                         p,
-                        "Trigger Action",
-                        Some("Double-tap toggles laptops; Hold switches only while the key is held down"),
-                        seg(
-                            "trig-style",
-                            p,
-                            &[("double_tap", "Double-Tap"), ("hold", "Hold Key")],
-                            cfg.trigger_style.as_str(),
-                            Rc::new(|v, cx| {
-                                let st = if v == "hold" {
-                                    TriggerStyle::Hold
-                                } else {
-                                    TriggerStyle::DoubleTap
-                                };
-                                update_cfg(cx, move |c| c.trigger_style = st);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                ],
-            )),
-        )
-        .child(
-            cardbox(p).child(rows(
-                p,
-                vec![
-                    field(
-                        p,
-                        "Edge Glow & Arrival Flash",
+                        "Edge Glow & Accent Color",
                         Some("Click-through border light that tracks push pressure and flashes on landing"),
-                        switch("sw-glow", p, glow_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.edge_glow = !glow_on);
-                        }),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Glow Accent Color",
-                        None,
-                        seg(
-                            "glow-col",
-                            p,
-                            &[
-                                ("cyan", "Electric Cyan"),
-                                ("violet", "Violet"),
-                                ("emerald", "Emerald"),
-                                ("amber", "Amber"),
-                            ],
-                            cfg.glow_accent.as_str(),
-                            Rc::new(|v, cx| {
-                                let acc = GlowAccent::from_str_lossy(&v);
-                                update_cfg(cx, move |c| c.glow_accent = acc);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Remote Pointer Speed",
-                        Some("Multiplier applied when driving Laptop 2 or Laptop 3"),
-                        seg(
-                            "ptr-spd",
-                            p,
-                            &[
-                                ("0.75", "0.75×"),
-                                ("1.0", "1.0×"),
-                                ("1.25", "1.25×"),
-                                ("1.5", "1.5×"),
-                                ("2.0", "2.0×"),
-                            ],
-                            spd_str,
-                            Rc::new(|v, cx| {
-                                let sp = v.parse::<f32>().unwrap_or(1.0);
-                                update_cfg(cx, move |c| c.pointer_speed = sp);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Reverse (Natural) Remote Scroll",
-                        Some("Invert wheel direction when scrolling on remote laptops"),
-                        switch("sw-nat", p, nat_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.natural_scroll = !nat_on);
-                        }),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(switch("sw-glow", p, glow_on).on_click(move |_, _, cx| {
+                                update_cfg(cx, move |c| c.edge_glow = !glow_on);
+                            }))
+                            .child(seg(
+                                "glow-col",
+                                p,
+                                &[
+                                    ("cyan", "Cyan"),
+                                    ("violet", "Violet"),
+                                    ("emerald", "Emerald"),
+                                    ("amber", "Amber"),
+                                ],
+                                cfg.glow_accent.as_str(),
+                                Rc::new(|v, cx| {
+                                    let acc = GlowAccent::from_str_lossy(&v);
+                                    update_cfg(cx, move |c| c.glow_accent = acc);
+                                }),
+                            )),
                     )
                     .into_any_element(),
                 ],

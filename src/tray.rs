@@ -28,6 +28,9 @@ pub enum TrayAction {
 pub struct Tray {
     icon: TrayIcon,
     last_mood: Option<TrayMood>,
+    last_tip: String,
+    last_paused: bool,
+    last_autostart: bool,
     open_id: MenuId,
     home_id: MenuId,
     pair_id: MenuId,
@@ -162,6 +165,9 @@ impl Tray {
         Some(Self {
             icon,
             last_mood: Some(TrayMood::Idle),
+            last_tip: "WinGlide · Ready".to_string(),
+            last_paused: paused,
+            last_autostart: autostart_on,
             open_id: open.id().clone(),
             home_id: home.id().clone(),
             pair_id: pair.id().clone(),
@@ -183,13 +189,23 @@ impl Tray {
         autostart_on: bool,
         peers: &[(String, String, bool)],
     ) {
-        self.pause_item.set_checked(paused);
-        self.autostart_item.set_checked(autostart_on);
+        if paused != self.last_paused {
+            self.pause_item.set_checked(paused);
+            self.last_paused = paused;
+        }
+        if autostart_on != self.last_autostart {
+            self.autostart_item.set_checked(autostart_on);
+            self.last_autostart = autostart_on;
+        }
         if self.last_mood != Some(mood) {
             let _ = self.icon.set_icon(Some(make_icon(mood)));
             self.last_mood = Some(mood);
         }
-        let _ = self.icon.set_tooltip(Some(tip));
+        if tip != self.last_tip {
+            let _ = self.icon.set_tooltip(Some(tip));
+            self.last_tip.clear();
+            self.last_tip.push_str(tip);
+        }
 
         if peers != self.shown_peers.as_slice() {
             for (_, _, item) in self.peer_items.drain(..) {

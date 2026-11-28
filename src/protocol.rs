@@ -1,5 +1,9 @@
 //! Wire protocol messages for UDP LAN discovery, TCP 6-digit pairing, and encrypted
-//! ChaCha20-Poly1305 input/ownership links across up to 3+ Windows laptops.
+//! ChaCha20-Poly1305 input/audio/ownership links across up to 3+ Windows laptops.
+//!
+//! Real-time hot-path messages (`MouseMove`, `Key`, `MouseButton`, `MouseWheel`, `AudioFrame`)
+//! use compact binary tags (`0xB1..=0xB5`) with zero JSON/base64 overhead, while control-plane
+//! messages (`Hello`, `Welcome`, `Focus`, `Switch`, `Clipboard`, …) use self-describing JSON.
 
 use crate::crypto::{FrameOpener, FrameSealer};
 use crate::edge::{MonitorRect, Side};
@@ -9,6 +13,12 @@ use std::net::TcpStream;
 
 pub const MAX_CLIPBOARD_FRAME: usize = 10 * 1024 * 1024;
 
+const BIN_MOUSE_MOVE: u8 = 0xB1;
+const BIN_KEY: u8 = 0xB2;
+const BIN_MOUSE_BTN: u8 = 0xB3;
+const BIN_MOUSE_WHEEL: u8 = 0xB4;
+const BIN_AUDIO_PCM: u8 = 0xB5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseBtn {
@@ -17,6 +27,29 @@ pub enum MouseBtn {
     Middle,
     Back,
     Forward,
+}
+
+impl MouseBtn {
+    fn to_u8(self) -> u8 {
+        match self {
+            Self::Left => 0,
+            Self::Right => 1,
+            Self::Middle => 2,
+            Self::Back => 3,
+            Self::Forward => 4,
+        }
+    }
+
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Left),
+            1 => Some(Self::Right),
+            2 => Some(Self::Middle),
+            3 => Some(Self::Back),
+            4 => Some(Self::Forward),
+            _ => None,
+        }
+    }
 }
 
 /// UDP broadcast beacon on port 24840 every 2 seconds.
@@ -32,7 +65,7 @@ pub struct DiscoveryBeacon {
     pub machine_id: Option<String>,
 }
 
-/// Unencrypted framing used strictly on the ephemeral pairing exchange (`PAIR` magic on TCP port).
+/// Unencrypted framing used strictly on the ephemeral pairing exchange.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PairWireMsg {
@@ -109,7 +142,6 @@ pub enum WireMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    /// Mirrors screen arrangement: if Laptop A puts Laptop B on `Right`, B puts A on `Left`.
     Arrangement {
         side_facing_you: Option<Side>,
         set_at: u64,
@@ -117,7 +149,6 @@ pub enum WireMsg {
         #[serde(default)]
         paired_ids: Vec<String>,
     },
-    /// Initiator requests or updates ownership (`target == responder_id`), or releases (`target != responder_id`).
     Focus {
         route: u64,
         target: String,
@@ -127,7 +158,8 @@ pub enum WireMsg {
         offset: f32,
         #[serde(default)]
         resistance_px: u32,
-        /// Peer IDs that the owner can directly hop to from the driven machine (enables A -> B -> C!).
+        #[serde(default)]
+        owner_dpi: u32,
         #[serde(default)]
         reach: Vec<String>,
     },
@@ -138,7 +170,6 @@ pub enum WireMsg {
         route: u64,
         reason: String,
     },
-    /// Driven responder asks owner to return input home (`next == owner_id`) or hop to Laptop 3 (`next == peer_c_id`).
     Switch {
         route: u64,
         next: String,
@@ -175,6 +206,10 @@ pub enum WireMsg {
         horizontal: bool,
         delta: i32,
     },
+    AudioFrame {
+        sample_rate: u16,
+        samples: Vec<i16>,
+    },
     Clipboard {
         hash: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,13 +235,139 @@ pub enum WireMsg {
     },
 }
 
+pub fn encode_wire_payload(msg: &WireMsg, out: &mut Vec<u8>) -> Result<(), String> {
+    out.clear();
+    match msg {
+        WireMsg::MouseMove { seq, dx, dy } => {
+            out.reserve(17);
+            out.push(BIN_MOUSE_MOVE);
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&dx.to_le_bytes());
+            out.extend_from_slice(&dy.to_le_bytes());
+            Ok(())
+        }
+        WireMsg::Key {
+            seq,
+            vk,
+            scan,
+            extended,
+            down,
+        } => {
+            out.reserve(14);
+            out.push(BIN_KEY);
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&vk.to_le_bytes());
+            out.extend_from_slice(&scan.to_le_bytes());
+            let flags = (if *down { 1u8 } else { 0u8 }) | (if *extended { 2u8 } else { 0u8 });
+            out.push(flags);
+            Ok(())
+        }
+        WireMsg::MouseButton { seq, button, down } => {
+            out.reserve(11);
+            out.push(BIN_MOUSE_BTN);
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push(button.to_u8());
+            out.push(u8::from(*down));
+            Ok(())
+        }
+        WireMsg::MouseWheel {
+            seq,
+            horizontal,
+            delta,
+        } => {
+            out.reserve(14);
+            out.push(BIN_MOUSE_WHEEL);
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push(u8::from(*horizontal));
+            out.extend_from_slice(&delta.to_le_bytes());
+            Ok(())
+        }
+        WireMsg::AudioFrame {
+            sample_rate,
+            samples,
+        } => {
+            out.reserve(3 + samples.len() * 2);
+            out.push(BIN_AUDIO_PCM);
+            out.extend_from_slice(&sample_rate.to_le_bytes());
+            for &s in samples {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(())
+        }
+        _ => serde_json::to_writer(out, msg).map_err(|e| format!("Serialize error: {e}")),
+    }
+}
+
+pub fn decode_wire_payload(plain: &[u8]) -> Result<WireMsg, String> {
+    let Some(&tag) = plain.first() else {
+        return Err("Empty wire payload".into());
+    };
+    match tag {
+        BIN_MOUSE_MOVE if plain.len() == 17 => Ok(WireMsg::MouseMove {
+            seq: u64::from_le_bytes(plain[1..9].try_into().unwrap()),
+            dx: i32::from_le_bytes(plain[9..13].try_into().unwrap()),
+            dy: i32::from_le_bytes(plain[13..17].try_into().unwrap()),
+        }),
+        BIN_KEY if plain.len() == 14 => {
+            let flags = plain[13];
+            Ok(WireMsg::Key {
+                seq: u64::from_le_bytes(plain[1..9].try_into().unwrap()),
+                vk: u16::from_le_bytes(plain[9..11].try_into().unwrap()),
+                scan: u16::from_le_bytes(plain[11..13].try_into().unwrap()),
+                down: (flags & 1) != 0,
+                extended: (flags & 2) != 0,
+            })
+        }
+        BIN_MOUSE_BTN if plain.len() == 11 => {
+            let button = MouseBtn::from_u8(plain[9]).ok_or("Unknown binary MouseBtn")?;
+            Ok(WireMsg::MouseButton {
+                seq: u64::from_le_bytes(plain[1..9].try_into().unwrap()),
+                button,
+                down: plain[10] != 0,
+            })
+        }
+        BIN_MOUSE_WHEEL if plain.len() == 14 => Ok(WireMsg::MouseWheel {
+            seq: u64::from_le_bytes(plain[1..9].try_into().unwrap()),
+            horizontal: plain[9] != 0,
+            delta: i32::from_le_bytes(plain[10..14].try_into().unwrap()),
+        }),
+        BIN_AUDIO_PCM if plain.len() >= 3 && (plain.len() - 3) % 2 == 0 => {
+            let sample_rate = u16::from_le_bytes(plain[1..3].try_into().unwrap());
+            let count = (plain.len() - 3) / 2;
+            let mut samples = Vec::with_capacity(count);
+            for chunk in plain[3..].chunks_exact(2) {
+                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            Ok(WireMsg::AudioFrame {
+                sample_rate,
+                samples,
+            })
+        }
+        _ => serde_json::from_slice(plain).map_err(|e| format!("Malformed wire JSON: {e}")),
+    }
+}
+
 pub fn write_encrypted_msg(
     stream: &mut TcpStream,
     sealer: &mut FrameSealer,
     msg: &WireMsg,
 ) -> Result<(), String> {
-    let json = serde_json::to_vec(msg).map_err(|e| format!("Serialize error: {e}"))?;
-    let frame = sealer.seal(&json)?;
+    let mut plain = Vec::with_capacity(64);
+    encode_wire_payload(msg, &mut plain)?;
+    let frame = sealer.seal(&plain)?;
+    stream
+        .write_all(&frame)
+        .map_err(|e| format!("Socket write failed: {e}"))
+}
+
+pub fn write_encrypted_msg_reuse(
+    stream: &mut TcpStream,
+    sealer: &mut FrameSealer,
+    msg: &WireMsg,
+    plain_buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    encode_wire_payload(msg, plain_buf)?;
+    let frame = sealer.seal(plain_buf)?;
     stream
         .write_all(&frame)
         .map_err(|e| format!("Socket write failed: {e}"))
@@ -217,6 +378,16 @@ pub fn read_encrypted_msg(
     opener: &mut FrameOpener,
     max_body: usize,
 ) -> Result<WireMsg, String> {
+    let mut scratch = Vec::new();
+    read_encrypted_msg_reuse(stream, opener, max_body, &mut scratch)
+}
+
+pub fn read_encrypted_msg_reuse(
+    stream: &mut TcpStream,
+    opener: &mut FrameOpener,
+    max_body: usize,
+    body: &mut Vec<u8>,
+) -> Result<WireMsg, String> {
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
@@ -225,13 +396,13 @@ pub fn read_encrypted_msg(
     if !(20..=max_body).contains(&body_len) {
         return Err(format!("Frame length {body_len} out of bounds"));
     }
-    let mut body = vec![0u8; body_len];
+    body.resize(body_len, 0);
     stream
-        .read_exact(&mut body)
+        .read_exact(body)
         .map_err(|e| format!("Socket frame truncated: {e}"))?;
     let counter = u32::from_be_bytes(body[0..4].try_into().unwrap());
     let plain = opener.open(counter, &body[4..])?;
-    serde_json::from_slice(&plain).map_err(|e| format!("Malformed wire JSON: {e}"))
+    decode_wire_payload(&plain)
 }
 
 pub fn write_pair_msg(stream: &mut TcpStream, msg: &PairWireMsg) -> Result<(), String> {
@@ -255,4 +426,48 @@ pub fn read_pair_msg(stream: &mut TcpStream) -> Result<PairWireMsg, String> {
     let mut buf = vec![0u8; len];
     stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
     serde_json::from_slice(&buf).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_hotpath_and_audio_frames_roundtrip_without_json() {
+        let mut buf = Vec::new();
+        encode_wire_payload(
+            &WireMsg::MouseMove {
+                seq: 99,
+                dx: -14,
+                dy: 27,
+            },
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf.len(), 17);
+        match decode_wire_payload(&buf).unwrap() {
+            WireMsg::MouseMove { seq, dx, dy } => assert_eq!((seq, dx, dy), (99, -14, 27)),
+            other => panic!("Unexpected {other:?}"),
+        }
+
+        encode_wire_payload(
+            &WireMsg::AudioFrame {
+                sample_rate: 24_000,
+                samples: vec![-3200, 0, 8192],
+            },
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf.len(), 9);
+        match decode_wire_payload(&buf).unwrap() {
+            WireMsg::AudioFrame {
+                sample_rate,
+                samples,
+            } => {
+                assert_eq!(sample_rate, 24_000);
+                assert_eq!(samples, vec![-3200, 0, 8192]);
+            }
+            other => panic!("Unexpected {other:?}"),
+        }
+    }
 }

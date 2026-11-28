@@ -4,6 +4,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app_views;
+mod audio_bridge;
 mod canvas;
 mod clipboard_sync;
 mod config;
@@ -64,6 +65,7 @@ pub struct AppState {
     pub name_draft: String,
     pub canvas_drag: Option<canvas::DragSession>,
     pub selected_peer: Option<String>,
+    pub last_seen_rev: u64,
     pub toast: Option<Toast>,
     pub toast_seq: u64,
 }
@@ -471,22 +473,27 @@ fn start_ui_loop(cx: &mut App) {
                         tray.sync(mood, &tip, paused, autostart, &peer_menu_rows);
                     }
 
-                    cx.global_mut::<AppState>().snap = snap;
+                    let changed = snap.revision != app(cx).last_seen_rev;
+                    if changed {
+                        let rev = snap.revision;
+                        let st = cx.global_mut::<AppState>();
+                        st.last_seen_rev = rev;
+                        st.snap = snap;
+                        cx.refresh_windows();
+                    }
                 }
 
-                // Expire toast
+                // Expire toast cleanly without redundant idle redraws
                 if let Some(t) = &app(cx).toast {
                     let keep = if t.tone == ui::Tone::Err { 7 } else { 4 };
                     if t.at.elapsed() > Duration::from_secs(keep) {
                         cx.global_mut::<AppState>().toast = None;
+                        cx.refresh_windows();
                     }
                 }
 
-                if tick % 12 == 0 {
+                if tick % 20 == 0 {
                     apply_theme(cx, false);
-                }
-                if tick % 3 == 0 {
-                    cx.refresh_windows();
                 }
             });
 
@@ -639,6 +646,7 @@ fn main() {
             name_draft,
             canvas_drag: None,
             selected_peer: None,
+            last_seen_rev: 0,
             toast: None,
             toast_seq: 0,
         });
@@ -676,6 +684,7 @@ fn build_demo_config() -> AppConfig {
         machine_name: "Zephyrus-Center".into(),
         listen_port: 0,
         theme: "dark".into(),
+        mic_share_mode: crate::config::MicShareMode::FollowCursor,
         peers: vec![
             PeerEntry {
                 id: "peer-left-demo-0001".into(),
@@ -762,8 +771,20 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
         last_seen_secs_ago: 1,
     }];
     s.logs.clear();
-    s.logs.push_back("[14:20:01] WinGlide listening on 192.168.1.15:24840 (Per-Monitor DPI v2)".into());
-    s.logs.push_back("[14:20:02] Connected to Surface-Laptop-Left (0.6 ms · ChaCha20-Poly1305)".into());
+    s.audio_inventory = crate::audio_bridge::AudioInventory {
+        input_devices: vec!["Microphone Array (Realtek Audio)".into()],
+        output_devices: vec![
+            "CABLE Input (VB-Audio Virtual Cable)".into(),
+            "Speakers (Realtek Audio)".into(),
+        ],
+        detected_virtual_cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
+    };
+    s.mic_tx_active = true;
+    s.mic_tx_device = "Microphone Array (Realtek Audio)".into();
+    s.mic_tx_level = 64;
+    s.logs.push_back("[14:20:01] WinGlide listening on 192.168.1.15:24840 (Per-Monitor DPI v2 · Zero-Sleep)".into());
+    s.logs.push_back("[14:20:02] Connected to Surface-Laptop-Left (0.6 ms · Binary AEAD Fast-Path)".into());
     s.logs.push_back("[14:20:02] Connected to ThinkPad-X1-Right (0.8 ms · 2 displays)".into());
+    s.logs.push_back("[14:20:04] Sharing 24 kHz mic -> CABLE Input (VB-Audio Virtual Cable)".into());
     s.logs.push_back("[14:20:05] Full 3-laptop mesh verified: Left <-> Center <-> Right".into());
 }

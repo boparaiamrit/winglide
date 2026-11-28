@@ -161,7 +161,7 @@ def build_cover(overview_shot: Image.Image) -> Image.Image:
     # Feature pills in 3 crisp rows (100% supported Inter glyphs — zero tofu boxes, subtle border like tez/voicebar)
     pill_rows = [
         ["3-Laptop Mesh · Left · Center · Right", "Multi-Monitor · Mixed DPI"],
-        ["ChaCha20-Poly1305 · 6-Digit EKE", "Clipboard Text & Images"],
+        ["Sub-ms Binary Input · High-DPI Mouse", "24 kHz Live Mic Sharing"],
         ["4-Way Drag & Drop Layout", "Single Portable Rust .exe"],
     ]
     py = 572

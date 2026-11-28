@@ -23,7 +23,7 @@
 
 ---
 
-**winglide** is one native Rust binary that lets you control **up to three Windows laptops (and multi-monitor desktops)** from a single keyboard and mouse over your local network. Push your pointer through the outer edge of your screen — or double-tap **`Right Ctrl`** — and it glides straight onto the laptop beside it with sub-millisecond `TCP_NODELAY` precision, carrying your clipboard with it.
+**winglide** is one native Rust binary that lets you control **up to three Windows laptops (and multi-monitor desktops)** from a single keyboard, mouse, and **shared 24 kHz microphone** over your local network. Push your pointer through the outer edge of your screen — or double-tap **`Right Ctrl`** — and it glides straight onto the laptop beside it with sub-millisecond zero-sleep `TCP_NODELAY` binary precision, carrying your clipboard and live voice with it.
 
 No Python runtime, no PyQt6 bundle, no Electron, no cloud accounts, no administrator prompt to run, and your keystrokes never leave your encrypted LAN mesh.
 
@@ -35,7 +35,9 @@ No Python runtime, no PyQt6 bundle, no Electron, no cloud accounts, no administr
 - **1:1 native Windows keys, shortcuts, and side buttons.** Because every peer runs Windows, virtual keys (`VK_*`), hardware scan codes, and extended-key flags travel 1:1 into `SendInput` — `Ctrl+C`, `Alt+Tab`, `Win+Tab`, `Win+D`, `Win+Shift+S`, `F1`–`F24`, Numpad, media keys, `Back`/`Forward` mouse buttons, and smooth touchpad scrolling all work with zero cross-OS layout translation tables.
 - **True unclamped edge resistance (`WM_INPUT` Raw Input + `WH_*_LL`).** A dedicated `THREAD_PRIORITY_HIGHEST` Win32 Raw Input sink reads hardware mouse counts even while the OS cursor is clamped at a screen edge. Pressure builds against a configurable `120 px` barrier (decaying at `300 px/s` so scrollbar and close-button clicks never jump laptops by accident), lights up a click-through GPUI edge glow strip, and holds edges automatically while dragging windows or playing fullscreen games.
 - **Lock-free fail-open safety watchdog.** Inside the Win32 hook callback itself, an `O(1)` atomic heartbeat check guarantees your keyboard and mouse can **never** get stranded: if Wi-Fi drops for `> 1.8 s` or you press **`Ctrl + Alt + Home`**, local control returns instantaneously and any held remote keys are released cleanly.
-- **Clipboard text and images follow you.** Copy text (up to `256 KB`) or screenshots/images (up to `4 MB`) on one laptop, glide across the edge, and paste immediately on the next — deduplicated by 64-bit FNV-1a hash so large images are never sent twice.
+- **Sub-millisecond zero-sleep input + High-DPI mouse & screen calibration.** Event-driven futex wakeups (`< 0.03 ms`, zero `15.6 ms` OS timer polling), 17-byte binary AEAD fast-frames (`0xB1..0xB5`), 8× micro-burst coalescing for `1,000 Hz–8,000 Hz` gaming mice, and automatic `GetDpiForMonitor` screen-DPI matching so gliding between `100%` 1080p and `150%`/`200%` 4K laptops feels physically 1:1.
+- **Live 24 kHz WASAPI microphone sharing across laptops.** Share your headset or laptop microphone (`Follow Cursor` or `Always Stream`) to your other Windows laptops with a 75 ms drift-capped jitter buffer — automatically routing into `VB-Audio Virtual Cable` (`CABLE Input` → select `CABLE Output` in Zoom, Teams, Discord, Meet, or Voicebar) or playing directly on speakers.
+- **Clipboard text and images follow you (zero-blocking).** Copy text (up to `256 KB`) or screenshots/images (up to `4 MB`) on one laptop, glide across the edge, and paste immediately on the next — checked via `GetClipboardSequenceNumber()` on a background worker so `OpenClipboard` never delays a single mouse frame.
 
 ## Screenshots
 
@@ -139,9 +141,10 @@ cargo build --release -j 4
 
 ```text
 src/
-  main.rs            single-instance lifecycle, Per-Monitor DPI v2, GPUI Kit init, 80ms sync loop
-  app_views.rs       Windows 11 Mica frame + Overview, Pair, Crossing & System pages
+  main.rs            single-instance lifecycle, Per-Monitor DPI v2, GPUI Kit init & revision-gated UI
+  app_views.rs       Windows 11 Mica frame + Overview, Pair, Crossing/DPI/Mic & System pages
   canvas.rs          interactive 2D drag-and-drop 4-way multi-monitor connector map & presets
+  audio_bridge.rs    24 kHz WASAPI microphone capture, Virtual Cable auto-routing & 75ms jitter ring
   overlay.rs         click-through GPUI PopUp screen-edge glow + Identify Displays badges
   tray.rs            4-state procedural 32x32 RGBA system tray icon & quick menu
   ui.rs              Midnight Cyan / Daylight design tokens & reusable GPUI Kit components
