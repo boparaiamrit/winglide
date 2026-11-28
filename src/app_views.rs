@@ -991,6 +991,8 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
             let pid_beam_drop = peer.id.clone();
             let pname_beam_drop = peer.display_name().to_string();
             let pid_beam_btn = peer.id.clone();
+            let pid_mic_pull = peer.id.clone();
+            let pname_mic_pull = peer.display_name().to_string();
             let send_on = peer.send_enabled;
             let allow_on = peer.allow_drive;
             let cur_side = peer.side.map(|s| s.as_str()).unwrap_or("off");
@@ -1110,6 +1112,35 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.))
+                                .when(st.connected_out || st.connected_in, |d| {
+                                    d.child(
+                                        button(
+                                            sid(format!("pull-mic-{pid}")),
+                                            &pp,
+                                            Kind::Secondary,
+                                            true,
+                                            Some("mic"),
+                                            Some("Use Mic Here"),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            send_cmd(
+                                                cx,
+                                                MeshCommand::RequestRemoteMic {
+                                                    peer_id: pid_mic_pull.clone(),
+                                                    mode: MicShareMode::AlwaysStream,
+                                                },
+                                            );
+                                            notify(
+                                                cx,
+                                                Tone::Ok,
+                                                format!(
+                                                    "Requested {}'s microphone + selected shared mic",
+                                                    pname_mic_pull
+                                                ),
+                                            );
+                                        }),
+                                    )
+                                })
                                 .when(st.connected_out, |d| {
                                     d.child(
                                         button(
@@ -1737,14 +1768,18 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let vmic_cap_id = snap.audio_inventory.virtual_mic_capture_id.clone();
     let vmic_cap_name = snap.audio_inventory.virtual_mic_capture_name.clone();
     let vmic_is_def = snap.audio_inventory.virtual_mic_is_default;
-    let remote_peer_for_mic = snap
+    let remote_peer_entry = snap
         .driven_by_peer
         .as_ref()
         .or(snap.driving_peer.as_ref())
         .and_then(|id| snap.config.peers.iter().find(|pr| &pr.id == id))
-        .or_else(|| snap.config.peers.first())
+        .or_else(|| snap.config.peers.first());
+    let remote_peer_for_mic = remote_peer_entry
         .map(|pr| pr.display_name().to_string())
         .unwrap_or_else(|| "Remote-PC".into());
+    let remote_peer_id_for_mic = remote_peer_entry
+        .map(|pr| pr.id.clone())
+        .unwrap_or_default();
 
     // Build source microphone selector choices (`Windows Default` + up to 2 physical mics)
     let mut src_mic_owned: Vec<(String, String)> = vec![(
@@ -1988,6 +2023,36 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                                             .bg(p.green),
                                     ),
                             )
+                            .when(!remote_peer_id_for_mic.is_empty(), |d| {
+                                let pull_pid = remote_peer_id_for_mic.clone();
+                                let pull_nm = remote_peer_for_mic.clone();
+                                d.child(
+                                    button(
+                                        "btn-pull-peer-mic",
+                                        p,
+                                        Kind::Primary,
+                                        true,
+                                        Some("mic"),
+                                        Some(&format!("Use {pull_nm}'s Mic Here")),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        send_cmd(
+                                            cx,
+                                            MeshCommand::RequestRemoteMic {
+                                                peer_id: pull_pid.clone(),
+                                                mode: MicShareMode::AlwaysStream,
+                                            },
+                                        );
+                                        notify(
+                                            cx,
+                                            Tone::Ok,
+                                            format!(
+                                                "Activated {pull_nm}'s microphone & selected Control Panel shared mic"
+                                            ),
+                                        );
+                                    }),
+                                )
+                            })
                             .when_some(vmic_cap_id.clone(), |d, ep_id| {
                                 if vmic_is_def {
                                     d.child(pill(p, Tone::Ok, "Default Mic", true))
@@ -2392,9 +2457,61 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
             cardbox(p)
                 .p(px(18.))
                 .gap(px(10.))
-                .child(h2(p, "Recent Activity Log"))
+                .child(h2(p, "This Laptop Activity Log (winglide.log)"))
                 .child(code_block(p, snap.logs.iter().cloned())),
         )
+        .children(snap.peer_diags.values().map(|diag| {
+            let vmic = diag
+                .virtual_mic_name
+                .as_deref()
+                .unwrap_or("No virtual mic installed");
+            let summary = format!(
+                "v{} · Mic Share: {} · TX={} · RX={} · Default Mic: {} · Virtual Mic: {}{}",
+                diag.version,
+                diag.mic_share_mode,
+                if diag.mic_tx_active { "LIVE" } else { "idle" },
+                if diag.mic_rx_active { "LIVE" } else { "idle" },
+                if diag.default_mic_name.is_empty() {
+                    "none"
+                } else {
+                    &diag.default_mic_name
+                },
+                vmic,
+                if diag.virtual_mic_is_default {
+                    " (DEFAULT)"
+                } else {
+                    ""
+                }
+            );
+            cardbox(p)
+                .p(px(18.))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(h2(
+                            p,
+                            &format!("Connected Laptop Diagnostics: {}", diag.machine_name),
+                        ))
+                        .child(pill(
+                            p,
+                            if diag.mic_tx_active || diag.virtual_mic_is_default {
+                                Tone::Ok
+                            } else {
+                                Tone::Info
+                            },
+                            format!("Mic Mode: {}", diag.mic_share_mode),
+                            true,
+                        )),
+                )
+                .child(muted(p, &summary))
+                .child(code_block(p, diag.logs.iter().cloned()))
+        }))
         .into_any_element()
 }
 

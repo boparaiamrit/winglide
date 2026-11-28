@@ -24,7 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS_IMG = ROOT / "docs" / "images"
 ASSETS = ROOT / "assets"
 EXE = ROOT / "target" / "release" / "winglide.exe"
-INSTANCE_PORT = 24849
+INSTANCE_PORT = 24859
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -222,7 +222,7 @@ def main() -> None:
         print(f"Rebuilt docs/images/cover.png ({cover.width}x{cover.height}) with verified non-overlapping bounds")
         return
 
-    proc = subprocess.Popen([str(EXE), "--demo-state"])
+    proc = subprocess.Popen([str(EXE), "--demo-state", f"--ipc-port={INSTANCE_PORT}"])
     try:
         hwnd = None
         for _ in range(50):

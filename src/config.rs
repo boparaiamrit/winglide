@@ -309,10 +309,19 @@ impl AppConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        let mut cfg: Self = fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut cfg: Self = match fs::read_to_string(path) {
+            Ok(s) => {
+                let clean = s.trim_start_matches('\u{feff}');
+                match serde_json::from_str(clean) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        let _ = fs::copy(path, path.with_extension("bak.json"));
+                        Self::default()
+                    }
+                }
+            }
+            Err(_) => Self::default(),
+        };
         cfg.normalize();
         let _ = cfg.save_to(path);
         cfg
@@ -472,6 +481,43 @@ pub fn data_dir() -> PathBuf {
 
 pub fn settings_file_path() -> PathBuf {
     data_dir().join("settings.json")
+}
+
+/// Append a timestamped diagnostic line to `<dir>/winglide.log` (capped at ~512 KB).
+pub fn append_disk_log_in(dir: &Path, line: &str) {
+    use std::io::Write;
+    let _ = fs::create_dir_all(dir);
+    let log_path = dir.join("winglide.log");
+    if let Ok(meta) = fs::metadata(&log_path)
+        && meta.len() > 512 * 1024
+    {
+        let prev = dir.join("winglide.prev.log");
+        let _ = fs::remove_file(&prev);
+        let _ = fs::rename(&log_path, &prev);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// Persist the latest live diagnostic snapshot received from a connected peer into `<dir>/peer-<name>.log`.
+pub fn write_peer_diag_snapshot(dir: &Path, peer_name: &str, body: &str) {
+    let _ = fs::create_dir_all(dir);
+    let safe: String = peer_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(36)
+        .collect();
+    let fname = if safe.is_empty() {
+        "peer-remote.log".to_string()
+    } else {
+        format!("peer-{safe}.log")
+    };
+    let _ = fs::write(dir.join(fname), body);
 }
 
 pub fn resolve_beam_destination_dir(dest: BeamDest) -> PathBuf {

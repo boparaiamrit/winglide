@@ -418,9 +418,11 @@ fn start_ui_loop(cx: &mut App) {
                 if let Some(snap) = latest {
                     let glow = snap.active_glow.clone();
                     let portal = snap.edge_drop_portal.clone();
+                    let ghost = snap.live_drag_ghost.clone();
                     let accent = snap.config.glow_accent;
                     overlay::sync_glow_overlay(cx, glow.as_ref(), accent);
                     overlay::sync_drop_portal_overlay(cx, portal.as_ref());
+                    overlay::sync_live_drag_ghost_overlay(cx, ghost.as_ref());
                     overlay::tick_identify_displays(cx);
 
                     let mood = if snap.config.paused {
@@ -537,35 +539,38 @@ fn main() {
         println!("winglide {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    let ipc_port: u16 = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--ipc-port="))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(INSTANCE_PORT);
+    if args.iter().any(|a| a == "--diag") {
+        run_cli_diagnostics(ipc_port);
+        return;
+    }
+    if let Some(mode_arg) = args.iter().find_map(|a| a.strip_prefix("--pull-mic=")) {
+        use std::io::{Read, Write};
+        if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
+            let _ = c.write_all(format!("pull-mic {mode_arg}").as_bytes());
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            println!("{resp}");
+        } else {
+            eprintln!("winglide is not running on 127.0.0.1:{ipc_port}");
+        }
+        return;
+    }
 
     // Single-instance local lock (brings existing WinGlide window forward on second launch)
-    match std::net::TcpListener::bind(("127.0.0.1", INSTANCE_PORT)) {
-        Ok(listener) => {
-            std::thread::spawn(move || {
-                use std::io::Read;
-                for mut conn in listener.incoming().flatten() {
-                    let _ = conn.set_read_timeout(Some(Duration::from_millis(150)));
-                    let mut buf = [0u8; 256];
-                    let n = conn.read(&mut buf).unwrap_or(0);
-                    let msg = String::from_utf8_lossy(&buf[..n]).to_string();
-                    match msg.trim().strip_prefix("go ") {
-                        Some(target) => {
-                            if let Ok(mut g) = NAV_REQUEST.lock() {
-                                *g = Some(target.to_string());
-                            }
-                        }
-                        None => SHOW_REQUESTED.store(true, Ordering::SeqCst),
-                    }
-                }
-            });
-        }
+    let instance_listener = match std::net::TcpListener::bind(("127.0.0.1", ipc_port)) {
+        Ok(listener) => listener,
         Err(_) => {
             if !args.iter().any(|a| a == "--background") {
-                let _ = std::net::TcpStream::connect(("127.0.0.1", INSTANCE_PORT));
+                let _ = std::net::TcpStream::connect(("127.0.0.1", ipc_port));
             }
             return;
         }
-    }
+    };
 
     let background = args.iter().any(|a| a == "--background");
     let demo_mode = args.iter().any(|a| a == "--demo-state");
@@ -637,6 +642,39 @@ fn main() {
         populate_demo_snapshot(&mesh);
     }
 
+    // Spawn local IPC control & live `--diag` inspection server on 127.0.0.1:24849
+    {
+        let snap_ipc = Arc::clone(&mesh.snapshot);
+        let cmd_ipc = mesh.cmd_tx.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut conn in instance_listener.incoming().flatten() {
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(180)));
+                let mut buf = [0u8; 256];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+                let trimmed = msg.trim();
+                if trimmed == "diag" {
+                    let body = format_live_diag(&snap_ipc);
+                    let _ = conn.write_all(body.as_bytes());
+                } else if let Some(mode_s) = trimmed.strip_prefix("pull-mic ") {
+                    let mode = config::MicShareMode::from_str_lossy(mode_s.trim());
+                    let _ = cmd_ipc.send(MeshCommand::RequestRemoteMic {
+                        peer_id: String::new(),
+                        mode,
+                    });
+                    let _ = conn.write_all(b"ok: requested remote mic\n");
+                } else if let Some(target) = trimmed.strip_prefix("go ") {
+                    if let Ok(mut g) = NAV_REQUEST.lock() {
+                        *g = Some(target.to_string());
+                    }
+                } else {
+                    SHOW_REQUESTED.store(true, Ordering::SeqCst);
+                }
+            }
+        });
+    }
+
     let initial_snap = mesh.snapshot.read().unwrap().clone();
     let autostart = is_autostart_enabled();
 
@@ -693,6 +731,18 @@ fn main() {
             peer_id: String::new(),
             peer_name: String::new(),
             dest_label: "Desktop".into(),
+        });
+        cx.set_global(overlay::LiveDragGhostState {
+            handle: None,
+            transfer_id: 0,
+            from_name: String::new(),
+            title: String::new(),
+            file_count: 0,
+            total_bytes: 0,
+            done_bytes: 0,
+            is_folder: true,
+            target_label: "Desktop".into(),
+            dropped_flash: false,
         });
         cx.set_global(MeshGlobal(mesh));
         cx.set_global(TrayGlobal(tray));
@@ -782,6 +832,7 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             status_text: "Connected · Ready".into(),
             transport_badge: "Wi-Fi Direct P2P".into(),
             monitors: vec![MonitorRect::primary_fallback()],
+            proto_caps: crate::protocol::PROTO_CAPS_V050,
         },
     );
     s.peer_status.insert(
@@ -794,6 +845,7 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             status_text: "Connected · Ready".into(),
             transport_badge: "Direct UDP · AC_VO".into(),
             monitors: vec![MonitorRect::primary_fallback(), MonitorRect::primary_fallback()],
+            proto_caps: crate::protocol::PROTO_CAPS_V050,
         },
     );
     s.active_pair_code = Some(PairSessionView {
@@ -849,4 +901,127 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     s.logs.push_back("[14:20:03] Control Panel default mic ready: WinGlide Mic (Surface-Laptop-Left)".into());
     s.logs.push_back("[14:20:04] Received folder 'Q4-Design-Bundle' (14 files · 17.6 MB) -> Desktop".into());
     s.logs.push_back("[14:20:05] Full 3-laptop mesh verified: Left <-> Center <-> Right".into());
+    s.peer_diags.insert(
+        "peer-left-demo-0001".into(),
+        crate::protocol::PeerDiagReport {
+            version: env!("CARGO_PKG_VERSION").into(),
+            machine_name: "Surface-Laptop-Left".into(),
+            mic_share_mode: "always_stream".into(),
+            mic_tx_active: true,
+            mic_tx_device: "Surface Studio Array".into(),
+            mic_rx_active: false,
+            mic_rx_sink: String::new(),
+            default_mic_name: "WinGlide Mic (Zephyrus-Center)".into(),
+            virtual_mic_name: Some("WinGlide Mic (Zephyrus-Center)".into()),
+            virtual_mic_is_default: true,
+            logs: vec![
+                "[14:20:02] Connected to Zephyrus-Center (v0.5+ LiveDrag & MicDiag)".into(),
+                "[14:20:03] Control Panel Default Mic active: WinGlide Mic (Zephyrus-Center)".into(),
+            ],
+        },
+    );
+}
+
+fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> String {
+    let Ok(s) = snap_lock.read() else {
+        return "error: snapshot lock poisoned\n".into();
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "=== WinGlide v{} Live Diagnostics: {} ({}:{}) ===\n",
+        env!("CARGO_PKG_VERSION"),
+        s.config.machine_name,
+        s.lan_ip,
+        s.bound_port
+    ));
+    out.push_str(&format!(
+        "Monitors: {:?}\nDriving: {:?} | DrivenBy: {:?} | Paused: {}\n",
+        s.local_monitors, s.driving_peer, s.driven_by_peer, s.config.paused
+    ));
+    out.push_str(&format!(
+        "Mic Config: share_mode={} | source={} | allow_remote={} | auto_default={} | target={}\n",
+        s.config.mic_share_mode.as_str(),
+        s.config.mic_input_source,
+        s.config.allow_remote_mic,
+        s.config.auto_default_remote_mic,
+        s.config.mic_output_target
+    ));
+    out.push_str(&format!(
+        "Mic Live: TX={} ({}, lvl={}) | RX={} ({}, vcable={}, lvl={})\n",
+        s.mic_tx_active,
+        s.mic_tx_device,
+        s.mic_tx_level,
+        s.mic_rx_active,
+        s.mic_rx_sink,
+        s.mic_rx_is_virtual_cable,
+        s.mic_rx_level
+    ));
+    out.push_str(&format!(
+        "Control Panel Audio: default_mic='{}' | virtual_mic={:?} (is_default={}) | vcable_playback={:?}\n",
+        s.audio_inventory.default_mic_name,
+        s.audio_inventory.virtual_mic_capture_name,
+        s.audio_inventory.virtual_mic_is_default,
+        s.audio_inventory.detected_virtual_cable
+    ));
+    out.push_str("\n--- Paired Laptops & Links ---\n");
+    for p in &s.config.peers {
+        let st = s.peer_status.get(&p.id).cloned().unwrap_or_default();
+        out.push_str(&format!(
+            "  * {} ({}:{}) side={:?} mon={:?} | out={} in={} accepts={} rtt={:?}ms transport='{}' caps=0x{:x}\n",
+            p.display_name(),
+            p.host,
+            p.port,
+            p.side,
+            p.source_monitor,
+            st.connected_out,
+            st.connected_in,
+            st.accepts_input,
+            st.rtt_ms,
+            st.transport_badge,
+            st.proto_caps
+        ));
+        if let Some(d) = s.peer_diags.get(&p.id) {
+            out.push_str(&format!(
+                "    [Remote Diag v{}] mic_mode={} tx={}({}) rx={}({}) default_mic='{}' virtual_mic={:?}(def={})\n",
+                d.version,
+                d.mic_share_mode,
+                d.mic_tx_active,
+                d.mic_tx_device,
+                d.mic_rx_active,
+                d.mic_rx_sink,
+                d.default_mic_name,
+                d.virtual_mic_name,
+                d.virtual_mic_is_default
+            ));
+            for l in d.logs.iter().rev().take(8).rev() {
+                out.push_str(&format!("      remote-log: {l}\n"));
+            }
+        }
+    }
+    out.push_str("\n--- Local Activity Log ---\n");
+    for l in &s.logs {
+        out.push_str(&format!("  {l}\n"));
+    }
+    out
+}
+
+fn run_cli_diagnostics(ipc_port: u16) {
+    use std::io::{Read, Write};
+    if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.write_all(b"diag\n");
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp);
+        if !resp.trim().is_empty() {
+            print!("{resp}");
+            return;
+        }
+    }
+    println!(
+        "Live WinGlide v0.5.0+ IPC responder not answering on 127.0.0.1:{ipc_port} (older build or stopped)."
+    );
+    let log_file = config::data_dir().join("winglide.log");
+    if let Ok(txt) = std::fs::read_to_string(&log_file) {
+        println!("--- Disk Log ({}) ---\n{txt}", log_file.display());
+    }
 }

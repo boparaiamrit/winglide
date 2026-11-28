@@ -321,6 +321,9 @@ struct ActiveReceive {
     received_bytes: u64,
     is_folder: bool,
     is_clipboard: bool,
+    is_live_drag: bool,
+    stream_complete: bool,
+    drop_committed_dir: Option<PathBuf>,
     staging_dir: PathBuf,
     final_parent_dir: PathBuf,
     open_file: Option<(PathBuf, File)>,
@@ -343,6 +346,7 @@ impl BeamReceiverHub {
         total_bytes: u64,
         is_folder: bool,
         is_clipboard: bool,
+        is_live_drag: bool,
         dest_dir: &Path,
     ) -> Result<TransferProgressView, String> {
         if total_bytes > MAX_BEAM_TOTAL_BYTES {
@@ -355,6 +359,13 @@ impl BeamReceiverHub {
             let _ = fs::remove_dir_all(&cb_dir);
             fs::create_dir_all(&cb_dir).map_err(|e| e.to_string())?;
             cb_dir
+        } else if is_live_drag {
+            let ld_dir = crate::config::data_dir()
+                .join("live-drag-staging")
+                .join(format!("ld-{transfer_id}"));
+            let _ = fs::remove_dir_all(&ld_dir);
+            fs::create_dir_all(&ld_dir).map_err(|e| e.to_string())?;
+            ld_dir
         } else {
             fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
             dest_dir.to_path_buf()
@@ -383,6 +394,9 @@ impl BeamReceiverHub {
                 received_bytes: 0,
                 is_folder,
                 is_clipboard,
+                is_live_drag,
+                stream_complete: false,
+                drop_committed_dir: None,
                 staging_dir,
                 final_parent_dir,
                 open_file: None,
@@ -454,14 +468,70 @@ impl BeamReceiverHub {
         })
     }
 
+    /// Called when `BeamComplete` arrives on the wire. For a `live_drag`, holds the staged items until
+    /// the user actually releases the mouse button (`commit_live_drag_drop`) — or commits immediately
+    /// if the user ALREADY released the mouse button while streaming was finishing!
     pub fn finish_receive(
         &mut self,
         peer_id: &str,
         transfer_id: u64,
     ) -> Option<(CompletedTransferView, Vec<PathBuf>, bool)> {
-        let mut rx = self.active.remove(&(peer_id.to_string(), transfer_id))?;
-        rx.open_file = None; // Flush & close handle before rename!
+        let key = (peer_id.to_string(), transfer_id);
+        if let Some(rx) = self.active.get_mut(&key) {
+            rx.open_file = None;
+            rx.stream_complete = true;
+            if rx.is_live_drag && rx.drop_committed_dir.is_none() {
+                // Stream finished while user is still gliding cursor with mouse held — wait for release!
+                return None;
+            }
+        }
+        let rx = self.active.remove(&key)?;
+        let target_dir = rx
+            .drop_committed_dir
+            .clone()
+            .unwrap_or_else(|| rx.final_parent_dir.clone());
+        Self::commit_entry(transfer_id, rx, &target_dir)
+    }
 
+    /// Called when the user releases the Left Mouse Button on `LiveDragDrop` at `target_dir`.
+    /// If all chunks are already received, commits immediately; otherwise records `target_dir` so
+    /// `finish_receive` commits there the instant the last chunk lands!
+    pub fn commit_live_drag_drop(
+        &mut self,
+        peer_id: &str,
+        transfer_id: u64,
+        target_dir: PathBuf,
+    ) -> Option<(CompletedTransferView, Vec<PathBuf>, bool)> {
+        let key = (peer_id.to_string(), transfer_id);
+        let ready = self.active.get(&key).is_some_and(|rx| rx.stream_complete);
+        if ready {
+            let mut rx = self.active.remove(&key)?;
+            rx.open_file = None;
+            Self::commit_entry(transfer_id, rx, &target_dir)
+        } else if let Some(rx) = self.active.get_mut(&key) {
+            rx.drop_committed_dir = Some(target_dir);
+            None
+        } else {
+            None
+        }
+    }
+
+    pub fn cancel_transfer(&mut self, peer_id: &str, transfer_id: u64) {
+        if let Some(mut rx) = self.active.remove(&(peer_id.to_string(), transfer_id)) {
+            rx.open_file = None;
+            let _ = fs::remove_dir_all(&rx.staging_dir);
+            if rx.is_live_drag {
+                let _ = fs::remove_dir_all(&rx.final_parent_dir);
+            }
+        }
+    }
+
+    fn commit_entry(
+        transfer_id: u64,
+        rx: ActiveReceive,
+        target_dir: &Path,
+    ) -> Option<(CompletedTransferView, Vec<PathBuf>, bool)> {
+        let _ = fs::create_dir_all(target_dir);
         let mut committed_paths = Vec::new();
         if let Ok(entries) = fs::read_dir(&rx.staging_dir) {
             for e in entries.flatten() {
@@ -470,18 +540,21 @@ impl BeamReceiverHub {
                     continue;
                 };
                 let name = e.file_name().to_string_lossy().to_string();
-                let dst = unique_dest_path(&rx.final_parent_dir, &name, meta.is_dir());
-                if fs::rename(&src, &dst).is_ok() {
+                let dst = unique_dest_path(target_dir, &name, meta.is_dir());
+                if move_or_copy_tree(&src, &dst).is_ok() {
                     committed_paths.push(dst);
                 }
             }
         }
         let _ = fs::remove_dir_all(&rx.staging_dir);
+        if rx.is_live_drag {
+            let _ = fs::remove_dir_all(&rx.final_parent_dir);
+        }
 
         let primary_path = committed_paths
             .first()
             .cloned()
-            .unwrap_or(rx.final_parent_dir);
+            .unwrap_or_else(|| target_dir.to_path_buf());
 
         Some((
             CompletedTransferView {
@@ -748,6 +821,286 @@ where
 {
 }
 
+/// Move across same or different Windows drives (`C:` staging -> `D:` Explorer folder!).
+fn move_or_copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let e = entry?;
+            move_or_copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+        let _ = fs::remove_dir_all(src);
+    } else {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(src, dst)?;
+        let _ = fs::remove_file(src);
+    }
+    Ok(())
+}
+
+// =========================================================================
+// Pure-Rust Windows Shell Explorer / Desktop Drag Selection & Target Folder
+// =========================================================================
+
+/// Inspect `(screen_x, screen_y)` where Left Mouse Button went down: if the user clicked on
+/// Windows Desktop (`Progman`/`WorkerW`) or File Explorer (`CabinetWClass`/`ExploreWClass` active tab),
+/// return the selected file/folder `PathBuf`s being dragged (`< 2 ms` pure COM, zero subprocesses!).
+#[cfg(windows)]
+pub fn query_dragged_explorer_paths_at(screen_x: i32, screen_y: i32) -> Vec<PathBuf> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        IDispatch, IServiceProvider,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IFolderView, IShellBrowser, IShellItemArray, IShellWindows, SID_STopLevelBrowser,
+        SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetClassNameW, IsWindowVisible, WindowFromPoint,
+    };
+    use windows::core::Interface;
+
+    unsafe {
+        let hit = WindowFromPoint(POINT {
+            x: screen_x,
+            y: screen_y,
+        });
+        if hit.0.is_null() {
+            return Vec::new();
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let target = if root.0.is_null() { hit } else { root };
+        let mut cls_buf = [0u16; 64];
+        let n = GetClassNameW(target, &mut cls_buf);
+        if n <= 0 {
+            return Vec::new();
+        }
+        let cls = String::from_utf16_lossy(&cls_buf[..n as usize]);
+        let is_desktop = matches!(cls.as_str(), "Progman" | "WorkerW");
+        let is_explorer = matches!(cls.as_str(), "CabinetWClass" | "ExploreWClass");
+        if !is_desktop && !is_explorer {
+            return Vec::new();
+        }
+        if is_explorer {
+            let mut hit_cls_buf = [0u16; 64];
+            let hn = GetClassNameW(hit, &mut hit_cls_buf);
+            let hit_cls = if hn > 0 {
+                String::from_utf16_lossy(&hit_cls_buf[..hn as usize])
+            } else {
+                String::new()
+            };
+            // Only treat drags starting inside the folder items canvas as file drags —
+            // dragging Explorer's titlebar, tab strip, or resize border must stay a window drag!
+            if !matches!(
+                hit_cls.as_str(),
+                "DirectUIHWND" | "SysListView32" | "SHELLDLL_DefView"
+            ) {
+                return Vec::new();
+            }
+        }
+
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(shell_wins) =
+            CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+
+        let extract_selected = |disp: &IDispatch, require_visible_tab: bool| -> Vec<PathBuf> {
+            let mut paths = Vec::new();
+            let Ok(sp) = disp.cast::<IServiceProvider>() else {
+                return paths;
+            };
+            let Ok(sb) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) else {
+                return paths;
+            };
+            if require_visible_tab
+                && let Ok(tab_hwnd) = sb.GetWindow()
+                && !IsWindowVisible(tab_hwnd).as_bool()
+            {
+                return paths;
+            }
+            let Ok(sv) = sb.QueryActiveShellView() else {
+                return paths;
+            };
+            let Ok(fv) = sv.cast::<IFolderView>() else {
+                return paths;
+            };
+            let Ok(arr) = fv.Items::<IShellItemArray>(SVGIO_SELECTION) else {
+                return paths;
+            };
+            let count = arr.GetCount().unwrap_or(0).min(128);
+            for i in 0..count {
+                if let Ok(item) = arr.GetItemAt(i)
+                    && let Ok(pwstr) = item.GetDisplayName(SIGDN_FILESYSPATH)
+                {
+                    let s = pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    let pb = PathBuf::from(s);
+                    if pb.exists() {
+                        paths.push(pb);
+                    }
+                }
+            }
+            paths
+        };
+
+        if is_desktop {
+            let empty = VARIANT::default();
+            let mut desk_hwnd = 0i32;
+            if let Ok(disp) = shell_wins.FindWindowSW(
+                &empty,
+                &empty,
+                SWC_DESKTOP,
+                &mut desk_hwnd,
+                SWFO_NEEDDISPATCH,
+            ) {
+                return extract_selected(&disp, false);
+            }
+            return Vec::new();
+        }
+
+        let count = shell_wins.Count().unwrap_or(0);
+        for idx in 0..count {
+            let var_i = VARIANT::from(idx);
+            if let Ok(disp) = shell_wins.Item(&var_i)
+                && let Ok(wb) = disp.cast::<windows::Win32::UI::Shell::IWebBrowserApp>()
+                && let Ok(h) = wb.HWND()
+                && (h.0 as isize) == (target.0 as isize)
+            {
+                let got = extract_selected(&disp, true);
+                if !got.is_empty() {
+                    return got;
+                }
+            }
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn query_dragged_explorer_paths_at(_screen_x: i32, _screen_y: i32) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Inspect the window directly underneath `(screen_x, screen_y)` on the RECEIVING laptop:
+/// - If hovering over an open File Explorer window (`CabinetWClass` active tab), returns `(folder_path, "Explorer · <name>")`!
+/// - If hovering over Desktop (`Progman`/`WorkerW`), returns `(Desktop, "Desktop")`!
+/// - Otherwise returns `(fallback_dir, fallback_label)`.
+#[cfg(windows)]
+pub fn resolve_drop_target_at(
+    screen_x: i32,
+    screen_y: i32,
+    fallback_dir: &Path,
+    fallback_label: &str,
+) -> (PathBuf, String) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        IServiceProvider,
+    };
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::Shell::{
+        IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, IWebBrowserApp,
+        SHGetPathFromIDListW, SID_STopLevelBrowser, ShellWindows,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetClassNameW, IsWindowVisible, WindowFromPoint,
+    };
+    use windows::core::Interface;
+
+    unsafe {
+        let hit = WindowFromPoint(POINT {
+            x: screen_x,
+            y: screen_y,
+        });
+        if !hit.0.is_null() {
+            let root = GetAncestor(hit, GA_ROOT);
+            let target = if root.0.is_null() { hit } else { root };
+            let mut cls_buf = [0u16; 64];
+            let n = GetClassNameW(target, &mut cls_buf);
+            if n > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..n as usize]);
+                if matches!(cls.as_str(), "Progman" | "WorkerW") {
+                    let desk = crate::config::resolve_beam_destination_dir(
+                        crate::config::BeamDest::Desktop,
+                    );
+                    return (desk, "Desktop".into());
+                }
+                if matches!(cls.as_str(), "CabinetWClass" | "ExploreWClass") {
+                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    if let Ok(shell_wins) =
+                        CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL)
+                    {
+                        let count = shell_wins.Count().unwrap_or(0);
+                        for idx in 0..count {
+                            let var_i = VARIANT::from(idx);
+                            if let Ok(disp) = shell_wins.Item(&var_i)
+                                && let Ok(wb) = disp.cast::<IWebBrowserApp>()
+                                && let Ok(h) = wb.HWND()
+                                && (h.0 as isize) == (target.0 as isize)
+                                && let Ok(sp) = disp.cast::<IServiceProvider>()
+                                && let Ok(sb) = sp.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
+                            {
+                                if let Ok(tab_hwnd) = sb.GetWindow()
+                                    && !IsWindowVisible(tab_hwnd).as_bool()
+                                {
+                                    continue;
+                                }
+                                if let Ok(sv) = sb.QueryActiveShellView()
+                                    && let Ok(fv) = sv.cast::<IFolderView>()
+                                    && let Ok(pf) = fv.GetFolder::<IPersistFolder2>()
+                                    && let Ok(pidl) = pf.GetCurFolder()
+                                    && !pidl.is_null()
+                                {
+                                    let mut path_buf = [0u16; 260];
+                                    let ok = SHGetPathFromIDListW(pidl, &mut path_buf).as_bool();
+                                    CoTaskMemFree(Some(pidl as *const _));
+                                    if ok {
+                                        let end = path_buf
+                                            .iter()
+                                            .position(|&c| c == 0)
+                                            .unwrap_or(path_buf.len());
+                                        let folder_str =
+                                            String::from_utf16_lossy(&path_buf[..end]).to_string();
+                                        let pb = PathBuf::from(&folder_str);
+                                        if pb.is_dir() {
+                                            let short = pb
+                                                .file_name()
+                                                .map(|s| s.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| folder_str.clone());
+                                            return (pb, format!("Explorer -> {short}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (fallback_dir.to_path_buf(), fallback_label.to_string())
+}
+
+#[cfg(not(windows))]
+pub fn resolve_drop_target_at(
+    _screen_x: i32,
+    _screen_y: i32,
+    fallback_dir: &Path,
+    fallback_label: &str,
+) -> (PathBuf, String) {
+    (fallback_dir.to_path_buf(), fallback_label.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,6 +1147,7 @@ mod tests {
             manifest.total_bytes,
             manifest.is_folder,
             false,
+            false,
             &dst_desktop,
         )
         .unwrap();
@@ -827,6 +1181,54 @@ mod tests {
                 .unwrap()
                 .len(),
             90_000
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_drag_staging_holds_until_mouse_release_at_target_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "winglide-livedrag-test-{}",
+            crate::crypto::generate_pair_id()
+        ));
+        let fallback_desk = base.join("desktop");
+        let explorer_target = base.join("open-explorer-folder");
+        fs::create_dir_all(&fallback_desk).unwrap();
+        fs::create_dir_all(&explorer_target).unwrap();
+
+        let mut hub = BeamReceiverHub::default();
+        hub.start_receive(
+            "peer-1",
+            101,
+            "SCAR16".into(),
+            "Sprint-Assets".into(),
+            1,
+            12,
+            true,
+            false,
+            true, // is_live_drag = true!
+            &fallback_desk,
+        )
+        .unwrap();
+        hub.make_dir("peer-1", 101, "Sprint-Assets");
+        hub.write_chunk("peer-1", 101, "Sprint-Assets/notes.txt", b"live-drag-ok")
+            .unwrap();
+
+        // Stream finishes BEFORE user releases mouse button -> must hold in staging, NOT drop yet!
+        assert!(hub.finish_receive("peer-1", 101).is_none());
+        assert!(!fallback_desk.join("Sprint-Assets").exists());
+        assert!(!explorer_target.join("Sprint-Assets").exists());
+
+        // User glides over `explorer_target` and releases Left Mouse Button -> commits into `explorer_target`!
+        let (done, committed, _) = hub
+            .commit_live_drag_drop("peer-1", 101, explorer_target.clone())
+            .expect("commit on mouse release");
+        assert_eq!(committed.len(), 1);
+        assert_eq!(done.primary_path, explorer_target.join("Sprint-Assets"));
+        assert_eq!(
+            fs::read(explorer_target.join("Sprint-Assets").join("notes.txt")).unwrap(),
+            b"live-drag-ok"
         );
 
         let _ = fs::remove_dir_all(&base);

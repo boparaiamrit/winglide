@@ -28,7 +28,7 @@ const VIRTUAL_CABLE_KEYWORDS: &[&str] = &[
     "steam streaming microphone",
 ];
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureEndpointInfo {
     pub id: String,
     pub name: String,
@@ -36,7 +36,7 @@ pub struct CaptureEndpointInfo {
     pub is_virtual_cable: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioInventory {
     pub input_devices: Vec<String>,
     pub output_devices: Vec<String>,
@@ -710,8 +710,12 @@ pub fn open_sound_control_panel_recording() {
 pub fn open_sound_control_panel_recording() {}
 
 /// Provision & dynamically label the shared virtual microphone in Windows Control Panel (`mmsys.cpl`)
-/// as `"WinGlide Mic (<PeerComputerName>)"` (installs WHQL-signed VB-Audio Cable if missing, updates
-/// `PKEY_Device_DeviceDesc` so Control Panel & Zoom/Teams show the remote laptop's name, and opens `mmsys.cpl`).
+/// as `"WinGlide Mic (<PeerComputerName>)"`:
+/// - Downloads & silently installs the official Microsoft WHQL-signed VB-CABLE x64 driver
+///   (`VBCABLE_Driver_Pack45.zip` -> `VBCABLE_Setup_x64.exe -i -h`) if no virtual cable is present,
+/// - Updates `PKEY_Device_DeviceDesc` in `HKLM\...\MMDevices\Audio\Capture` so Control Panel, Settings,
+///   Zoom, Teams, Discord & Voicebar show `"WinGlide Mic (<PeerComputerName>)"`,
+/// - Restarts `Audiosrv` and opens `mmsys.cpl` directly on the Recording tab!
 #[cfg(windows)]
 pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
@@ -729,26 +733,49 @@ pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<S
     let ps_script = format!(
         concat!(
             "$ErrorActionPreference = 'Continue'; ",
+            "$logFile = Join-Path $env:LOCALAPPDATA 'winglide\\mic-provision.log'; ",
+            "New-Item -ItemType Directory -Force -Path (Split-Path $logFile) | Out-Null; ",
+            "\"[$(Get-Date -Format o)] Starting Control Panel Mic Setup for '{label}'\" | Out-File -FilePath $logFile -Encoding utf8; ",
             "$capRoot = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture'; ",
-            "$found = Get-ChildItem $capRoot | Where-Object {{ ",
-            "$p = Join-Path $_.PSPath 'Properties'; ",
-            "$s = (Get-ItemProperty -Path $_.PSPath -Name DeviceState -ErrorAction SilentlyContinue).DeviceState; ",
-            "$n1 = (Get-ItemProperty -Path $p -Name '{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6' -ErrorAction SilentlyContinue).\"{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6\"; ",
-            "$n2 = (Get-ItemProperty -Path $p -Name '{{a45c254e-df1c-4efd-8020-67d146a850e0}},2' -ErrorAction SilentlyContinue).\"{{a45c254e-df1c-4efd-8020-67d146a850e0}},2\"; ",
-            "($s -eq 1) -and (($n1 -match 'VB-Audio|Virtual Cable|VoiceMeeter') -or ($n2 -match 'CABLE Output|WinGlide Mic')) ",
-            "}} | Select-Object -First 1; ",
-            "if (-not $found) {{ winget install --id VB-Audio.Cable --exact --accept-package-agreements --accept-source-agreements; Start-Sleep -Seconds 3; ",
-            "$found = Get-ChildItem $capRoot | Where-Object {{ $p = Join-Path $_.PSPath 'Properties'; ",
-            "$n1 = (Get-ItemProperty -Path $p -Name '{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6' -ErrorAction SilentlyContinue).\"{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6\"; ",
-            "$n1 -match 'VB-Audio|Virtual Cable' }} | Select-Object -First 1 }}; ",
+            "function Find-VirtualMic {{ ",
+            "  Get-ChildItem $capRoot -ErrorAction SilentlyContinue | Where-Object {{ ",
+            "    $p = Join-Path $_.PSPath 'Properties'; ",
+            "    $s = (Get-ItemProperty -Path $_.PSPath -Name DeviceState -ErrorAction SilentlyContinue).DeviceState; ",
+            "    $n1 = (Get-ItemProperty -Path $p -Name '{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6' -ErrorAction SilentlyContinue).\"{{b3f8fa53-0004-438e-9003-51a46e139bfc}},6\"; ",
+            "    $n2 = (Get-ItemProperty -Path $p -Name '{{a45c254e-df1c-4efd-8020-67d146a850e0}},2' -ErrorAction SilentlyContinue).\"{{a45c254e-df1c-4efd-8020-67d146a850e0}},2\"; ",
+            "    ($s -eq 1) -and (($n1 -match 'VB-Audio|Virtual Cable|VoiceMeeter') -or ($n2 -match 'CABLE Output|WinGlide Mic')) ",
+            "  }} | Select-Object -First 1 ",
+            "}}; ",
+            "$found = Find-VirtualMic; ",
+            "if (-not $found) {{ ",
+            "  $tmpDir = Join-Path $env:TEMP 'winglide-vbcable'; ",
+            "  Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue; ",
+            "  New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null; ",
+            "  $zipPath = Join-Path $tmpDir 'vbcable.zip'; ",
+            "  \"Downloading official WHQL VB-CABLE driver...\" | Out-File -FilePath $logFile -Append -Encoding utf8; ",
+            "  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; ",
+            "  Invoke-WebRequest -Uri 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip' -OutFile $zipPath -UseBasicParsing; ",
+            "  Expand-Archive -Path $zipPath -DestinationPath $tmpDir -Force; ",
+            "  $setupExe = Join-Path $tmpDir 'VBCABLE_Setup_x64.exe'; ",
+            "  if (Test-Path $setupExe) {{ ",
+            "    \"Installing VBCABLE_Setup_x64.exe -i -h ...\" | Out-File -FilePath $logFile -Append -Encoding utf8; ",
+            "    $p = Start-Process -FilePath $setupExe -ArgumentList '-i','-h' -WorkingDirectory $tmpDir -Wait -PassThru; ",
+            "    \"Installer exit code: $($p.ExitCode)\" | Out-File -FilePath $logFile -Append -Encoding utf8; ",
+            "    for ($k = 0; $k -lt 12; $k++) {{ Start-Sleep -Milliseconds 600; $found = Find-VirtualMic; if ($found) {{ break }} }} ",
+            "  }} ",
+            "}}; ",
             "if ($found) {{ ",
-            "$sub = $found.PSChildName + '\\Properties'; ",
-            "$regKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\' + $sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership); ",
-            "if ($regKey) {{ $acl = $regKey.GetAccessControl(); $admin = [System.Security.Principal.NTAccount]'Administrators'; $acl.SetOwner($admin); $regKey.SetAccessControl($acl); $regKey.Close() }}; ",
-            "$regKey2 = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\' + $sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor [System.Security.AccessControl.RegistryRights]::ReadKey); ",
-            "if ($regKey2) {{ $acl2 = $regKey2.GetAccessControl(); $rule = New-Object System.Security.AccessControl.RegistryAccessRule('Administrators','FullControl','Allow'); $acl2.SetAccessRule($rule); $regKey2.SetAccessControl($acl2); $regKey2.Close() }}; ",
-            "Set-ItemProperty -Path (Join-Path $found.PSPath 'Properties') -Name '{{a45c254e-df1c-4efd-8020-67d146a850e0}},2' -Value '{label}'; ",
-            "Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue ",
+            "  \"Renaming endpoint $($found.PSChildName) -> '{label}'\" | Out-File -FilePath $logFile -Append -Encoding utf8; ",
+            "  $sub = $found.PSChildName + '\\Properties'; ",
+            "  $regKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\' + $sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership); ",
+            "  if ($regKey) {{ $acl = $regKey.GetAccessControl(); $admin = [System.Security.Principal.NTAccount]'Administrators'; $acl.SetOwner($admin); $regKey.SetAccessControl($acl); $regKey.Close() }}; ",
+            "  $regKey2 = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture\\' + $sub, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor [System.Security.AccessControl.RegistryRights]::ReadKey); ",
+            "  if ($regKey2) {{ $acl2 = $regKey2.GetAccessControl(); $rule = New-Object System.Security.AccessControl.RegistryAccessRule('Administrators','FullControl','Allow'); $acl2.SetAccessRule($rule); $regKey2.SetAccessControl($acl2); $regKey2.Close() }}; ",
+            "  Set-ItemProperty -Path (Join-Path $found.PSPath 'Properties') -Name '{{a45c254e-df1c-4efd-8020-67d146a850e0}},2' -Value '{label}'; ",
+            "  Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue; ",
+            "  \"Provisioning succeeded!\" | Out-File -FilePath $logFile -Append -Encoding utf8 ",
+            "}} else {{ ",
+            "  \"Virtual mic endpoint still not found after install\" | Out-File -FilePath $logFile -Append -Encoding utf8 ",
             "}}; ",
             "Start-Process control.exe -ArgumentList 'mmsys.cpl,,1'"
         ),

@@ -6,10 +6,17 @@ use crate::config::TriggerStyle;
 use crate::edge::MonitorRect;
 use crate::protocol::MouseBtn;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+/// Tracks the Win32 `HWND` of the interactive edge `DropPortal` so popup styling never marks it click-through.
+pub static DROP_PORTAL_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Tracks the Win32 `HWND` of the floating `LiveDragGhost` card for 120–240 Hz `SetWindowPos` cursor tracking.
+pub static LIVE_DRAG_GHOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Magic `dwExtraInfo` stamp on every `SendInput` emitted by WinGlide so neither our
 /// low-level hooks nor our `WM_INPUT` Raw Input sink ever re-captures injected input.
@@ -930,21 +937,91 @@ pub fn start_win32_capture_thread(
     Ok(())
 }
 
-/// Strip Windows 11 DWM border ring on frameless `WindowKind::PopUp` overlay windows and make them
-/// click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE`) + topmost so edge glow
-/// never intercepts clicks or steals keyboard focus.
 #[cfg(windows)]
-pub fn style_click_through_popups() {
+pub fn monitor_dpi_at(x: i32, y: i32) -> u32 {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut dpi_x: u32 = 96;
+            let mut dpi_y: u32 = 96;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 {
+                return dpi_x.clamp(72, 480);
+            }
+        }
+        96
+    }
+}
+
+#[cfg(not(windows))]
+pub fn monitor_dpi_at(_x: i32, _y: i32) -> u32 {
+    96
+}
+
+#[cfg(windows)]
+pub fn list_process_tool_hwnds() -> Vec<isize> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
+        WS_EX_TOOLWINDOW,
+    };
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, data: LPARAM) -> i32 {
+        unsafe {
+            if IsWindowVisible(hwnd) != 0 {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == std::process::id() {
+                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                    if (ex & WS_EX_TOOLWINDOW) != 0 {
+                        let out = &mut *(data as *mut Vec<isize>);
+                        out.push(hwnd as isize);
+                    }
+                }
+            }
+            1
+        }
+    }
+
+    let mut list: Vec<isize> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_cb), &mut list as *mut Vec<isize> as LPARAM);
+    }
+    list
+}
+
+#[cfg(not(windows))]
+pub fn list_process_tool_hwnds() -> Vec<isize> {
+    Vec::new()
+}
+
+pub fn find_new_tool_hwnd(before: &[isize]) -> Option<isize> {
+    list_process_tool_hwnds()
+        .into_iter()
+        .find(|h| !before.contains(h))
+}
+
+#[cfg(windows)]
+pub fn configure_popup_hwnd(
+    hwnd_raw: isize,
+    interactive: bool,
+    rounded: bool,
+    phys_rect: Option<(i32, i32, Option<(i32, i32)>)>,
+) {
     use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
+    if hwnd_raw == 0 {
+        return;
+    }
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_DONOTROUND: u32 = 1;
@@ -952,75 +1029,118 @@ pub fn style_click_through_popups() {
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const WS_POPUP_VISIBLE: isize = (0x8000_0000u32 | 0x1000_0000u32) as isize;
 
-    unsafe extern "system" fn cb(hwnd: HWND, pid_param: LPARAM) -> i32 {
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP_VISIBLE);
+        let new_ex = if interactive {
+            (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        } else {
+            ex | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOPMOST
+                | WS_EX_TOOLWINDOW
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const c_void,
+            4,
+        );
+        let corner = if rounded {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const u32 as *const c_void,
+            4,
+        );
+
+        let (px_x, px_y, px_w, px_h, flags) = match phys_rect {
+            Some((x, y, Some((w, h)))) => (
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            ),
+            Some((x, y, None)) => (
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            ),
+            None => (
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            ),
+        };
+        SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, px_w, px_h, flags);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn configure_popup_hwnd(
+    _hwnd_raw: isize,
+    _interactive: bool,
+    _rounded: bool,
+    _phys_rect: Option<(i32, i32, Option<(i32, i32)>)>,
+) {
+}
+
+/// Reposition the floating `LiveDragGhost` card directly from the high-priority input thread in `< 5 µs`
+/// (`SWP_ASYNCWINDOWPOS` avoids blocking on the UI thread's message loop while staying pixel-exact on any DPI).
+#[cfg(windows)]
+pub fn move_live_drag_ghost(phys_x: i32, phys_y: i32) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    };
+    let h = LIVE_DRAG_GHOST_HWND.load(Ordering::Relaxed);
+    if h != 0 {
         unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == pid_param as u32 {
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                if (ex & WS_EX_TOOLWINDOW) == 0 {
-                    return 1;
-                }
-                let mut rc = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                let _ = GetWindowRect(hwnd, &mut rc);
-                let is_drop_portal =
-                    (rc.right - rc.left - 316).abs() <= 8 && (rc.bottom - rc.top - 92).abs() <= 8;
-
-                SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP_VISIBLE);
-                let new_ex = if is_drop_portal {
-                    // Interactive OLE IDropTarget portal: topmost + non-activating, NOT click-through!
-                    (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-                } else {
-                    ex | WS_EX_LAYERED
-                        | WS_EX_TRANSPARENT
-                        | WS_EX_NOACTIVATE
-                        | WS_EX_TOPMOST
-                        | WS_EX_TOOLWINDOW
-                };
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
-
-                let no_border = DWMWA_COLOR_NONE;
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_BORDER_COLOR,
-                    &no_border as *const u32 as *const c_void,
-                    4,
-                );
-                let corner = if is_drop_portal {
-                    DWMWCP_ROUND
-                } else {
-                    DWMWCP_DONOTROUND
-                };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    &corner as *const u32 as *const c_void,
-                    4,
-                );
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
-            }
-            1
+            let _ = SetWindowPos(
+                h as HWND,
+                std::ptr::null_mut(),
+                phys_x,
+                phys_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+            );
         }
     }
+}
 
-    unsafe {
-        EnumWindows(Some(cb), std::process::id() as LPARAM);
+#[cfg(not(windows))]
+pub fn move_live_drag_ghost(_phys_x: i32, _phys_y: i32) {}
+
+/// Strip Windows 11 DWM border ring on frameless `WindowKind::PopUp` overlay windows and make them
+/// click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE`) + topmost so edge glow
+/// never intercepts clicks or steals keyboard focus (while preserving interactive `DROP_PORTAL_HWND`).
+#[cfg(windows)]
+pub fn style_click_through_popups() {
+    let portal_h = DROP_PORTAL_HWND.load(Ordering::Relaxed);
+    let ghost_h = LIVE_DRAG_GHOST_HWND.load(Ordering::Relaxed);
+    for h in list_process_tool_hwnds() {
+        if h == portal_h && portal_h != 0 {
+            configure_popup_hwnd(h, true, true, None);
+        } else if h == ghost_h && ghost_h != 0 {
+            configure_popup_hwnd(h, false, true, None);
+        } else {
+            configure_popup_hwnd(h, false, false, None);
+        }
     }
 }
 

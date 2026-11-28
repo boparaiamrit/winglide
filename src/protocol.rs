@@ -5,6 +5,7 @@
 //! use compact binary tags (`0xB1..=0xB5`) with zero JSON/base64 overhead, while control-plane
 //! messages (`Hello`, `Welcome`, `Focus`, `Switch`, `Clipboard`, …) use self-describing JSON.
 
+use crate::config::MicShareMode;
 use crate::crypto::{FrameOpener, FrameSealer};
 use crate::edge::{MonitorRect, Side};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 pub const MAX_CLIPBOARD_FRAME: usize = 10 * 1024 * 1024;
+/// Capability bitmask advertised in `Hello` / `Welcome` so newer features never break older peers.
+pub const PROTO_CAPS_V050: u32 = 0x0001;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -115,6 +118,22 @@ pub enum PairWireMsg {
     },
 }
 
+/// Live diagnostic summary exchanged between connected laptops for dual-PC debugging.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PeerDiagReport {
+    pub version: String,
+    pub machine_name: String,
+    pub mic_share_mode: String,
+    pub mic_tx_active: bool,
+    pub mic_tx_device: String,
+    pub mic_rx_active: bool,
+    pub mic_rx_sink: String,
+    pub default_mic_name: String,
+    pub virtual_mic_name: Option<String>,
+    pub virtual_mic_is_default: bool,
+    pub logs: Vec<String>,
+}
+
 /// Encrypted AEAD messages carried over authenticated WinGlide links.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -130,6 +149,8 @@ pub enum WireMsg {
         monitors: Vec<MonitorRect>,
         #[serde(default)]
         paired_ids: Vec<String>,
+        #[serde(default)]
+        proto_caps: u32,
     },
     Welcome {
         version: u8,
@@ -142,6 +163,8 @@ pub enum WireMsg {
         paired_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        #[serde(default)]
+        proto_caps: u32,
     },
     Arrangement {
         side_facing_you: Option<Side>,
@@ -241,6 +264,8 @@ pub enum WireMsg {
         is_folder: bool,
         #[serde(default)]
         is_clipboard: bool,
+        #[serde(default)]
+        is_live_drag: bool,
     },
     BeamDir {
         transfer_id: u64,
@@ -258,6 +283,28 @@ pub enum WireMsg {
         transfer_id: u64,
         reason: String,
     },
+    /// Live cross-screen floating drag ghost lifecycle (`v0.5.0+`).
+    LiveDragEnter {
+        transfer_id: u64,
+        from_name: String,
+        title: String,
+        file_count: u32,
+        total_bytes: u64,
+        is_folder: bool,
+    },
+    LiveDragDrop {
+        transfer_id: u64,
+    },
+    LiveDragCancel {
+        transfer_id: u64,
+    },
+    /// Remote microphone pull request (`Use <Peer>'s Mic Here`) + live cross-PC diagnostics (`v0.5.0+`).
+    RequestPeerMic {
+        mode: MicShareMode,
+    },
+    PeerDiag {
+        report: PeerDiagReport,
+    },
     Ping {
         probe_id: u64,
         sent_us: u64,
@@ -270,6 +317,8 @@ pub enum WireMsg {
         seq: u64,
         held_us: u32,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 pub fn encode_wire_payload(msg: &WireMsg, out: &mut Vec<u8>) -> Result<(), String> {
