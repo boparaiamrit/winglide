@@ -342,7 +342,8 @@ impl AppConfig {
         self.double_tap_ms = self.double_tap_ms.clamp(150, 700);
         self.pointer_speed = self.pointer_speed.clamp(0.20, 4.0);
         self.scroll_speed = self.scroll_speed.clamp(0.25, 3.0);
-        if self.mic_output_target.trim().is_empty() {
+        if self.mic_output_target.trim().is_empty() || self.mic_output_target == "speakers" {
+            // Migrate legacy `"speakers"` to strict Virtual-Mic-Only `"auto"` to prevent desk acoustic echo!
             self.mic_output_target = "auto".into();
         }
         if self.mic_input_source.trim().is_empty() {

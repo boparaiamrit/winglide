@@ -156,15 +156,30 @@ impl MicCaptureStream {
         F: FnMut(Vec<i16>) + Send + 'static,
     {
         let host = cpal::default_host();
+        let pick_physical_input = || {
+            host.input_devices().ok().and_then(|mut it| {
+                it.find(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+            })
+        };
         let device: Device = if !preferred_device.is_empty() && preferred_device != "default" {
             host.input_devices()
                 .ok()
-                .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(preferred_device)))
-                .or_else(|| host.default_input_device())
+                .and_then(|mut it| {
+                    it.find(|d| {
+                        d.name()
+                            .ok()
+                            .is_some_and(|n| n == preferred_device && !is_virtual_cable_name(&n))
+                    })
+                })
+                .or_else(pick_physical_input)
         } else {
             host.default_input_device()
+                .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                .or_else(pick_physical_input)
         }
-        .ok_or_else(|| "No microphone input device found on this laptop".to_string())?;
+        .ok_or_else(|| {
+            "No physical microphone found on this laptop (virtual audio cables are excluded to prevent loopback echo)".to_string()
+        })?;
 
         let device_name = device
             .name()
@@ -346,28 +361,27 @@ pub struct MicPlayoutStream {
 
 impl MicPlayoutStream {
     /// `target_mode`:
-    /// - `"auto"`: prefer any detected Virtual Cable (`CABLE Input`, `VoiceMeeter`, …), else default output
-    /// - `"speakers"`: force default Windows output device
-    /// - any exact device name: open that specific output device
+    /// - `"auto"` (default): STRICTLY routes into a Virtual Microphone Cable (`CABLE Input`, `VoiceMeeter`, …).
+    ///   NEVER falls back to physical laptop speakers — completely eliminating live desk acoustic echo / Larsen howl!
+    /// - `"headphones_monitor"`: explicit manual opt-in to monitor on default output when wearing wired/BT headphones.
     pub fn start(target_mode: &str) -> Result<Self, String> {
         let host = cpal::default_host();
         let chosen: Option<Device> = match target_mode {
-            "" | "auto" => host
+            "headphones_monitor" => host.default_output_device(),
+            "" | "auto" | "virtual" | "speakers" => host
                 .output_devices()
                 .ok()
                 .and_then(|mut it| {
                     it.find(|d| d.name().ok().is_some_and(|n| is_virtual_cable_name(&n)))
-                })
-                .or_else(|| host.default_output_device()),
-            "speakers" | "default" => host.default_output_device(),
-            exact => host
-                .output_devices()
-                .ok()
-                .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(exact)))
-                .or_else(|| host.default_output_device()),
+                }),
+            exact => host.output_devices().ok().and_then(|mut it| {
+                it.find(|d| d.name().ok().as_deref() == Some(exact))
+            }),
         };
 
-        let device = chosen.ok_or_else(|| "No audio output / virtual cable device found".to_string())?;
+        let device = chosen.ok_or_else(|| {
+            "No Virtual Microphone Cable installed yet (speaker playback disabled to prevent live echo)".to_string()
+        })?;
         let sink_name = device
             .name()
             .unwrap_or_else(|_| "Default Audio Output".into());
@@ -469,24 +483,36 @@ impl MicPlayoutStream {
 #[cfg(windows)]
 fn populate_windows_capture_endpoints(inv: &mut AudioInventory) {
     use windows::Win32::Media::Audio::{
-        IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+        IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     };
 
     let mut default_id = String::new();
+    let mut default_render_id = String::new();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if let Ok(enumerator) =
             CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
-            && let Ok(def_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
-            && let Ok(pwstr) = def_dev.GetId()
         {
-            default_id = pwstr.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(pwstr.0 as *const _));
+            if let Ok(def_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
+                && let Ok(pwstr) = def_dev.GetId()
+            {
+                default_id = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+            }
+            if let Ok(def_out) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+                && let Ok(pwstr) = def_out.GetId()
+            {
+                default_render_id = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+            }
         }
     }
+    // If VB-Cable installation hijacked Windows Default Playback Speaker to `CABLE Input`,
+    // automatically restore the user's real physical Speakers so system audio stays clean!
+    restore_physical_speaker_if_vcable_hijacked(&default_render_id);
 
     let endpoints = read_active_mmdevice_captures_from_registry(&default_id);
     for ep in &endpoints {
@@ -512,7 +538,40 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory) {
 fn populate_windows_capture_endpoints(_inv: &mut AudioInventory) {}
 
 #[cfg(windows)]
+fn restore_physical_speaker_if_vcable_hijacked(default_render_id: &str) {
+    if default_render_id.is_empty() {
+        return;
+    }
+    let render_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        default_render_id,
+    );
+    let default_is_vcable = render_eps
+        .iter()
+        .any(|ep| ep.is_default && ep.is_virtual_cable);
+    if default_is_vcable
+        && let Some(real_spk) = render_eps.iter().find(|ep| !ep.is_virtual_cable)
+    {
+        let _ = set_windows_default_microphone(&real_spk.id);
+    }
+}
+
+#[cfg(windows)]
 fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureEndpointInfo> {
+    read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+        "{0.0.1.00000000}",
+        default_id,
+    )
+}
+
+#[cfg(windows)]
+fn read_active_mmdevice_branch_from_registry(
+    reg_branch: &str,
+    prefix: &str,
+    default_id: &str,
+) -> Vec<CaptureEndpointInfo> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey, RegEnumKeyExW,
         RegOpenKeyExW, RegQueryValueExW,
@@ -552,7 +611,7 @@ fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureE
     }
 
     let mut out = Vec::new();
-    let base_path = wide_nul(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture");
+    let base_path = wide_nul(reg_branch);
     unsafe {
         let mut root_key: HKEY = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, base_path.as_ptr(), 0, KEY_READ, &mut root_key) != 0 {
@@ -610,7 +669,7 @@ fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureE
                         } else {
                             format!("{desc} ({iface})")
                         };
-                        let full_id = format!("{{0.0.1.00000000}}.{guid_str}");
+                        let full_id = format!("{prefix}.{guid_str}");
                         let is_default = !default_id.is_empty()
                             && full_id.eq_ignore_ascii_case(default_id);
                         let is_virtual_cable = is_virtual_cable_name(&full_name);

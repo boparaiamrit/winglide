@@ -1759,8 +1759,8 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let dpi_on = cfg.dpi_aware_pointer;
     let rx_mic_on = cfg.allow_remote_mic;
     let auto_def_mic_on = cfg.auto_default_remote_mic;
-    let mic_target_cur = if cfg.mic_output_target == "speakers" {
-        "speakers"
+    let mic_target_cur = if cfg.mic_output_target == "headphones_monitor" {
+        "headphones_monitor"
     } else {
         "auto"
     };
@@ -1980,14 +1980,14 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Incoming Mic Audio Routing",
-                        Some("Auto feeds the Control Panel Virtual Mic (Zoom, Teams, Discord & Voicebar) or falls back to speakers"),
+                        "Incoming Mic Audio Routing (Anti-Echo Protected)",
+                        Some("Routes strictly into the Control Panel Virtual Mic (Zoom, Teams, Discord) — never plays out loud on laptop speakers"),
                         seg(
                             "mic-out-target",
                             p,
                             &[
-                                ("auto", "Auto (Control Panel Mic)"),
-                                ("speakers", "Speakers Only"),
+                                ("auto", "Virtual Mic Only (Zero Echo)"),
+                                ("headphones_monitor", "Headphones Monitor"),
                             ],
                             mic_target_cur,
                             Rc::new(|v, cx| {

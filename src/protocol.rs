@@ -15,6 +15,8 @@ use std::net::TcpStream;
 pub const MAX_CLIPBOARD_FRAME: usize = 10 * 1024 * 1024;
 /// Capability bitmask advertised in `Hello` / `Welcome` so newer features never break older peers.
 pub const PROTO_CAPS_V050: u32 = 0x0001;
+/// Advertises `v0.5.1+` strict Virtual-Mic-Only routing (never falls back to physical speakers -> zero desk echo).
+pub const PROTO_CAPS_NO_SPEAKER_ECHO: u32 = 0x0002;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;

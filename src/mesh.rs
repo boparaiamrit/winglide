@@ -26,9 +26,9 @@ use crate::file_beam::{
     MAX_CLIPBOARD_FILES_BYTES, ManifestItem, TransferProgressView,
 };
 use crate::protocol::{
-    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_V050, PairWireMsg, PeerDiagReport,
-    WireMsg, read_encrypted_msg, read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg,
-    write_encrypted_msg_reuse, write_pair_msg,
+    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050,
+    PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg, read_encrypted_msg_reuse,
+    read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse, write_pair_msg,
 };
 use crate::win_input::{
     CaptureControl, CapturedEvent, InputDriver, elevate_input_thread_priority, monotonic_ms,
@@ -1177,7 +1177,7 @@ fn run_inbound_link(
                 monitors: Vec::new(),
                 paired_ids: Vec::new(),
                 error: Some("wrong_id".into()),
-                proto_caps: PROTO_CAPS_V050,
+                proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
             },
         );
         return;
@@ -1191,7 +1191,7 @@ fn run_inbound_link(
         monitors: driver.monitors(),
         paired_ids,
         error: None,
-        proto_caps: PROTO_CAPS_V050,
+        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1338,7 +1338,7 @@ fn run_outbound_link(
         hw_mac: String::new(),
         monitors: driver.monitors(),
         paired_ids: paired_ids.clone(),
-        proto_caps: PROTO_CAPS_V050,
+        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -1643,6 +1643,8 @@ fn run_coordinator_loop(
     let mut mic_tx: Option<MicCaptureStream> = None;
     let mut active_mic_source = String::new();
     let mut mic_rx: Option<(MicPlayoutStream, String, Instant)> = None;
+    let mut mic_rx_last_attempt: Option<(String, Instant)> = None;
+    let mut mic_echo_guard_logged: BTreeMap<String, bool> = BTreeMap::new();
     let mut saved_physical_mic_id: Option<String> = None;
     let mut auto_switched_mic = false;
     let mut prefer_virtual_default_mic = false;
@@ -1921,6 +1923,10 @@ fn run_coordinator_loop(
                         peer_id
                     };
                     st.config.allow_remote_mic = true;
+                    // Half-duplex anti-echo guard: turn off local mic broadcast when pulling remote mic here!
+                    if mode != MicShareMode::Off {
+                        st.config.mic_share_mode = MicShareMode::Off;
+                    }
                     let _ = st.config.save_to(&st.settings_path);
                     prefer_virtual_default_mic = mode != MicShareMode::Off;
                     if prefer_virtual_default_mic
@@ -2142,7 +2148,7 @@ fn run_coordinator_loop(
                     }
                 }
                 InternalEvent::LocalMicFrame(samples) => {
-                    let st = shared.lock().unwrap();
+                    let mut st = shared.lock().unwrap();
                     if !st.config.paused {
                         let frame = WireMsg::AudioFrame {
                             sample_rate: VOICE_SAMPLE_RATE as u16,
@@ -2151,48 +2157,78 @@ fn run_coordinator_loop(
                         match st.config.mic_share_mode {
                             MicShareMode::Off => {}
                             MicShareMode::FollowCursor => {
-                                if let Some(pid) = &st.driving_peer {
-                                    let sent_udp = if st.config.auto_direct_link
-                                        && let Some(ref sock) = fast_udp
-                                        && let Some(sess) = udp_sessions.get_mut(pid)
-                                        && let Some((fast_addr, _, _)) = sess.live_fast_target()
-                                        && encode_fast_wire(
-                                            &frame,
-                                            &mut fast_wire_scratch,
-                                            &mut fast_inner_scratch,
-                                        )
-                                        && sess.seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                                if let Some(pid) = st.driving_peer.clone() {
+                                    let caps = st
+                                        .out_links
+                                        .get(&pid)
+                                        .map(|l| l.peer_caps)
+                                        .unwrap_or(0);
+                                    if peer_safe_from_speaker_echo(&pid, caps, &peer_diags) {
+                                        let sent_udp = if st.config.auto_direct_link
+                                            && let Some(ref sock) = fast_udp
+                                            && let Some(sess) = udp_sessions.get_mut(&pid)
+                                            && let Some((fast_addr, _, _)) = sess.live_fast_target()
+                                            && encode_fast_wire(
+                                                &frame,
+                                                &mut fast_wire_scratch,
+                                                &mut fast_inner_scratch,
+                                            )
+                                            && sess
+                                                .seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                                        {
+                                            sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
+                                        } else {
+                                            false
+                                        };
+                                        if !sent_udp
+                                            && let Some(link) = st.out_links.get(&pid)
+                                        {
+                                            let _ = link.tx.send(frame);
+                                        }
+                                    } else if !mic_echo_guard_logged.get(&pid).copied().unwrap_or(false)
                                     {
-                                        sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
-                                    } else {
-                                        false
-                                    };
-                                    if !sent_udp
-                                        && let Some(link) = st.out_links.get(pid)
-                                    {
-                                        let _ = link.tx.send(frame);
+                                        mic_echo_guard_logged.insert(pid.clone(), true);
+                                        st.log(
+                                            "Anti-echo guard: muted mic stream until remote laptop installs Control Panel Virtual Mic or updates to v0.5.1+",
+                                        );
                                     }
                                 }
                             }
                             MicShareMode::AlwaysStream => {
-                                for (pid, link) in &st.out_links {
+                                let peer_list: Vec<(String, Sender<WireMsg>, u32)> = st
+                                    .out_links
+                                    .iter()
+                                    .map(|(pid, l)| (pid.clone(), l.tx.clone(), l.peer_caps))
+                                    .collect();
+                                for (pid, tx, caps) in peer_list {
+                                    if !peer_safe_from_speaker_echo(&pid, caps, &peer_diags) {
+                                        if !mic_echo_guard_logged.get(&pid).copied().unwrap_or(false)
+                                        {
+                                            mic_echo_guard_logged.insert(pid, true);
+                                            st.log(
+                                                "Anti-echo guard: muted mic stream until remote laptop installs Control Panel Virtual Mic or updates to v0.5.1+",
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     let sent_udp = if st.config.auto_direct_link
                                         && let Some(ref sock) = fast_udp
-                                        && let Some(sess) = udp_sessions.get_mut(pid)
+                                        && let Some(sess) = udp_sessions.get_mut(&pid)
                                         && let Some((fast_addr, _, _)) = sess.live_fast_target()
                                         && encode_fast_wire(
                                             &frame,
                                             &mut fast_wire_scratch,
                                             &mut fast_inner_scratch,
                                         )
-                                        && sess.seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                                        && sess
+                                            .seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
                                     {
                                         sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
                                     } else {
                                         false
                                     };
                                     if !sent_udp {
-                                        let _ = link.tx.send(frame.clone());
+                                        let _ = tx.send(frame.clone());
                                     }
                                 }
                             }
@@ -2363,6 +2399,7 @@ fn run_coordinator_loop(
                                         &clipboard_worker,
                                         &ev_tx,
                                         &mut mic_rx,
+                                        &mut mic_rx_last_attempt,
                                         &mut rx_live_drag,
                                         enable_live_io,
                                     );
@@ -2445,6 +2482,7 @@ fn run_coordinator_loop(
                         &clipboard_worker,
                         &ev_tx,
                         &mut mic_rx,
+                        &mut mic_rx_last_attempt,
                         &mut rx_live_drag,
                         enable_live_io,
                     );
@@ -2724,13 +2762,17 @@ fn run_coordinator_loop(
                                 sample_rate,
                                 samples,
                             } => {
-                                if enable_live_io && st.config.allow_remote_mic && !st.config.paused
+                                if enable_live_io
+                                    && st.config.allow_remote_mic
+                                    && !st.config.paused
+                                    && st.config.mic_share_mode == MicShareMode::Off
                                 {
                                     route_incoming_audio(
                                         &st.config.mic_output_target,
                                         sample_rate,
                                         &samples,
                                         &mut mic_rx,
+                                        &mut mic_rx_last_attempt,
                                     );
                                 }
                             }
@@ -3159,6 +3201,7 @@ fn run_coordinator_loop(
                                         &clipboard_worker,
                                         &ev_tx,
                                         &mut mic_rx,
+                                        &mut mic_rx_last_attempt,
                                         &mut rx_live_drag,
                                         enable_live_io,
                                     );
@@ -3994,16 +4037,40 @@ fn send_session_probes(
     }
 }
 
+/// Returns `true` only when streaming microphone audio to `peer_id` CANNOT trigger loudspeaker echo:
+/// either the peer runs `v0.5.1+` (`PROTO_CAPS_NO_SPEAKER_ECHO`, which never opens physical speakers)
+/// OR `PeerDiag` confirmed that the peer already has a Virtual Microphone Cable installed!
+fn peer_safe_from_speaker_echo(
+    peer_id: &str,
+    peer_caps: u32,
+    peer_diags: &BTreeMap<String, PeerDiagReport>,
+) -> bool {
+    if (peer_caps & PROTO_CAPS_NO_SPEAKER_ECHO) != 0 {
+        return true;
+    }
+    peer_diags
+        .get(peer_id)
+        .is_some_and(|d| d.virtual_mic_name.is_some())
+}
+
 fn route_incoming_audio(
     target_mode: &str,
     sample_rate: u16,
     samples: &[i16],
     mic_rx: &mut Option<(MicPlayoutStream, String, Instant)>,
+    last_attempt: &mut Option<(String, Instant)>,
 ) {
     let reopen = mic_rx
         .as_ref()
         .is_none_or(|(_, cur_mode, _)| cur_mode != target_mode);
     if reopen {
+        let backed_off = last_attempt.as_ref().is_some_and(|(prev_m, at)| {
+            prev_m == target_mode && at.elapsed() < Duration::from_millis(3500)
+        });
+        if backed_off {
+            return;
+        }
+        *last_attempt = Some((target_mode.to_string(), Instant::now()));
         *mic_rx = MicPlayoutStream::start(target_mode)
             .ok()
             .map(|s| (s, target_mode.to_string(), Instant::now()));
@@ -4496,6 +4563,7 @@ fn handle_inbound_peer_msg(
     clipboard_worker: &ClipboardWorker,
     ev_tx: &Sender<InternalEvent>,
     mic_rx: &mut Option<(MicPlayoutStream, String, Instant)>,
+    mic_rx_last_attempt: &mut Option<(String, Instant)>,
     rx_live_drag: &mut Option<(LiveDragGhost, Option<Instant>, Instant)>,
     enable_live_io: bool,
 ) {
@@ -4626,12 +4694,18 @@ fn handle_inbound_peer_msg(
             sample_rate,
             samples,
         } => {
-            if enable_live_io && st.config.allow_remote_mic && !st.config.paused {
+            // Half-duplex + Virtual-Mic-Only routing prevents any bidirectional or speaker echo loop!
+            if enable_live_io
+                && st.config.allow_remote_mic
+                && !st.config.paused
+                && st.config.mic_share_mode == MicShareMode::Off
+            {
                 route_incoming_audio(
                     &st.config.mic_output_target,
                     sample_rate,
                     &samples,
                     mic_rx,
+                    mic_rx_last_attempt,
                 );
             }
         }
@@ -5502,5 +5576,38 @@ mod tests {
         let _ = a.cmd_tx.send(MeshCommand::Shutdown);
         let _ = b.cmd_tx.send(MeshCommand::Shutdown);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn anti_echo_guard_blocks_open_mic_to_legacy_peer_without_virtual_cable() {
+        let mut diags = BTreeMap::new();
+        // 1. Legacy v0.5.0 peer (`caps = PROTO_CAPS_V050`) with `virtual_mic_name = None` MUST be blocked!
+        diags.insert(
+            "peer-galaxy".to_string(),
+            PeerDiagReport {
+                version: "0.5.0".into(),
+                machine_name: "AMRITPAL-GALAXY".into(),
+                virtual_mic_name: None,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !peer_safe_from_speaker_echo("peer-galaxy", PROTO_CAPS_V050, &diags),
+            "Must block mic streaming to v0.5.0 peer without Virtual Mic to prevent speaker echo!"
+        );
+
+        // 2. Once `AMRITPAL-GALAXY` installs `WinGlide Mic` OR upgrades to `v0.5.1+` (`PROTO_CAPS_NO_SPEAKER_ECHO`), allowed!
+        assert!(peer_safe_from_speaker_echo(
+            "peer-galaxy",
+            PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
+            &diags
+        ));
+        diags.get_mut("peer-galaxy").unwrap().virtual_mic_name =
+            Some("WinGlide Mic (AMRITPAL-SCAR16)".into());
+        assert!(peer_safe_from_speaker_echo(
+            "peer-galaxy",
+            PROTO_CAPS_V050,
+            &diags
+        ));
     }
 }
