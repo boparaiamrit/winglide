@@ -4,10 +4,13 @@
 //! 3. Win32 `CF_HDROP` (`Ctrl+C` -> `Ctrl+V` folders/files across laptops) read & write helpers.
 //! 4. Native Windows 10/11 Action Center Tray Notification (`Shell_NotifyIconW` `NIF_INFO`) & `IFileOpenDialog` pickers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 pub const BEAM_CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_BEAM_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB per drop
@@ -25,6 +28,7 @@ pub struct BeamManifest {
     pub is_folder: bool,
     pub file_count: u32,
     pub total_bytes: u64,
+    pub root_entries: Vec<(String, bool)>,
     pub items: Vec<ManifestItem>,
 }
 
@@ -186,6 +190,7 @@ pub fn collect_beam_manifest(roots: &[PathBuf], max_bytes: u64) -> Result<BeamMa
     let mut file_count: u32 = 0;
     let mut total_bytes: u64 = 0;
     let mut used_root_names: Vec<String> = Vec::new();
+    let mut root_entries: Vec<(String, bool)> = Vec::new();
     let mut any_folder = false;
 
     for root in roots {
@@ -207,6 +212,7 @@ pub fn collect_beam_manifest(roots: &[PathBuf], max_bytes: u64) -> Result<BeamMa
             base_name = format!("{base_name}_{k}");
         }
         used_root_names.push(base_name.clone());
+        root_entries.push((base_name.clone(), meta.is_dir()));
 
         if meta.is_dir() {
             any_folder = true;
@@ -253,6 +259,7 @@ pub fn collect_beam_manifest(roots: &[PathBuf], max_bytes: u64) -> Result<BeamMa
         is_folder,
         file_count,
         total_bytes,
+        root_entries,
         items,
     })
 }
@@ -329,6 +336,84 @@ struct ActiveReceive {
     staging_dir: PathBuf,
     final_parent_dir: PathBuf,
     open_file: Option<(PathBuf, File)>,
+    written_files: HashSet<PathBuf>,
+}
+
+/// Sweep `%LOCALAPPDATA%\winglide\live-drag-staging` for old `ld-*` staging folders older than 2 minutes
+/// (leaving active/recent folders untouched so Windows Explorer's async `IFileOperation` copy always finishes cleanly).
+pub fn cleanup_stale_live_drag_dirs(keep_transfer_id: u64) {
+    let base = crate::config::data_dir().join("live-drag-staging");
+    let keep_name = format!("ld-{keep_transfer_id}");
+    let Ok(entries) = fs::read_dir(&base) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname == keep_name || !fname.starts_with("ld-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= Duration::from_secs(120));
+        if stale {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Pre-create the top-level root folder(s)/file(s) inside `%LOCALAPPDATA%\winglide\live-drag-staging\ld-<id>`
+/// immediately on `LiveDragEnter` (`< 1 ms`) so real Windows `SHDoDragDrop` can bind an `IShellItemArray`
+/// and show genuine Windows 11 folder/file drag icons while file chunks stream in the background!
+pub fn prepare_live_drag_roots(
+    transfer_id: u64,
+    root_entries: &[(String, bool)],
+    fallback_title: &str,
+    fallback_is_folder: bool,
+) -> Vec<PathBuf> {
+    cleanup_stale_live_drag_dirs(transfer_id);
+    let ld_dir = crate::config::data_dir()
+        .join("live-drag-staging")
+        .join(format!("ld-{transfer_id}"));
+    let _ = fs::remove_dir_all(&ld_dir);
+    if fs::create_dir_all(&ld_dir).is_err() {
+        return Vec::new();
+    }
+
+    let mut staged = Vec::new();
+    if !root_entries.is_empty() {
+        for (raw_name, is_dir) in root_entries {
+            let Some(clean) = sanitize_segment(raw_name) else {
+                continue;
+            };
+            let p = ld_dir.join(clean);
+            let ok = if *is_dir {
+                fs::create_dir_all(&p).is_ok()
+            } else {
+                File::create(&p).is_ok()
+            };
+            if ok {
+                staged.push(p);
+            }
+        }
+    }
+    if staged.is_empty() {
+        let fallback_name =
+            sanitize_segment(fallback_title).unwrap_or_else(|| "Shared-Folder".into());
+        let p = ld_dir.join(fallback_name);
+        let ok = if fallback_is_folder {
+            fs::create_dir_all(&p).is_ok()
+        } else {
+            File::create(&p).is_ok()
+        };
+        if ok {
+            staged.push(p);
+        }
+    }
+    staged
 }
 
 #[derive(Default)]
@@ -355,33 +440,40 @@ impl BeamReceiverHub {
         if total_bytes > MAX_BEAM_TOTAL_BYTES {
             return Err("Incoming transfer exceeds 1 GB safety limit".into());
         }
-        let final_parent_dir = if is_app_update {
+        let (final_parent_dir, staging_dir) = if is_app_update {
             let up_dir = crate::config::data_dir().join("updates");
             let _ = fs::remove_dir_all(&up_dir);
             fs::create_dir_all(&up_dir).map_err(|e| e.to_string())?;
-            up_dir
+            let sd = up_dir.join(format!(".winglide-part-{transfer_id}"));
+            let _ = fs::remove_dir_all(&sd);
+            fs::create_dir_all(&sd).map_err(|e| e.to_string())?;
+            (up_dir, sd)
         } else if is_clipboard {
             let cb_dir = crate::config::data_dir()
                 .join("clipboard-files")
                 .join(format!("cb-{transfer_id}"));
             let _ = fs::remove_dir_all(&cb_dir);
             fs::create_dir_all(&cb_dir).map_err(|e| e.to_string())?;
-            cb_dir
+            let sd = cb_dir.join(format!(".winglide-part-{transfer_id}"));
+            let _ = fs::remove_dir_all(&sd);
+            fs::create_dir_all(&sd).map_err(|e| e.to_string())?;
+            (cb_dir, sd)
         } else if is_live_drag {
+            cleanup_stale_live_drag_dirs(transfer_id);
             let ld_dir = crate::config::data_dir()
                 .join("live-drag-staging")
                 .join(format!("ld-{transfer_id}"));
-            let _ = fs::remove_dir_all(&ld_dir);
+            // Preserve pre-created `prepare_live_drag_roots` paths bound in `SHDoDragDrop`!
             fs::create_dir_all(&ld_dir).map_err(|e| e.to_string())?;
-            ld_dir
+            (ld_dir.clone(), ld_dir)
         } else {
             fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-            dest_dir.to_path_buf()
+            let fp = dest_dir.to_path_buf();
+            let sd = fp.join(format!(".winglide-part-{transfer_id}"));
+            let _ = fs::remove_dir_all(&sd);
+            fs::create_dir_all(&sd).map_err(|e| e.to_string())?;
+            (fp, sd)
         };
-
-        let staging_dir = final_parent_dir.join(format!(".winglide-part-{transfer_id}"));
-        let _ = fs::remove_dir_all(&staging_dir);
-        fs::create_dir_all(&staging_dir).map_err(|e| e.to_string())?;
 
         let prog = TransferProgressView {
             transfer_id,
@@ -409,9 +501,51 @@ impl BeamReceiverHub {
                 staging_dir,
                 final_parent_dir,
                 open_file: None,
+                written_files: HashSet::new(),
             },
         );
         Ok(prog)
+    }
+
+    pub fn is_stream_ready(&self, peer_id: &str, transfer_id: u64) -> bool {
+        self.active
+            .get(&(peer_id.to_string(), transfer_id))
+            .is_some_and(|rx| rx.stream_complete)
+    }
+
+    /// Finalize a live drag whose drop was natively executed by Windows Shell (`SHDoDragDrop`),
+    /// keeping `ld-<transfer_id>` intact on disk so Explorer's async `IFileOperation` copy finishes cleanly.
+    pub fn complete_native_ole_drop(
+        &mut self,
+        peer_id: &str,
+        transfer_id: u64,
+    ) -> Option<(CompletedTransferView, Vec<PathBuf>)> {
+        let mut rx = self.active.remove(&(peer_id.to_string(), transfer_id))?;
+        rx.open_file = None;
+        let mut staged_roots = Vec::new();
+        if let Ok(entries) = fs::read_dir(&rx.staging_dir) {
+            for e in entries.flatten() {
+                staged_roots.push(e.path());
+            }
+        }
+        let primary_path = staged_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| rx.staging_dir.clone());
+        Some((
+            CompletedTransferView {
+                transfer_id,
+                peer_name: rx.peer_name,
+                title: rx.title,
+                file_count: rx.file_count,
+                total_bytes: rx.received_bytes.max(rx.total_bytes),
+                is_folder: rx.is_folder,
+                sent_by_me: false,
+                is_app_update: false,
+                primary_path,
+            },
+            staged_roots,
+        ))
     }
 
     pub fn make_dir(&mut self, peer_id: &str, transfer_id: u64, rel_path: &str) {
@@ -451,11 +585,21 @@ impl BeamReceiverHub {
             .is_some_and(|(p, _)| p == &target_path);
         if !reuse {
             rx.open_file = None;
-            let f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&target_path)
-                .ok()?;
+            let first_open = rx.written_files.insert(target_path.clone());
+            let f = if first_open {
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&target_path)
+                    .ok()?
+            } else {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&target_path)
+                    .ok()?
+            };
             rx.open_file = Some((target_path, f));
         }
         if !data.is_empty()
@@ -502,7 +646,7 @@ impl BeamReceiverHub {
         Self::commit_entry(transfer_id, rx, &target_dir)
     }
 
-    /// Called when the user releases the Left Mouse Button on `LiveDragDrop` at `target_dir`.
+    /// Called when the user releases the Left Mouse Button on `LiveDragDrop` at `target_dir` (fallback path).
     /// If all chunks are already received, commits immediately; otherwise records `target_dir` so
     /// `finish_receive` commits there the instant the last chunk lands!
     pub fn commit_live_drag_drop(
@@ -550,14 +694,18 @@ impl BeamReceiverHub {
                 };
                 let name = e.file_name().to_string_lossy().to_string();
                 let dst = unique_dest_path(target_dir, &name, meta.is_dir());
-                if move_or_copy_tree(&src, &dst).is_ok() {
+                let ok = if rx.is_live_drag {
+                    copy_tree_preserve_src(&src, &dst).is_ok()
+                } else {
+                    move_or_copy_tree(&src, &dst).is_ok()
+                };
+                if ok {
                     committed_paths.push(dst);
                 }
             }
         }
-        let _ = fs::remove_dir_all(&rx.staging_dir);
-        if rx.is_live_drag {
-            let _ = fs::remove_dir_all(&rx.final_parent_dir);
+        if !rx.is_live_drag {
+            let _ = fs::remove_dir_all(&rx.staging_dir);
         }
 
         let primary_path = committed_paths
@@ -854,6 +1002,23 @@ fn move_or_copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn copy_tree_preserve_src(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let e = entry?;
+            copy_tree_preserve_src(&e.path(), &dst.join(e.file_name()))?;
+        }
+    } else {
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
 // =========================================================================
 // Pure-Rust Windows Shell Explorer / Desktop Drag Selection & Target Folder
 // =========================================================================
@@ -863,7 +1028,7 @@ fn move_or_copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// return the selected file/folder `PathBuf`s being dragged (`< 2 ms` pure COM, zero subprocesses!).
 #[cfg(windows)]
 pub fn query_dragged_explorer_paths_at(screen_x: i32, screen_y: i32) -> Vec<PathBuf> {
-    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         IDispatch, IServiceProvider,
@@ -874,7 +1039,8 @@ pub fn query_dragged_explorer_paths_at(screen_x: i32, screen_y: i32) -> Vec<Path
         SIGDN_FILESYSPATH, SVGIO_SELECTION, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClassNameW, IsWindowVisible, WindowFromPoint,
+        GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetClassNameW, GetGUIThreadInfo,
+        GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
     };
     use windows::core::Interface;
 
@@ -899,21 +1065,55 @@ pub fn query_dragged_explorer_paths_at(screen_x: i32, screen_y: i32) -> Vec<Path
         if !is_desktop && !is_explorer {
             return Vec::new();
         }
-        if is_explorer {
-            let mut hit_cls_buf = [0u16; 64];
-            let hn = GetClassNameW(hit, &mut hit_cls_buf);
-            let hit_cls = if hn > 0 {
-                String::from_utf16_lossy(&hit_cls_buf[..hn as usize])
-            } else {
-                String::new()
+
+        // Never treat a window titlebar move or border resize as a file drag!
+        let tid = GetWindowThreadProcessId(target, None);
+        if tid != 0 {
+            let mut gti = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
             };
-            // Only treat drags starting inside the folder items canvas as file drags —
-            // dragging Explorer's titlebar, tab strip, or resize border must stay a window drag!
-            if !matches!(
+            if GetGUIThreadInfo(tid, &mut gti).is_ok() && (gti.flags & GUI_INMOVESIZE).0 != 0 {
+                return Vec::new();
+            }
+        }
+
+        let mut hit_cls_buf = [0u16; 64];
+        let hn = GetClassNameW(hit, &mut hit_cls_buf);
+        let hit_cls = if hn > 0 {
+            String::from_utf16_lossy(&hit_cls_buf[..hn as usize])
+        } else {
+            String::new()
+        };
+
+        if is_desktop {
+            if !matches!(hit_cls.as_str(), "SysListView32" | "SHELLDLL_DefView") {
+                return Vec::new();
+            }
+        } else if is_explorer {
+            if hit.0 == target.0
+                || matches!(
+                    hit_cls.as_str(),
+                    "ScrollBar" | "SysTreeView32" | "ReBarWindow32" | "ToolbarWindow32"
+                )
+            {
+                return Vec::new();
+            }
+            let is_classic_canvas = matches!(
                 hit_cls.as_str(),
                 "DirectUIHWND" | "SysListView32" | "SHELLDLL_DefView"
-            ) {
-                return Vec::new();
+            );
+            if !is_classic_canvas {
+                // Windows 11 23H2/24H2 XAML Islands (`DesktopChildSiteBridge` / `InputSiteWindowClass`):
+                // exclude the top 136 DIP tab/address/command chrome so dragging the window never triggers a file drag!
+                let mut wrect = RECT::default();
+                if GetWindowRect(target, &mut wrect).is_ok() {
+                    let dpi = crate::win_input::monitor_dpi_at(screen_x, screen_y) as i32;
+                    let chrome_h = (136 * dpi) / 96;
+                    if screen_y < wrect.top + chrome_h {
+                        return Vec::new();
+                    }
+                }
             }
         }
 
@@ -1109,6 +1309,339 @@ pub fn resolve_drop_target_at(
     fallback_label: &str,
 ) -> (PathBuf, String) {
     (fallback_dir.to_path_buf(), fallback_label.to_string())
+}
+
+// =========================================================================
+// Native Windows Shell OLE `SHDoDragDrop` Controller (Same-Computer Feel!)
+// =========================================================================
+
+#[derive(Clone, Debug)]
+pub struct OleDragOutcome {
+    pub peer_id: String,
+    pub transfer_id: u64,
+    pub started_ok: bool,
+    pub handled_natively: bool,
+    pub drop_effect: u32,
+}
+
+pub struct OleLiveDragSession {
+    pub peer_id: String,
+    pub transfer_id: u64,
+    pub drop_pending_at: Option<(i32, i32)>,
+    pub drop_requested_at: Option<(i32, i32)>,
+    left_injected_down: Arc<AtomicBool>,
+    drop_dispatched: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl OleLiveDragSession {
+    #[cfg(windows)]
+    pub fn start<F>(
+        peer_id: String,
+        transfer_id: u64,
+        staged_roots: Vec<PathBuf>,
+        on_done: F,
+    ) -> Self
+    where
+        F: FnOnce(OleDragOutcome) + Send + 'static,
+    {
+        let left_injected_down = Arc::new(AtomicBool::new(false));
+        let drop_dispatched = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let left_c = Arc::clone(&left_injected_down);
+        let disp_c = Arc::clone(&drop_dispatched);
+        let canc_c = Arc::clone(&cancelled);
+        let pid_c = peer_id.clone();
+
+        std::thread::Builder::new()
+            .name("winglide-ole-drag".into())
+            .spawn(move || {
+                let (started_ok, eff) =
+                    run_ole_drag_sta_thread(&staged_roots, &left_c, &disp_c, &canc_c);
+                on_done(OleDragOutcome {
+                    peer_id: pid_c,
+                    transfer_id,
+                    started_ok,
+                    handled_natively: started_ok && eff != 0 && !canc_c.load(Ordering::SeqCst),
+                    drop_effect: eff,
+                });
+            })
+            .ok();
+
+        Self {
+            peer_id,
+            transfer_id,
+            drop_pending_at: None,
+            drop_requested_at: None,
+            left_injected_down,
+            drop_dispatched,
+            cancelled,
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start<F>(
+        peer_id: String,
+        transfer_id: u64,
+        _staged_roots: Vec<PathBuf>,
+        on_done: F,
+    ) -> Self
+    where
+        F: FnOnce(OleDragOutcome) + Send + 'static,
+    {
+        on_done(OleDragOutcome {
+            peer_id: peer_id.clone(),
+            transfer_id,
+            started_ok: false,
+            handled_natively: false,
+            drop_effect: 0,
+        });
+        Self {
+            peer_id,
+            transfer_id,
+            drop_pending_at: None,
+            drop_requested_at: None,
+            left_injected_down: Arc::new(AtomicBool::new(false)),
+            drop_dispatched: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Release the injected Left Mouse Button once all file chunks are on disk so `SHDoDragDrop`
+    /// fires Windows Shell's native `IDropTarget::Drop` onto the hovered folder / Desktop slot / app!
+    pub fn trigger_drop(&mut self, cursor_pos: (i32, i32)) {
+        self.drop_pending_at = None;
+        if self.drop_requested_at.is_none() {
+            self.drop_requested_at = Some(cursor_pos);
+        }
+        self.drop_dispatched.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos(
+                cursor_pos.0,
+                cursor_pos.1,
+            );
+        }
+        if self.left_injected_down.swap(false, Ordering::SeqCst) {
+            crate::win_input::send_injected_left_button(false);
+        }
+    }
+
+    /// Abort the active `SHDoDragDrop` loop cleanly (`DRAGDROP_S_CANCEL`) with zero dropped files.
+    pub fn cancel(&mut self) {
+        self.drop_pending_at = None;
+        self.drop_requested_at = None;
+        self.cancelled.store(true, Ordering::SeqCst);
+        crate::win_input::send_injected_escape();
+        if self.left_injected_down.swap(false, Ordering::SeqCst) {
+            crate::win_input::send_injected_left_button(false);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_ole_drag_sta_thread(
+    staged_roots: &[PathBuf],
+    left_injected_down: &Arc<AtomicBool>,
+    drop_dispatched: &Arc<AtomicBool>,
+    cancelled: &Arc<AtomicBool>,
+) -> (bool, u32) {
+    use std::ptr::null_mut;
+    use std::sync::Once;
+    use std::time::Instant;
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IDataObject};
+    use windows::Win32::System::Ole::{
+        DROPEFFECT_COPY, IDropSource, OleInitialize, OleUninitialize,
+    };
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        BHID_DataObject, SHCreateShellItemArrayFromIDLists, SHDoDragDrop, SHParseDisplayName,
+    };
+    use windows::core::PCWSTR;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+        GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    };
+
+    static REGISTER_PAD: Once = Once::new();
+
+    unsafe extern "system" fn pad_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            if msg == WM_LBUTTONDOWN {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AtomicBool;
+                if !ptr.is_null() {
+                    (*ptr).store(true, Ordering::SeqCst);
+                }
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+
+    if staged_roots.is_empty() {
+        return (false, 0);
+    }
+
+    unsafe {
+        if OleInitialize(None).is_err() {
+            return (false, 0);
+        }
+
+        let class_name: Vec<u16> = "WinGlideOleDragPad\0".encode_utf16().collect();
+        REGISTER_PAD.call_once(|| {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(pad_wnd_proc);
+            wc.lpszClassName = class_name.as_ptr();
+            RegisterClassW(&wc);
+        });
+
+        let mut pt = POINT { x: 200, y: 200 };
+        let _ = GetCursorPos(&mut pt);
+
+        let got_down = AtomicBool::new(false);
+        let pad_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            WS_POPUP | WS_VISIBLE,
+            pt.x - 60,
+            pt.y - 60,
+            120,
+            120,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        if pad_hwnd.is_null() {
+            OleUninitialize();
+            return (false, 0);
+        }
+
+        SetWindowLongPtrW(
+            pad_hwnd,
+            GWLP_USERDATA,
+            &got_down as *const AtomicBool as isize,
+        );
+        // Alpha = 1/255: 100% invisible visually, yet hit-testable so our priming click lands on `pad_hwnd`
+        // (setting this STA thread's synchronous `VK_LBUTTON` state for `SHDoDragDrop`) without clicking user apps!
+        let _ = SetLayeredWindowAttributes(pad_hwnd, 0, 1, LWA_ALPHA);
+        let _ = SetWindowPos(
+            pad_hwnd,
+            HWND_TOPMOST,
+            pt.x - 60,
+            pt.y - 60,
+            120,
+            120,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+
+        left_injected_down.store(true, Ordering::SeqCst);
+        crate::win_input::send_injected_left_button(true);
+
+        let deadline = Instant::now() + Duration::from_millis(90);
+        let mut msg: MSG = std::mem::zeroed();
+        while !got_down.load(Ordering::SeqCst) && Instant::now() < deadline {
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_LBUTTONDOWN {
+                    got_down.store(true, Ordering::SeqCst);
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if !got_down.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        // Immediately vanish `pad_hwnd` offscreen so `SHDoDragDrop` hit-tests real windows with zero box/shadow!
+        let ex = GetWindowLongPtrW(pad_hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(pad_hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT) as isize);
+        let _ = SetWindowPos(
+            pad_hwnd,
+            null_mut(),
+            -32000,
+            -32000,
+            1,
+            1,
+            SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(pad_hwnd, SW_HIDE);
+
+        if !got_down.load(Ordering::SeqCst)
+            || cancelled.load(Ordering::SeqCst)
+            || drop_dispatched.load(Ordering::SeqCst)
+        {
+            if left_injected_down.swap(false, Ordering::SeqCst) {
+                crate::win_input::send_injected_left_button(false);
+            }
+            let _ = DestroyWindow(pad_hwnd);
+            OleUninitialize();
+            return (false, 0);
+        }
+
+        let mut raw_pidls: Vec<*mut ITEMIDLIST> = Vec::new();
+        for p in staged_roots {
+            let wide: Vec<u16> = p
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut pidl: *mut ITEMIDLIST = null_mut();
+            if SHParseDisplayName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>, &mut pidl, 0, None)
+                .is_ok()
+                && !pidl.is_null()
+            {
+                raw_pidls.push(pidl);
+            }
+        }
+        let const_pidls: Vec<*const ITEMIDLIST> =
+            raw_pidls.iter().map(|&p| p as *const ITEMIDLIST).collect();
+
+        let mut started_ok = false;
+        let mut eff_val = 0u32;
+
+        if !const_pidls.is_empty()
+            && let Ok(arr) = SHCreateShellItemArrayFromIDLists(&const_pidls)
+            && let Ok(data_obj) =
+                arr.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject)
+        {
+            started_ok = true;
+            let res = SHDoDragDrop(
+                Some(WinHwnd(pad_hwnd as *mut core::ffi::c_void)),
+                &data_obj,
+                None::<&IDropSource>,
+                DROPEFFECT_COPY,
+            );
+            if let Ok(de) = res {
+                eff_val = de.0;
+            }
+        }
+
+        for p in raw_pidls {
+            CoTaskMemFree(Some(p as *const _));
+        }
+
+        if left_injected_down.swap(false, Ordering::SeqCst) {
+            crate::win_input::send_injected_left_button(false);
+        }
+        let _ = DestroyWindow(pad_hwnd);
+        OleUninitialize();
+
+        (started_ok, eff_val)
+    }
 }
 
 /// Replace this running `winglide.exe` in-place on Windows NTFS by renaming the running binary

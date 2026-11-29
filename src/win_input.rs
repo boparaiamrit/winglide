@@ -18,6 +18,10 @@ pub static DROP_PORTAL_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Tracks the Win32 `HWND` of the floating `LiveDragGhost` card for 120–240 Hz `SetWindowPos` cursor tracking.
 pub static LIVE_DRAG_GHOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
+/// Offset (physical px) for `LiveDragGhost` so Windows 11's native `SHDoDragDrop` folder icon & `"Copy to"` badge stay 100% unobstructed right at the cursor tip.
+pub const LIVE_GHOST_OFFSET_X: i32 = 22;
+pub const LIVE_GHOST_OFFSET_Y: i32 = 48;
+
 /// Magic `dwExtraInfo` stamp on every `SendInput` emitted by WinGlide so neither our
 /// low-level hooks nor our `WM_INPUT` Raw Input sink ever re-captures injected input.
 pub const INJECTED_MARK: usize = 0x5747_4C44; // "WGLD"
@@ -119,6 +123,11 @@ pub enum CapturedEvent {
     MouseButton {
         button: MouseBtn,
         down: bool,
+    },
+    LocalLeftButton {
+        down: bool,
+        x: i32,
+        y: i32,
     },
     MouseWheel {
         horizontal: bool,
@@ -831,6 +840,16 @@ pub fn start_win32_capture_thread(
             }
 
             if !ctx.ctl.is_redirecting_live() {
+                if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP)
+                    && ctx.ctl.has_active_peers.load(Ordering::Relaxed)
+                    && !ctx.ctl.paused.load(Ordering::Relaxed)
+                {
+                    let _ = ctx.tx.send(CapturedEvent::LocalLeftButton {
+                        down: msg == WM_LBUTTONDOWN,
+                        x: ms.pt.x,
+                        y: ms.pt.y,
+                    });
+                }
                 return CallNextHookEx(null_mut(), code, wparam, lparam);
             }
 
@@ -964,8 +983,8 @@ pub fn monitor_dpi_at(_x: i32, _y: i32) -> u32 {
 pub fn list_process_tool_hwnds() -> Vec<isize> {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-        WS_EX_TOOLWINDOW,
+        EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId,
+        IsWindowVisible, WS_EX_TOOLWINDOW,
     };
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, data: LPARAM) -> i32 {
@@ -976,8 +995,17 @@ pub fn list_process_tool_hwnds() -> Vec<isize> {
                 if pid == std::process::id() {
                     let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
                     if (ex & WS_EX_TOOLWINDOW) != 0 {
-                        let out = &mut *(data as *mut Vec<isize>);
-                        out.push(hwnd as isize);
+                        let mut cls = [0u16; 32];
+                        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
+                        let name = if n > 0 {
+                            String::from_utf16_lossy(&cls[..n as usize])
+                        } else {
+                            String::new()
+                        };
+                        if name != "WinGlideOleDragPad" {
+                            let out = &mut *(data as *mut Vec<isize>);
+                            out.push(hwnd as isize);
+                        }
                     }
                 }
             }
@@ -1100,6 +1128,78 @@ pub fn configure_popup_hwnd(
     _phys_rect: Option<(i32, i32, Option<(i32, i32)>)>,
 ) {
 }
+
+/// Inject a `WM_LBUTTONDOWN` or `WM_LBUTTONUP` stamped with `INJECTED_MARK` so `mouse_hook_proc` ignores it.
+#[cfg(windows)]
+pub fn send_injected_left_button(down: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        SendInput,
+    };
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: if down {
+                    MOUSEEVENTF_LEFTDOWN
+                } else {
+                    MOUSEEVENTF_LEFTUP
+                },
+                time: 0,
+                dwExtraInfo: INJECTED_MARK,
+            },
+        },
+    };
+    unsafe {
+        SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn send_injected_left_button(_down: bool) {}
+
+/// Inject `VK_ESCAPE` down + up stamped with `INJECTED_MARK` to cleanly abort an OLE `SHDoDragDrop` loop.
+#[cfg(windows)]
+pub fn send_injected_escape() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    };
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0x1B,
+                    wScan: 0x01,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MARK,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: 0x1B,
+                    wScan: 0x01,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: INJECTED_MARK,
+                },
+            },
+        },
+    ];
+    unsafe {
+        SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn send_injected_escape() {}
 
 /// Reposition the floating `LiveDragGhost` card directly from the high-priority input thread in `< 5 µs`
 /// (`SWP_ASYNCWINDOWPOS` avoids blocking on the UI thread's message loop while staying pixel-exact on any DPI).

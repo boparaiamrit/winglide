@@ -19,6 +19,8 @@ pub const PROTO_CAPS_V050: u32 = 0x0001;
 pub const PROTO_CAPS_NO_SPEAKER_ECHO: u32 = 0x0002;
 /// Advertises `v0.6.0+` remote app reload & 1-click peer binary hot-update support.
 pub const PROTO_CAPS_V060: u32 = 0x0004;
+/// Advertises `v0.7.0+` native Windows OLE `SHDoDragDrop` cross-screen folder carry.
+pub const PROTO_CAPS_V070: u32 = 0x0008;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -289,7 +291,7 @@ pub enum WireMsg {
         transfer_id: u64,
         reason: String,
     },
-    /// Live cross-screen floating drag ghost lifecycle (`v0.5.0+`).
+    /// Live cross-screen floating drag ghost & native Windows OLE `SHDoDragDrop` lifecycle (`v0.5.0+` / `v0.7.0+`).
     LiveDragEnter {
         transfer_id: u64,
         from_name: String,
@@ -297,6 +299,8 @@ pub enum WireMsg {
         file_count: u32,
         total_bytes: u64,
         is_folder: bool,
+        #[serde(default)]
+        root_entries: Vec<(String, bool)>,
     },
     LiveDragDrop {
         transfer_id: u64,

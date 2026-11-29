@@ -587,7 +587,13 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
     let has_vmic = snap.audio_inventory.virtual_mic_capture_id.is_some();
     let vmic_is_def = snap.audio_inventory.virtual_mic_is_default;
     let vmic_id = snap.audio_inventory.virtual_mic_capture_id.clone();
+    let vmic_needs_rename = snap
+        .audio_inventory
+        .virtual_mic_capture_name
+        .as_deref()
+        .is_some_and(|n| n.to_ascii_lowercase().contains("cable output"));
     let peer_nm_setup = peer_name.clone();
+    let peer_nm_rename = peer_name.clone();
 
     cardbox(p)
         .p(px(18.))
@@ -728,6 +734,26 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                             Ok(lbl) => {
                                 send_cmd(cx, MeshCommand::RefreshAudioInventory);
                                 notify(cx, Tone::Ok, format!("Installing '{lbl}'…"));
+                            }
+                            Err(e) => notify(cx, Tone::Err, e),
+                        }),
+                    )
+                })
+                .when(has_vmic && vmic_needs_rename, |d| {
+                    let pnm = peer_nm_rename.clone();
+                    d.child(
+                        button(
+                            sid(format!("{id_prefix}-rename-vmic")),
+                            p,
+                            Kind::Secondary,
+                            true,
+                            None,
+                            Some("Name as 'WinGlide Mic'"),
+                        )
+                        .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
+                            Ok(lbl) => {
+                                send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                                notify(cx, Tone::Ok, format!("Naming virtual mic '{lbl}'…"));
                             }
                             Err(e) => notify(cx, Tone::Err, e),
                         }),

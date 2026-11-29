@@ -27,19 +27,19 @@ use crate::file_beam::{
 };
 use crate::protocol::{
     DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050,
-    PROTO_CAPS_V060, PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg,
+    PROTO_CAPS_V060, PROTO_CAPS_V070, PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg,
     read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
     write_pair_msg,
 };
 use crate::win_input::{
-    CaptureControl, CapturedEvent, InputDriver, elevate_input_thread_priority, monotonic_ms,
-    move_live_drag_ghost,
+    CaptureControl, CapturedEvent, InputDriver, LIVE_GHOST_OFFSET_X, LIVE_GHOST_OFFSET_Y,
+    elevate_input_thread_priority, monotonic_ms, move_live_drag_ghost,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -229,6 +229,7 @@ struct OutLinkEntry {
 }
 
 struct InLinkEntry {
+    conn_id: u64,
     tx: Sender<WireMsg>,
     peer_caps: u32,
 }
@@ -252,6 +253,7 @@ enum InternalEvent {
         reason: String,
     },
     InLinkUp {
+        conn_id: u64,
         peer_id: String,
         name: String,
         host_ip: String,
@@ -265,6 +267,7 @@ enum InternalEvent {
         msg: WireMsg,
     },
     InLinkDown {
+        conn_id: u64,
         peer_id: String,
     },
     BeaconSeen {
@@ -303,6 +306,8 @@ enum InternalEvent {
     BeamTxCompleted(CompletedTransferView),
     BeamTxFailed(String),
     LocalDragCandidate(Vec<PathBuf>),
+    DrivenDragCandidate(Vec<PathBuf>),
+    OleDragFinished(file_beam::OleDragOutcome),
 }
 
 struct SharedCore {
@@ -320,6 +325,9 @@ struct SharedCore {
     driven_owner_dpi: u32,
     driven_frac_x: f32,
     driven_frac_y: f32,
+    driven_press_pos: Option<(i32, i32)>,
+    driven_press_probed: bool,
+    driven_drag_paths: Vec<PathBuf>,
     route_counter: u64,
     seq_counter: u64,
     last_target_peer: Option<String>,
@@ -445,6 +453,9 @@ pub fn start_mesh(
         driven_owner_dpi: 96,
         driven_frac_x: 0.0,
         driven_frac_y: 0.0,
+        driven_press_pos: None,
+        driven_press_probed: false,
+        driven_drag_paths: Vec::new(),
         route_counter: 1,
         seq_counter: 0,
         last_target_peer: None,
@@ -1201,7 +1212,10 @@ fn run_inbound_link(
                 monitors: Vec::new(),
                 paired_ids: Vec::new(),
                 error: Some("wrong_id".into()),
-                proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO | PROTO_CAPS_V060,
+                proto_caps: PROTO_CAPS_V050
+                    | PROTO_CAPS_NO_SPEAKER_ECHO
+                    | PROTO_CAPS_V060
+                    | PROTO_CAPS_V070,
             },
         );
         return;
@@ -1215,7 +1229,10 @@ fn run_inbound_link(
         monitors: driver.monitors(),
         paired_ids,
         error: None,
-        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO | PROTO_CAPS_V060,
+        proto_caps: PROTO_CAPS_V050
+            | PROTO_CAPS_NO_SPEAKER_ECHO
+            | PROTO_CAPS_V060
+            | PROTO_CAPS_V070,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1227,8 +1244,11 @@ fn run_inbound_link(
         return;
     };
 
+    static NEXT_IN_CONN_ID: AtomicU64 = AtomicU64::new(1);
+    let conn_id = NEXT_IN_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let (out_tx, out_rx) = mpsc::channel::<WireMsg>();
     let _ = ev_tx.send(InternalEvent::InLinkUp {
+        conn_id,
         peer_id: peer.id.clone(),
         name,
         host_ip: peer_ip,
@@ -1268,7 +1288,10 @@ fn run_inbound_link(
         }
     }
 
-    let _ = ev_tx.send(InternalEvent::InLinkDown { peer_id: peer.id });
+    let _ = ev_tx.send(InternalEvent::InLinkDown {
+        conn_id,
+        peer_id: peer.id,
+    });
     drop(out_tx);
     let _ = writer.join();
 }
@@ -1362,7 +1385,10 @@ fn run_outbound_link(
         hw_mac: String::new(),
         monitors: driver.monitors(),
         paired_ids: paired_ids.clone(),
-        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO | PROTO_CAPS_V060,
+        proto_caps: PROTO_CAPS_V050
+            | PROTO_CAPS_NO_SPEAKER_ECHO
+            | PROTO_CAPS_V060
+            | PROTO_CAPS_V070,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -1516,12 +1542,17 @@ fn run_coordinator_loop(
     if enable_live_io {
         let tx_inv = ev_tx.clone();
         let sht_inv = Arc::clone(&shutdown);
+        let shared_inv = Arc::clone(&shared);
         thread::Builder::new()
             .name("winglide-audio-probe".into())
             .spawn(move || {
                 let mut prev: Option<AudioInventory> = None;
                 while !sht_inv.load(Ordering::Relaxed) {
-                    let inv = audio_bridge::probe_audio_inventory();
+                    let peer_nm = shared_inv
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.config.peers.first().map(|p| p.display_name().to_string()));
+                    let inv = audio_bridge::probe_audio_inventory_for_peer(peer_nm.as_deref());
                     if prev.as_ref() != Some(&inv) {
                         prev = Some(inv.clone());
                         let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
@@ -1678,8 +1709,11 @@ fn run_coordinator_loop(
     let mut recent_transfers: VecDeque<CompletedTransferView> = VecDeque::new();
     let mut edge_drop_portal: Option<EdgeDropPortal> = None;
     let mut local_drag_paths: Vec<PathBuf> = Vec::new();
+    let mut local_press_pos: Option<(i32, i32)> = None;
+    let mut local_press_probed_sync = false;
     let mut tx_live_drag: Option<(String, u64, Arc<AtomicBool>, Vec<PathBuf>)> = None;
     let mut rx_live_drag: Option<(LiveDragGhost, Option<Instant>, Instant)> = None;
+    let mut rx_ole_drag: Option<file_beam::OleLiveDragSession> = None;
     let mut peer_diags: BTreeMap<String, PeerDiagReport> = BTreeMap::new();
     let mut last_diag_broadcast = Instant::now() - Duration::from_secs(3);
     let mut zones_dirty = true;
@@ -1726,12 +1760,18 @@ fn run_coordinator_loop(
             zones_dirty = true;
             match cmd {
                 MeshCommand::Shutdown => {
+                    if let Some(mut ole) = rx_ole_drag.take() {
+                        ole.cancel();
+                    }
                     shutdown.store(true, Ordering::SeqCst);
                     capture_ctl.set_redirecting(false);
                     driver.release_all_injected();
                     return;
                 }
                 MeshCommand::RestartSelf => {
+                    if let Some(mut ole) = rx_ole_drag.take() {
+                        ole.cancel();
+                    }
                     shared.lock().unwrap().log("Reloading WinGlide…");
                     shutdown.store(true, Ordering::SeqCst);
                     capture_ctl.set_redirecting(false);
@@ -1740,6 +1780,9 @@ fn run_coordinator_loop(
                     std::process::exit(0);
                 }
                 MeshCommand::ReloadAll => {
+                    if let Some(mut ole) = rx_ole_drag.take() {
+                        ole.cancel();
+                    }
                     {
                         let mut st = shared.lock().unwrap();
                         st.log("Reloading WinGlide across all connected laptops…");
@@ -2179,8 +2222,103 @@ fn run_coordinator_loop(
                     dirty = true;
                 }
                 InternalEvent::LocalDragCandidate(paths) => {
-                    if (capture_ctl.held_buttons_mask.load(Ordering::Relaxed) & 1) != 0 {
+                    if (capture_ctl.held_buttons_mask.load(Ordering::Relaxed) & 1) != 0
+                        && local_press_pos.is_some()
+                    {
                         local_drag_paths = paths;
+                    }
+                }
+                InternalEvent::DrivenDragCandidate(paths) => {
+                    let mut st = shared.lock().unwrap();
+                    if st.driven_press_pos.is_some() {
+                        st.driven_drag_paths = paths;
+                    }
+                }
+                InternalEvent::OleDragFinished(outcome) => {
+                    let prev_ole = if rx_ole_drag
+                        .as_ref()
+                        .is_some_and(|o| o.transfer_id == outcome.transfer_id)
+                    {
+                        rx_ole_drag.take()
+                    } else {
+                        None
+                    };
+                    let drop_req_pt = prev_ole.as_ref().and_then(|o| o.drop_requested_at);
+                    let mut st = shared.lock().unwrap();
+                    if outcome.handled_natively {
+                        let effect_lbl = format!("Windows Shell Drop (0x{:x})", outcome.drop_effect);
+                        if let Some((done, staged_roots)) = beam_rx_hub
+                            .complete_native_ole_drop(&outcome.peer_id, outcome.transfer_id)
+                        {
+                            active_beam = None;
+                            finalize_received_transfer(
+                                &mut st,
+                                &outcome.peer_id,
+                                done,
+                                staged_roots,
+                                false,
+                                enable_live_io,
+                                &mut recent_transfers,
+                                Some(&effect_lbl),
+                            );
+                        }
+                        if let Some((ref mut g, _, _)) = rx_live_drag
+                            && g.transfer_id == outcome.transfer_id
+                        {
+                            rx_live_drag = None;
+                        }
+                        dirty = true;
+                    } else if let Some(pt) = drop_req_pt {
+                        if !outcome.started_ok {
+                            st.log("OLE drag pad busy — committing live drop directly to target folder");
+                        }
+                        // Lossless fallback if dropped over a window that returned `DROPEFFECT_NONE` or OLE did not start:
+                        let fb = st
+                            .beam_dest_override
+                            .clone()
+                            .unwrap_or_else(|| {
+                                config::resolve_beam_destination_dir(st.config.beam_dest)
+                            });
+                        let (target_dir, target_label) = if enable_live_io {
+                            file_beam::resolve_drop_target_at(
+                                pt.0,
+                                pt.1,
+                                &fb,
+                                st.config.beam_dest.label(),
+                            )
+                        } else {
+                            (fb, st.config.beam_dest.label().to_string())
+                        };
+                        if let Some((done, committed, is_cb)) = beam_rx_hub
+                            .commit_live_drag_drop(&outcome.peer_id, outcome.transfer_id, target_dir)
+                        {
+                            active_beam = None;
+                            finalize_received_transfer(
+                                &mut st,
+                                &outcome.peer_id,
+                                done,
+                                committed,
+                                is_cb,
+                                enable_live_io,
+                                &mut recent_transfers,
+                                Some(&target_label),
+                            );
+                        }
+                        if rx_live_drag
+                            .as_ref()
+                            .is_some_and(|(g, _, _)| g.transfer_id == outcome.transfer_id)
+                        {
+                            rx_live_drag = None;
+                        }
+                        dirty = true;
+                    } else if rx_live_drag
+                        .as_ref()
+                        .is_some_and(|(g, _, _)| g.transfer_id == outcome.transfer_id)
+                    {
+                        beam_rx_hub.cancel_transfer(&outcome.peer_id, outcome.transfer_id);
+                        rx_live_drag = None;
+                        active_beam = None;
+                        dirty = true;
                     }
                 }
                 InternalEvent::BeamTxProgress(prog) => {
@@ -3010,6 +3148,7 @@ fn run_coordinator_loop(
                             _ => {}
                         },
                         InternalEvent::InLinkUp {
+                            conn_id,
                             peer_id,
                             name,
                             host_ip,
@@ -3044,17 +3183,37 @@ fn run_coordinator_loop(
                                     &wfd_ssid,
                                 ));
                             }
-                            st.in_links.insert(peer_id, InLinkEntry { tx, peer_caps });
+                            st.in_links.insert(
+                                peer_id,
+                                InLinkEntry {
+                                    conn_id,
+                                    tx,
+                                    peer_caps,
+                                },
+                            );
                             sync_udp_sessions(&st, &mut udp_sessions);
                         }
-                        InternalEvent::InLinkDown { peer_id } => {
-                            dirty = true;
-                            st.in_links.remove(&peer_id);
-                            beam_rx_hub.cancel_peer(&peer_id);
-                            rx_live_drag = None;
-                            if st.driven_by.as_ref().is_some_and(|(id, _)| id == &peer_id) {
-                                end_driven(&mut st, &driver, false);
-                                st.log("Remote controller disconnected — released input");
+                        InternalEvent::InLinkDown { conn_id, peer_id } => {
+                            if st
+                                .in_links
+                                .get(&peer_id)
+                                .is_some_and(|e| e.conn_id == conn_id)
+                            {
+                                dirty = true;
+                                st.in_links.remove(&peer_id);
+                                beam_rx_hub.cancel_peer(&peer_id);
+                                if rx_ole_drag
+                                    .as_ref()
+                                    .is_some_and(|o| o.peer_id == peer_id)
+                                    && let Some(mut ole) = rx_ole_drag.take()
+                                {
+                                    ole.cancel();
+                                }
+                                rx_live_drag = None;
+                                if st.driven_by.as_ref().is_some_and(|(id, _)| id == &peer_id) {
+                                    end_driven(&mut st, &driver, false);
+                                    st.log("Remote controller disconnected — released input");
+                                }
                             }
                         }
                         InternalEvent::InLinkMsg { peer_id, msg } => {
@@ -3120,6 +3279,9 @@ fn run_coordinator_loop(
                                     dirty = true;
                                 }
                                 WireMsg::ReloadApp => {
+                                    if let Some(mut ole) = rx_ole_drag.take() {
+                                        ole.cancel();
+                                    }
                                     st.log("Connected laptop requested reload — restarting WinGlide…");
                                     drop(st);
                                     shutdown.store(true, Ordering::SeqCst);
@@ -3135,7 +3297,11 @@ fn run_coordinator_loop(
                                     file_count,
                                     total_bytes,
                                     is_folder,
+                                    root_entries,
                                 } => {
+                                    if let Some(mut prev_ole) = rx_ole_drag.take() {
+                                        prev_ole.cancel();
+                                    }
                                     let cur = driver.cursor_pos();
                                     let fb = st
                                         .beam_dest_override
@@ -3144,6 +3310,24 @@ fn run_coordinator_loop(
                                             config::resolve_beam_destination_dir(st.config.beam_dest)
                                         });
                                     let (_, target_label) = if enable_live_io {
+                                        let staged_roots = file_beam::prepare_live_drag_roots(
+                                            transfer_id,
+                                            &root_entries,
+                                            &title,
+                                            is_folder,
+                                        );
+                                        if !staged_roots.is_empty() {
+                                            let tx_ole = ev_tx.clone();
+                                            rx_ole_drag = Some(file_beam::OleLiveDragSession::start(
+                                                peer_id.clone(),
+                                                transfer_id,
+                                                staged_roots,
+                                                move |outcome| {
+                                                    let _ = tx_ole
+                                                        .send(InternalEvent::OleDragFinished(outcome));
+                                                },
+                                            ));
+                                        }
                                         file_beam::resolve_drop_target_at(
                                             cur.0,
                                             cur.1,
@@ -3173,6 +3357,23 @@ fn run_coordinator_loop(
                                 }
                                 WireMsg::LiveDragDrop { transfer_id } => {
                                     let cur = driver.cursor_pos();
+                                    if let Some(ref mut ole) = rx_ole_drag
+                                        && ole.transfer_id == transfer_id
+                                    {
+                                        ole.drop_requested_at = Some(cur);
+                                        if beam_rx_hub.is_stream_ready(&peer_id, transfer_id) {
+                                            ole.trigger_drop(cur);
+                                        } else {
+                                            ole.drop_pending_at = Some(cur);
+                                            if let Some((ref mut g, _, _)) = rx_live_drag
+                                                && g.transfer_id == transfer_id
+                                            {
+                                                g.target_label = "Finishing transfer -> dropping…".into();
+                                            }
+                                        }
+                                        dirty = true;
+                                        continue;
+                                    }
                                     let fb = st
                                         .beam_dest_override
                                         .clone()
@@ -3223,6 +3424,13 @@ fn run_coordinator_loop(
                                     dirty = true;
                                 }
                                 WireMsg::LiveDragCancel { transfer_id } => {
+                                    if rx_ole_drag
+                                        .as_ref()
+                                        .is_some_and(|o| o.transfer_id == transfer_id)
+                                        && let Some(mut ole) = rx_ole_drag.take()
+                                    {
+                                        ole.cancel();
+                                    }
                                     beam_rx_hub.cancel_transfer(&peer_id, transfer_id);
                                     if rx_live_drag
                                         .as_ref()
@@ -3294,6 +3502,22 @@ fn run_coordinator_loop(
                                     }
                                 }
                                 WireMsg::BeamComplete { transfer_id } => {
+                                    if let Some(ref mut ole) = rx_ole_drag
+                                        && ole.transfer_id == transfer_id
+                                    {
+                                        let _ = beam_rx_hub.finish_receive(&peer_id, transfer_id);
+                                        active_beam = None;
+                                        if let Some((ref mut g, _, _)) = rx_live_drag
+                                            && g.transfer_id == transfer_id
+                                        {
+                                            g.done_bytes = g.total_bytes;
+                                        }
+                                        if let Some(pt) = ole.drop_pending_at {
+                                            ole.trigger_drop(pt);
+                                        }
+                                        dirty = true;
+                                        continue;
+                                    }
                                     if let Some((done, committed, is_cb)) =
                                         beam_rx_hub.finish_receive(&peer_id, transfer_id)
                                     {
@@ -3345,6 +3569,13 @@ fn run_coordinator_loop(
                                     }
                                 }
                                 WireMsg::BeamCancel { .. } => {
+                                    if rx_ole_drag
+                                        .as_ref()
+                                        .is_some_and(|o| o.peer_id == peer_id)
+                                        && let Some(mut ole) = rx_ole_drag.take()
+                                    {
+                                        ole.cancel();
+                                    }
                                     active_beam = None;
                                     rx_live_drag = None;
                                     beam_rx_hub.cancel_peer(&peer_id);
@@ -3470,6 +3701,8 @@ fn run_coordinator_loop(
                                 &driver,
                                 &cached_monitors,
                                 &mut driven_edge,
+                                &ev_tx,
+                                enable_live_io,
                             );
                         }
                     } else if !st.config.paused {
@@ -3498,7 +3731,31 @@ fn run_coordinator_loop(
                         }
 
                         let pos = driver.cursor_pos();
+                        if let Some((ghost, clear_at, _)) = rx_live_drag.as_mut()
+                            && clear_at.is_none()
+                        {
+                            ghost.cursor_pos = pos;
+                            if enable_live_io {
+                                move_live_drag_ghost(
+                                    pos.0 + LIVE_GHOST_OFFSET_X,
+                                    pos.1 + LIVE_GHOST_OFFSET_Y,
+                                );
+                            }
+                        }
+
                         let held_mask = capture_ctl.held_buttons_mask.load(Ordering::Relaxed);
+                        // Synchronous fallback probe if the user flicks to the screen edge faster than 32 ms!
+                        if enable_live_io
+                            && st.config.edge_folder_drag
+                            && (held_mask & 1) != 0
+                            && local_drag_paths.is_empty()
+                            && !local_press_probed_sync
+                            && let Some((px, py)) = local_press_pos
+                            && (pos.0 - px).abs() + (pos.1 - py).abs() >= 12
+                        {
+                            local_press_probed_sync = true;
+                            local_drag_paths = file_beam::query_dragged_explorer_paths_at(px, py);
+                        }
                         let has_file_drag = st.config.edge_folder_drag
                             && (held_mask & 1) != 0
                             && !local_drag_paths.is_empty();
@@ -3589,6 +3846,7 @@ fn run_coordinator_loop(
                                 }
                                 let dragged = if has_file_drag {
                                     edge_drop_portal = None;
+                                    local_press_pos = None;
                                     if enable_live_io {
                                         // Cleanly abort local Windows Explorer's OLE DoDragDrop loop
                                         // before redirecting cursor onto the connected laptop!
@@ -3733,6 +3991,50 @@ fn run_coordinator_loop(
                                         extended,
                                         down,
                                     });
+                                }
+                            }
+                        }
+                        CapturedEvent::LocalLeftButton { down, x, y } => {
+                            if down {
+                                local_drag_paths.clear();
+                                local_press_pos = Some((x, y));
+                                local_press_probed_sync = false;
+                                if enable_live_io
+                                    && st.driving_peer.is_none()
+                                    && st.driven_by.is_none()
+                                    && !st.config.paused
+                                    && st.config.edge_folder_drag
+                                    && !st.out_links.is_empty()
+                                {
+                                    let tx_cand = ev_tx.clone();
+                                    thread::spawn(move || {
+                                        // Give Windows Explorer 32 ms to select the clicked icon before querying SVGIO_SELECTION!
+                                        thread::sleep(Duration::from_millis(32));
+                                        let paths = file_beam::query_dragged_explorer_paths_at(x, y);
+                                        if !paths.is_empty() {
+                                            let _ = tx_cand
+                                                .send(InternalEvent::LocalDragCandidate(paths));
+                                        }
+                                    });
+                                }
+                            } else {
+                                local_press_pos = None;
+                                local_drag_paths.clear();
+                                if edge_drop_portal.is_some() {
+                                    edge_drop_portal = None;
+                                    dirty = true;
+                                }
+                                // If user dragged a folder FROM a remote laptop BACK onto this laptop and released:
+                                if let Some(ref mut ole) = rx_ole_drag {
+                                    let pid = ole.peer_id.clone();
+                                    let tid = ole.transfer_id;
+                                    ole.drop_requested_at = Some((x, y));
+                                    if beam_rx_hub.is_stream_ready(&pid, tid) {
+                                        ole.trigger_drop((x, y));
+                                    } else {
+                                        ole.drop_pending_at = Some((x, y));
+                                    }
+                                    dirty = true;
                                 }
                             }
                         }
@@ -4144,7 +4446,14 @@ fn run_coordinator_loop(
                     snap.wfd_ssid = wfd_ssid.clone();
                     snap.fast_udp_port = fast_udp_port;
                     snap.edge_drop_portal = edge_drop_portal.clone();
-                    snap.live_drag_ghost = rx_live_drag.as_ref().map(|(g, _, _)| g.clone());
+                    // When native Windows `SHDoDragDrop` (`rx_ole_drag`) is active, Windows Shell already
+                    // renders the genuine native folder/file drag handle at the cursor — suppress any extra
+                    // popup card below the drag handle so it looks 100% identical to same-PC multi-monitor drag!
+                    snap.live_drag_ghost = if rx_ole_drag.is_some() {
+                        None
+                    } else {
+                        rx_live_drag.as_ref().map(|(g, _, _)| g.clone())
+                    };
                     snap.active_beam = active_beam.clone();
                     snap.recent_transfers = recent_transfers.clone();
                     snap.peer_diags = peer_diags.clone();
@@ -4430,6 +4739,7 @@ fn spawn_beam_sender(
                         file_count: manifest.file_count,
                         total_bytes: manifest.total_bytes,
                         is_folder: manifest.is_folder,
+                        root_entries: manifest.root_entries.clone(),
                     })
                     .is_err()
             {
@@ -4920,6 +5230,29 @@ fn handle_inbound_peer_msg(
             if st.driven_by.as_ref().is_some_and(|(cur, _)| cur == peer_id) {
                 st.driven_last_input_at = Instant::now();
                 driver.inject_mouse_button(button, down);
+                if button == MouseBtn::Left {
+                    if down {
+                        st.driven_drag_paths.clear();
+                        let dpos = driver.cursor_pos();
+                        st.driven_press_pos = Some(dpos);
+                        st.driven_press_probed = false;
+                        if enable_live_io && st.config.edge_folder_drag {
+                            let tx_cand = ev_tx.clone();
+                            thread::spawn(move || {
+                                thread::sleep(Duration::from_millis(32));
+                                let paths =
+                                    file_beam::query_dragged_explorer_paths_at(dpos.0, dpos.1);
+                                if !paths.is_empty() {
+                                    let _ =
+                                        tx_cand.send(InternalEvent::DrivenDragCandidate(paths));
+                                }
+                            });
+                        }
+                    } else {
+                        st.driven_press_pos = None;
+                        st.driven_drag_paths.clear();
+                    }
+                }
                 maybe_ack(st, peer_id, seq, highest_in_seq, last_ack_sent);
             }
         }
@@ -4965,7 +5298,10 @@ fn handle_inbound_peer_msg(
                         let cur = driver.cursor_pos();
                         ghost.cursor_pos = cur;
                         if enable_live_io {
-                            move_live_drag_ghost(cur.0 + 18, cur.1 + 18);
+                            move_live_drag_ghost(
+                                cur.0 + LIVE_GHOST_OFFSET_X,
+                                cur.1 + LIVE_GHOST_OFFSET_Y,
+                            );
                             if last_probe.elapsed() >= Duration::from_millis(180) {
                                 *last_probe = Instant::now();
                                 let fb = st.beam_dest_override.clone().unwrap_or_else(|| {
@@ -4990,6 +5326,8 @@ fn handle_inbound_peer_msg(
                         driver,
                         monitors,
                         driven_edge,
+                        ev_tx,
+                        enable_live_io,
                     );
                 }
                 maybe_ack(st, peer_id, seq, highest_in_seq, last_ack_sent);
@@ -5009,6 +5347,8 @@ fn check_driven_edge_crossing(
     driver: &Arc<dyn InputDriver>,
     monitors: &[MonitorRect],
     driven_edge: &mut EdgeEngine,
+    ev_tx: &Sender<InternalEvent>,
+    enable_live_io: bool,
 ) {
     // Arm zones that lead back to `owner_id` OR onward to any peer in `owner`'s `reach` (3-PC chain!)
     let zones: Vec<EdgeZoneConfig> = st
@@ -5031,6 +5371,17 @@ fn check_driven_edge_crossing(
     driven_edge.set_zones(&zones, st.driven_resistance_px);
 
     let pos = driver.cursor_pos();
+    if enable_live_io
+        && st.config.edge_folder_drag
+        && st.driven_drag_paths.is_empty()
+        && !st.driven_press_probed
+        && let Some((px, py)) = st.driven_press_pos
+        && (pos.0 - px).abs() + (pos.1 - py).abs() >= 12
+    {
+        st.driven_press_probed = true;
+        st.driven_drag_paths = file_beam::query_dragged_explorer_paths_at(px, py);
+    }
+
     match driven_edge.feed(monitors, pos, dx, dy, false, Instant::now()) {
         EdgeOutcome::Hold {
             side,
@@ -5054,14 +5405,58 @@ fn check_driven_edge_crossing(
                 let mon = active_edge_monitor(monitors, pos, departure_side);
                 st.glow = Some((departure_side, mon, 1.0, true, Instant::now()));
             }
+            let dragged_back = if st.config.edge_folder_drag && !st.driven_drag_paths.is_empty() {
+                st.driven_press_pos = None;
+                if enable_live_io {
+                    driver.inject_key(0x1B, 0x01, false, true);
+                    driver.inject_key(0x1B, 0x01, false, false);
+                    driver.inject_mouse_button(MouseBtn::Left, false);
+                }
+                Some(std::mem::take(&mut st.driven_drag_paths))
+            } else {
+                None
+            };
             driven_edge.arm_arrival_grace(Instant::now());
             if let Some(in_l) = st.in_links.get(owner_id) {
                 let _ = in_l.tx.send(WireMsg::Switch {
                     route,
-                    next: next_peer,
+                    next: next_peer.clone(),
                     arrival_side: Some(arrival_side),
                     offset,
                 });
+            }
+            if let Some(paths) = dragged_back
+                && let Some(out_l) = st.out_links.get(&next_peer)
+            {
+                let out_tx = out_l.tx.clone();
+                let caps = out_l.peer_caps;
+                let pname = st
+                    .config
+                    .peers
+                    .iter()
+                    .find(|p| p.id == next_peer)
+                    .map(|p| p.display_name().to_string())
+                    .unwrap_or_else(|| "Connected Laptop".into());
+                let my_name = st.config.machine_name.clone();
+                let tid = (monotonic_ms() << 10) ^ st.route_counter.wrapping_add(77);
+                let peer_v050 = (caps & PROTO_CAPS_V050) != 0;
+                st.log(format!(
+                    "Live cross-screen drag -> {pname} ({} item{})",
+                    paths.len(),
+                    if paths.len() == 1 { "" } else { "s" }
+                ));
+                spawn_beam_sender(
+                    tid,
+                    pname,
+                    my_name,
+                    paths,
+                    false,
+                    peer_v050,
+                    false,
+                    Arc::new(AtomicBool::new(false)),
+                    out_tx,
+                    ev_tx.clone(),
+                );
             }
         }
         EdgeOutcome::Pass { .. } => {}

@@ -14,8 +14,8 @@ use std::time::Instant;
 
 pub const DROP_PORTAL_W: i32 = 316;
 pub const DROP_PORTAL_H: i32 = 92;
-pub const LIVE_GHOST_W: i32 = 296;
-pub const LIVE_GHOST_H: i32 = 84;
+pub const LIVE_GHOST_W: i32 = 188;
+pub const LIVE_GHOST_H: i32 = 34;
 
 pub struct IdentifyState {
     pub handles: Vec<AnyWindowHandle>,
@@ -487,14 +487,9 @@ impl Render for LiveDragGhostView {
             rgb(0x38bdf8)
         };
         let bg_col = if st.dropped_flash {
-            rgba(0x06281ef6)
+            rgba(0x06281ef2)
         } else {
-            rgba(0x0b1628f4)
-        };
-        let badge_bg = if st.dropped_flash {
-            rgba(0x34d39930)
-        } else {
-            rgba(0x38bdf828)
+            rgba(0x0b1628f0)
         };
         let icon_name = if st.dropped_flash {
             "circle-check"
@@ -503,113 +498,49 @@ impl Render for LiveDragGhostView {
         } else {
             "file"
         };
-        let frac = if st.total_bytes > 0 {
-            (st.done_bytes as f32 / st.total_bytes as f32).clamp(0.08, 1.0)
+        let pct = if st.total_bytes > 0 {
+            ((st.done_bytes as f64 / st.total_bytes as f64) * 100.0)
+                .round()
+                .clamp(1.0, 100.0) as u32
         } else {
-            1.0
+            100
         };
-        let sub_text = if st.dropped_flash {
-            st.target_label.clone()
-        } else {
-            format!("Release mouse -> {}", st.target_label)
-        };
-        let meta = format!(
-            "{} file{} · {}",
-            st.file_count,
-            if st.file_count == 1 { "" } else { "s" },
-            format_bytes(st.total_bytes)
-        );
+        let _ = format_bytes(st.total_bytes);
 
         div()
             .size_full()
-            .rounded(px(13.))
+            .rounded_full()
             .bg(bg_col)
-            .border_2()
+            .border_1()
             .border_color(border_col)
-            .px(px(13.))
-            .py(px(9.))
+            .px(px(10.))
             .flex()
-            .flex_col()
-            .justify_between()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
             .font_family(sans())
+            .child(icon(icon_name, 13., border_col.into()))
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .size(px(36.))
-                            .flex_none()
-                            .rounded(px(9.))
-                            .bg(badge_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(icon_name, 18., border_col.into())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(rgb(0xf8fafc))
-                                            .truncate()
-                                            .child(st.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .font_family(MONO)
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(0x94a3b8))
-                                            .child(meta),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(MONO)
-                                    .text_size(px(11.))
-                                    .text_color(if st.dropped_flash {
-                                        rgb(0x6ee7b7)
-                                    } else {
-                                        rgb(0x7dd3fc)
-                                    })
-                                    .truncate()
-                                    .child(sub_text),
-                            ),
-                    ),
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xf8fafc))
+                    .truncate()
+                    .child(st.title.clone()),
             )
             .child(
                 div()
-                    .w_full()
-                    .h(px(4.))
-                    .rounded_full()
-                    .bg(rgba(0x1e293bcc))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(if st.dropped_flash { 1.0 } else { frac }))
-                            .rounded_full()
-                            .bg(border_col),
-                    ),
+                    .flex_none()
+                    .font_family(MONO)
+                    .text_size(px(10.))
+                    .text_color(rgb(0x7dd3fc))
+                    .child(if st.dropped_flash {
+                        "Done".into()
+                    } else {
+                        format!("{pct}%")
+                    }),
             )
     }
 }
@@ -620,8 +551,8 @@ pub fn sync_live_drag_ghost_overlay(cx: &mut App, active: Option<&LiveDragGhost>
         return;
     };
 
-    let phys_x = ghost.cursor_pos.0 + 18;
-    let phys_y = ghost.cursor_pos.1 + 18;
+    let phys_x = ghost.cursor_pos.0 + win_input::LIVE_GHOST_OFFSET_X;
+    let phys_y = ghost.cursor_pos.1 + win_input::LIVE_GHOST_OFFSET_Y;
 
     let existing_ok = cx
         .try_global::<LiveDragGhostState>()
