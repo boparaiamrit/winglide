@@ -342,11 +342,16 @@ impl Render for DropPortalView {
                     .font_family(sans())
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.))
                             .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(0xf8fafc))
-                            .truncate()
-                            .child(format!("Drop to beam -> {pname}")),
+                            .child("Drop to send")
+                            .child(icon("arrow-right", 13., rgb(0x38bdf8).into()))
+                            .child(div().truncate().child(pname)),
                     )
                     .child(
                         div()

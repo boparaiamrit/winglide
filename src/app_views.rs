@@ -553,37 +553,53 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
         0
     };
 
-    let status_line = match current_choice {
+    let status_el: AnyElement = match current_choice {
         "send_mine" => {
-            if snap.mic_tx_active {
-                format!(
-                    "Sending '{}' -> {peer_name}",
-                    if snap.mic_tx_device.is_empty() {
-                        "This Laptop's Mic"
-                    } else {
-                        &snap.mic_tx_device
-                    }
-                )
+            let src_name = if snap.mic_tx_device.is_empty() {
+                "This Laptop's Mic"
             } else {
-                format!("Ready to send this laptop's mic -> {peer_name}")
-            }
+                snap.mic_tx_device.as_str()
+            };
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.5))
+                .text_color(p.text3)
+                .child(if snap.mic_tx_active {
+                    format!("Sending '{src_name}'")
+                } else {
+                    "Ready to send this laptop's mic".to_string()
+                })
+                .child(icon("arrow-right", 12.5, p.accent_text))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text2)
+                        .child(peer_name.clone()),
+                )
+                .into_any_element()
         }
         "use_remote" => {
-            if snap.mic_rx_active {
+            let txt = if snap.mic_rx_active {
                 format!("Receiving {peer_name}'s mic into Windows Sound")
             } else if snap.audio_inventory.virtual_mic_capture_id.is_none() {
                 "Click 'Install Virtual Mic' once so Windows Sound can use the shared mic".into()
             } else {
                 format!("Connected to {peer_name}'s mic — speak into {peer_name} to test")
-            }
+            };
+            muted(p, txt).into_any_element()
         }
-        _ => "Off — each laptop is using its own microphone".into(),
+        _ => muted(p, "Off — each laptop is using its own microphone").into_any_element(),
     };
 
-    let send_label = format!("Send My Mic -> {short_peer}");
-    let recv_label = format!("Use {short_peer}'s Mic");
-    let pid_seg = peer_id.clone();
-    let pnm_seg = peer_name.clone();
+    let pid_off = peer_id.clone();
+    let pid_send = peer_id.clone();
+    let pnm_send = peer_name.clone();
+    let pid_recv = peer_id.clone();
+    let pnm_recv = peer_name.clone();
     let has_vmic = snap.audio_inventory.virtual_mic_capture_id.is_some();
     let vmic_is_def = snap.audio_inventory.virtual_mic_is_default;
     let vmic_id = snap.audio_inventory.virtual_mic_capture_id.clone();
@@ -594,6 +610,11 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
         .is_some_and(|n| n.to_ascii_lowercase().contains("cable output"));
     let peer_nm_setup = peer_name.clone();
     let peer_nm_rename = peer_name.clone();
+
+    let pp = *p;
+    let is_off = current_choice == "off";
+    let is_send = current_choice == "send_mine";
+    let is_recv = current_choice == "use_remote";
 
     cardbox(p)
         .p(px(18.))
@@ -608,9 +629,11 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                 .gap(px(10.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(220.))
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(3.))
                         .child(
                             div()
                                 .flex()
@@ -622,65 +645,224 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                                     d.child(pill(p, Tone::Ok, "Selected in Windows", true))
                                 }),
                         )
-                        .child(muted(p, &status_line)),
+                        .child(status_el),
                 )
-                .child(seg(
-                    &format!("{id_prefix}-mic-dir"),
-                    p,
-                    &[
-                        ("off", "Off"),
-                        ("send_mine", &send_label),
-                        ("use_remote", &recv_label),
-                    ],
-                    current_choice,
-                    Rc::new(move |val, cx| match val.as_str() {
-                        "send_mine" => {
-                            if !pid_seg.is_empty() {
-                                send_cmd(
-                                    cx,
-                                    MeshCommand::RequestRemoteMic {
-                                        peer_id: pid_seg.clone(),
-                                        mode: MicShareMode::Off,
-                                    },
-                                );
-                            }
-                            update_cfg(cx, |c| c.mic_share_mode = MicShareMode::AlwaysStream);
-                            notify(cx, Tone::Ok, format!("Sending this laptop's mic to {pnm_seg}"));
-                        }
-                        "use_remote" => {
-                            update_cfg(cx, |c| {
-                                c.mic_share_mode = MicShareMode::Off;
-                                c.allow_remote_mic = true;
-                            });
-                            if !pid_seg.is_empty() {
-                                send_cmd(
-                                    cx,
-                                    MeshCommand::RequestRemoteMic {
-                                        peer_id: pid_seg.clone(),
-                                        mode: MicShareMode::AlwaysStream,
-                                    },
-                                );
-                                notify(cx, Tone::Ok, format!("Using {pnm_seg}'s mic on this laptop"));
-                            }
-                        }
-                        _ => {
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(!has_vmic, |d| {
+                            let pnm = peer_nm_setup.clone();
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-install-vmic")),
+                                    p,
+                                    Kind::Secondary,
+                                    true,
+                                    Some("download"),
+                                    Some("Install Virtual Mic"),
+                                )
+                                .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
+                                    Ok(lbl) => {
+                                        send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                                        notify(cx, Tone::Ok, format!("Installing '{lbl}'…"));
+                                    }
+                                    Err(e) => notify(cx, Tone::Err, e),
+                                }),
+                            )
+                        })
+                        .when(has_vmic && vmic_needs_rename, |d| {
+                            let pnm = peer_nm_rename.clone();
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-rename-vmic")),
+                                    p,
+                                    Kind::Secondary,
+                                    true,
+                                    Some("sparkles"),
+                                    Some("Name as 'WinGlide Mic'"),
+                                )
+                                .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
+                                    Ok(lbl) => {
+                                        send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                                        notify(cx, Tone::Ok, format!("Naming virtual mic '{lbl}'…"));
+                                    }
+                                    Err(e) => notify(cx, Tone::Err, e),
+                                }),
+                            )
+                        })
+                        .when_some(vmic_id.filter(|_| !vmic_is_def), |d, ep_id| {
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-sel-vmic")),
+                                    p,
+                                    Kind::Secondary,
+                                    true,
+                                    Some("check"),
+                                    Some("Select in Windows"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    send_cmd(cx, MeshCommand::SetWindowsDefaultMic(ep_id.clone()));
+                                    notify(cx, Tone::Ok, "Selected shared mic in Windows Sound");
+                                }),
+                            )
+                        })
+                        .child(
+                            button(
+                                sid(format!("{id_prefix}-open-cpl")),
+                                p,
+                                Kind::Ghost,
+                                true,
+                                Some("external-link"),
+                                Some("Sound Panel"),
+                            )
+                            .on_click(|_, _, _| open_sound_control_panel_recording()),
+                        ),
+                ),
+        )
+        .child(
+            // Full-width 3-column icon segmented bar: zero clipping, crisp SVG directional icons!
+            div()
+                .w_full()
+                .p(px(3.))
+                .rounded(px(9.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-mic-off")))
+                        .cursor_pointer()
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_off { pp.text } else { pp.text2 })
+                        .when(is_off, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "mic-off",
+                            13.5,
+                            if is_off { pp.text } else { pp.text3 },
+                        ))
+                        .child("Off")
+                        .on_click(move |_, _, cx| {
                             update_cfg(cx, |c| c.mic_share_mode = MicShareMode::Off);
-                            if !pid_seg.is_empty() {
+                            if !pid_off.is_empty() {
                                 send_cmd(
                                     cx,
                                     MeshCommand::RequestRemoteMic {
-                                        peer_id: pid_seg.clone(),
+                                        peer_id: pid_off.clone(),
                                         mode: MicShareMode::Off,
                                     },
                                 );
                             }
                             notify(cx, Tone::Neutral, "Microphone sharing turned off");
-                        }
-                    }),
-                )),
+                        }),
+                )
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-mic-send")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_send { pp.text } else { pp.text2 })
+                        .when(is_send, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "mic",
+                            13.5,
+                            if is_send { pp.green } else { pp.text3 },
+                        ))
+                        .child("Send My Mic")
+                        .child(icon(
+                            "arrow-right",
+                            13.,
+                            if is_send { pp.accent_text } else { pp.text3 },
+                        ))
+                        .child(div().truncate().child(short_peer.clone()))
+                        .on_click(move |_, _, cx| {
+                            if !pid_send.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::RequestRemoteMic {
+                                        peer_id: pid_send.clone(),
+                                        mode: MicShareMode::Off,
+                                    },
+                                );
+                            }
+                            update_cfg(cx, |c| c.mic_share_mode = MicShareMode::AlwaysStream);
+                            notify(cx, Tone::Ok, format!("Sending this laptop's mic to {pnm_send}"));
+                        }),
+                )
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-mic-recv")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_recv { pp.text } else { pp.text2 })
+                        .when(is_recv, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "headphones",
+                            13.5,
+                            if is_recv { pp.accent_text } else { pp.text3 },
+                        ))
+                        .child(div().truncate().child(format!("Use {short_peer}'s Mic")))
+                        .on_click(move |_, _, cx| {
+                            update_cfg(cx, |c| {
+                                c.mic_share_mode = MicShareMode::Off;
+                                c.allow_remote_mic = true;
+                            });
+                            if !pid_recv.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::RequestRemoteMic {
+                                        peer_id: pid_recv.clone(),
+                                        mode: MicShareMode::AlwaysStream,
+                                    },
+                                );
+                                notify(cx, Tone::Ok, format!("Using {pnm_recv}'s mic on this laptop"));
+                            }
+                        }),
+                ),
         )
         .child(
-            // Smooth full-width live microphone bar + compact helper button ONLY when needed
+            // Smooth full-width live microphone level bar
             div()
                 .p(px(10.))
                 .rounded(px(9.))
@@ -692,7 +874,7 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                 .items_center()
                 .gap(px(12.))
                 .child(icon(
-                    "mic",
+                    "audio-lines",
                     15.,
                     if level_pct > 2 { p.green } else { p.text3 },
                 ))
@@ -718,73 +900,6 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                         .text_size(px(11.5))
                         .text_color(p.text2)
                         .child(format!("{level_pct}%")),
-                )
-                .when(!has_vmic, |d| {
-                    let pnm = peer_nm_setup.clone();
-                    d.child(
-                        button(
-                            sid(format!("{id_prefix}-install-vmic")),
-                            p,
-                            Kind::Secondary,
-                            true,
-                            None,
-                            Some("Install Virtual Mic"),
-                        )
-                        .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
-                            Ok(lbl) => {
-                                send_cmd(cx, MeshCommand::RefreshAudioInventory);
-                                notify(cx, Tone::Ok, format!("Installing '{lbl}'…"));
-                            }
-                            Err(e) => notify(cx, Tone::Err, e),
-                        }),
-                    )
-                })
-                .when(has_vmic && vmic_needs_rename, |d| {
-                    let pnm = peer_nm_rename.clone();
-                    d.child(
-                        button(
-                            sid(format!("{id_prefix}-rename-vmic")),
-                            p,
-                            Kind::Secondary,
-                            true,
-                            None,
-                            Some("Name as 'WinGlide Mic'"),
-                        )
-                        .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
-                            Ok(lbl) => {
-                                send_cmd(cx, MeshCommand::RefreshAudioInventory);
-                                notify(cx, Tone::Ok, format!("Naming virtual mic '{lbl}'…"));
-                            }
-                            Err(e) => notify(cx, Tone::Err, e),
-                        }),
-                    )
-                })
-                .when_some(vmic_id.filter(|_| !vmic_is_def), |d, ep_id| {
-                    d.child(
-                        button(
-                            sid(format!("{id_prefix}-sel-vmic")),
-                            p,
-                            Kind::Secondary,
-                            true,
-                            Some("check"),
-                            Some("Select in Windows"),
-                        )
-                        .on_click(move |_, _, cx| {
-                            send_cmd(cx, MeshCommand::SetWindowsDefaultMic(ep_id.clone()));
-                            notify(cx, Tone::Ok, "Selected shared mic in Windows Sound");
-                        }),
-                    )
-                })
-                .child(
-                    button(
-                        sid(format!("{id_prefix}-open-cpl")),
-                        p,
-                        Kind::Ghost,
-                        true,
-                        Some("external-link"),
-                        Some("Sound Panel"),
-                    )
-                    .on_click(|_, _, _| open_sound_control_panel_recording()),
                 ),
         )
 }
@@ -1027,10 +1142,21 @@ fn folder_drop_hub_card(p: &Pal, snap: &MeshSnapshot) -> Div {
                         .gap(px(1.))
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child(format!("Drop files or folders here -> {default_peer_name}")),
+                                .child("Drop files or folders here")
+                                .child(icon("arrow-right", 13.5, p.accent_text))
+                                .child(
+                                    div()
+                                        .text_color(p.accent_text)
+                                        .child(default_peer_name.clone()),
+                                ),
                         )
                         .child(muted(
                             p,
@@ -1067,10 +1193,10 @@ fn folder_drop_hub_card(p: &Pal, snap: &MeshSnapshot) -> Div {
         .enumerate()
         .map(|(i, item)| {
             let path_open = item.primary_path.clone();
-            let dir_badge = if item.sent_by_me {
-                format!("Sent -> {}", item.peer_name)
+            let dir_icon = if item.sent_by_me {
+                "arrow-up-right"
             } else {
-                format!("From {}", item.peer_name)
+                "arrow-down-left"
             };
             div()
                 .px(px(18.))
@@ -1099,11 +1225,11 @@ fn folder_drop_hub_card(p: &Pal, snap: &MeshSnapshot) -> Div {
                                 .text_size(px(13.))
                                 .child(item.title.clone()),
                         )
-                        .child(pill(
+                        .child(pill_icon(
                             &pp,
                             if item.sent_by_me { Tone::Neutral } else { Tone::Ok },
-                            dir_badge,
-                            !item.sent_by_me,
+                            dir_icon,
+                            item.peer_name.clone(),
                         ))
                         .child(chip(&pp, format_bytes(item.total_bytes))),
                 )
@@ -2152,8 +2278,8 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                                 p,
                                 Kind::Secondary,
                                 true,
-                                Some("arrow-right"),
-                                Some(&format!("Send v{} -> {pnm}", env!("CARGO_PKG_VERSION"))),
+                                Some("send"),
+                                Some(&format!("Sync v{} to {pnm}", env!("CARGO_PKG_VERSION"))),
                             )
                             .on_click(move |_, _, cx| {
                                 send_cmd(cx, MeshCommand::PushUpdateToPeer(pid.clone()));

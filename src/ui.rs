@@ -278,6 +278,31 @@ pub fn pill(p: &Pal, tone: Tone, label: impl Into<SharedString>, with_dot: bool)
         .child(label.into())
 }
 
+pub fn pill_icon(
+    p: &Pal,
+    tone: Tone,
+    icon_name: &str,
+    label: impl Into<SharedString>,
+) -> Div {
+    let (fg, bg) = p.tone(tone);
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(22.))
+        .px(px(8.5))
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
+        .child(icon(icon_name, 11.5, fg))
+        .child(label.into())
+}
+
 pub fn chip(p: &Pal, label: impl Into<SharedString>) -> Div {
     div()
         .flex()

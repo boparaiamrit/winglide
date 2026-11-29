@@ -1109,14 +1109,19 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                                 div()
                                     .id(sid(format!("tile-go-{}", peer.id)))
                                     .px(px(6.))
-                                    .py(px(1.))
+                                    .py(px(1.5))
                                     .rounded(px(4.))
                                     .bg(pp.surface3)
                                     .hover(move |s| s.bg(pp.accent).text_color(pp.accent_fg))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pp.text)
-                                    .child("Glide ->")
+                                    .child("Glide")
+                                    .child(icon("arrow-right", 10.5, pp.text))
                                     .on_click(move |_, _, cx| {
                                         cx.global_mut::<AppState>().canvas_drag = None;
                                         send_cmd(cx, MeshCommand::SendInputTo(pid_glide.clone()));
