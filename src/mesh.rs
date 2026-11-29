@@ -138,6 +138,7 @@ pub struct MeshSnapshot {
     pub wfd_radio_active: bool,
     pub wfd_ssid: String,
     pub fast_udp_port: u16,
+    pub pointer_calib_x1000: u32,
     pub edge_drop_portal: Option<EdgeDropPortal>,
     pub live_drag_ghost: Option<LiveDragGhost>,
     pub active_beam: Option<TransferProgressView>,
@@ -4445,6 +4446,8 @@ fn run_coordinator_loop(
                     snap.wfd_radio_active = wfd_radio_active;
                     snap.wfd_ssid = wfd_ssid.clone();
                     snap.fast_udp_port = fast_udp_port;
+                    snap.pointer_calib_x1000 =
+                        capture_ctl.calibrated_gain_x1000.load(Ordering::Relaxed);
                     snap.edge_drop_portal = edge_drop_portal.clone();
                     // When native Windows `SHDoDragDrop` (`rx_ole_drag`) is active, Windows Shell already
                     // renders the genuine native folder/file drag handle at the cursor — suppress any extra

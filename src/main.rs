@@ -975,8 +975,14 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         s.bound_port
     ));
     out.push_str(&format!(
-        "Monitors: {:?}\nDriving: {:?} | DrivenBy: {:?} | Paused: {}\n",
-        s.local_monitors, s.driving_peer, s.driven_by_peer, s.config.paused
+        "Monitors: {:?}\nDriving: {:?} | DrivenBy: {:?} | Paused: {} | BallisticsCalib: {:.3}x (speed={:.2}x, dpi_sync={})\n",
+        s.local_monitors,
+        s.driving_peer,
+        s.driven_by_peer,
+        s.config.paused,
+        s.pointer_calib_x1000 as f32 / 1000.0,
+        s.config.pointer_speed,
+        s.config.dpi_aware_pointer
     ));
     out.push_str(&format!(
         "Mic Config: share_mode={} | source={} | allow_remote={} | auto_default={} | target={}\n",
