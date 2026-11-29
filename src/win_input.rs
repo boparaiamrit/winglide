@@ -1014,9 +1014,10 @@ pub fn configure_popup_hwnd(
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_ASYNCWINDOWPOS,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
     if hwnd_raw == 0 {
@@ -1063,30 +1064,31 @@ pub fn configure_popup_hwnd(
             4,
         );
 
-        let (px_x, px_y, px_w, px_h, flags) = match phys_rect {
-            Some((x, y, Some((w, h)))) => (
+        // Always include `SWP_ASYNCWINDOWPOS | SWP_NOSIZE` so configuring a popup inside GPUI's
+        // `cx.update` NEVER synchronously dispatches `WM_SIZE`/`WM_MOVE` back into GPUI's `WndProc`
+        // while `AppCell` is mutably borrowed!
+        let (px_x, px_y, flags) = match phys_rect {
+            Some((x, y, _)) => (
                 x,
                 y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            ),
-            Some((x, y, None)) => (
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_SHOWWINDOW
+                    | SWP_ASYNCWINDOWPOS,
             ),
             None => (
                 0,
                 0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOACTIVATE
+                    | SWP_FRAMECHANGED
+                    | SWP_SHOWWINDOW
+                    | SWP_ASYNCWINDOWPOS,
             ),
         };
-        SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, px_w, px_h, flags);
+        SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, 0, 0, flags);
     }
 }
 

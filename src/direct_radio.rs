@@ -210,6 +210,7 @@ pub struct UdpPeerSession {
     pub key_id: [u8; 16],
     cipher: ChaCha20Poly1305,
     tx_prefix: [u8; 4],
+    expected_peer_short: [u8; 4],
     tx_seq: u64,
     rx_window: ReplayWindow,
     /// `(SocketAddr, DirectPathKind, best_rtt_us, last_pong_at)`
@@ -218,7 +219,7 @@ pub struct UdpPeerSession {
 }
 
 impl UdpPeerSession {
-    pub fn from_token(token_b64: &str, my_id: &str) -> Option<Self> {
+    pub fn from_token(token_b64: &str, my_id: &str, peer_id: &str) -> Option<Self> {
         let raw_tok = crypto::b64_decode_exact::<32>(token_b64)?;
         let key_id = crypto::key_id_from_token(token_b64);
         let hk = Hkdf::<Sha256>::new(Some(&key_id), &raw_tok);
@@ -226,10 +227,12 @@ impl UdpPeerSession {
         hk.expand(b"winglide-udp-fastlane-key-v1", &mut okm).ok()?;
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&okm));
         let sh = machine_short_id(my_id);
+        let peer_sh = machine_short_id(peer_id);
         Some(Self {
             key_id,
             cipher,
             tx_prefix: sh,
+            expected_peer_short: peer_sh,
             tx_seq: 1,
             rx_window: ReplayWindow::default(),
             candidates: Vec::new(),
@@ -237,11 +240,26 @@ impl UdpPeerSession {
         })
     }
 
-    pub fn update_candidates(&mut self, udp_port: u16, list: &[(String, String)], fallback_host: &str) {
+    pub fn update_candidates(
+        &mut self,
+        udp_port: u16,
+        list: &[(String, String)],
+        fallback_host: &str,
+        local_own_ips: &[String],
+        local_fast_port: u16,
+    ) {
         if udp_port == 0 {
             return;
         }
+        // Prune any previously stored self-collision IPs (e.g. shared 192.168.137.1 WFD GO IPs!)
+        self.candidates.retain(|(sa, _, _, _)| {
+            !(sa.port() == local_fast_port
+                && local_own_ips.iter().any(|own| own == &sa.ip().to_string()))
+        });
         let mut add = |ip_str: &str, kind: DirectPathKind| {
+            if udp_port == local_fast_port && local_own_ips.iter().any(|own| own == ip_str) {
+                return;
+            }
             if let Ok(ip) = ip_str.parse::<Ipv4Addr>()
                 && !ip.is_unspecified()
             {
@@ -257,6 +275,7 @@ impl UdpPeerSession {
         if !fallback_host.is_empty() {
             add(fallback_host, DirectPathKind::UdpLanVo);
         }
+        self.recompute_best_path();
     }
 
     pub fn seal_datagram(&mut self, inner: &[u8], out: &mut Vec<u8>) -> bool {
@@ -286,6 +305,11 @@ impl UdpPeerSession {
 
     pub fn open_datagram(&mut self, packet: &[u8], sender_short: [u8; 4]) -> Option<Vec<u8>> {
         if packet.len() < 48 || &packet[0..4] != UDP_FAST_MAGIC {
+            return None;
+        }
+        // HARD SELF-LOOPBACK REJECTION: never accept a packet carrying our own machine hash or
+        // any sender hash other than the paired remote peer (prevents 192.168.137.1 WFD GO self-loop!).
+        if sender_short == self.tx_prefix || sender_short != self.expected_peer_short {
             return None;
         }
         let seq = u64::from_le_bytes(packet[24..32].try_into().ok()?);
@@ -329,7 +353,7 @@ impl UdpPeerSession {
             .filter_map(|&(sa, kind, rtt_opt, at_opt)| {
                 let rtt = rtt_opt?;
                 let at = at_opt?;
-                if at.elapsed().as_millis() > 4500 {
+                if at.elapsed().as_millis() > 2800 {
                     return None;
                 }
                 let bonus = match kind {
@@ -477,6 +501,18 @@ pub fn enumerate_local_candidate_ips(wfd_extra: &[String]) -> Vec<(String, Strin
                     let desc = pwstr_to_string(ad.Description);
                     let friendly = pwstr_to_string(ad.FriendlyName);
                     let combined = format!("{desc} {friendly}").to_ascii_lowercase();
+                    // Skip Hyper-V / WSL / VirtualBox / VMware / VPN local bridge adapters!
+                    if combined.contains("vethernet")
+                        || combined.contains("wsl")
+                        || combined.contains("hyper-v")
+                        || combined.contains("virtualbox")
+                        || combined.contains("vmware")
+                        || combined.contains("vpn")
+                        || combined.contains("mcafee")
+                    {
+                        cur = ad.Next;
+                        continue;
+                    }
                     let is_wfd = combined.contains("wi-fi direct")
                         || combined.contains("vwifi")
                         || combined.contains("hosted network")
@@ -494,16 +530,13 @@ pub fn enumerate_local_candidate_ips(wfd_extra: &[String]) -> Vec<(String, Strin
                             let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
                             if !ip.is_loopback() && !ip.is_unspecified() {
                                 let ip_s = ip.to_string();
-                                let tag = if is_wfd
-                                    || ip_s.starts_with("192.168.49.")
-                                    || ip_s.starts_with("192.168.137.")
-                                {
-                                    "wfd"
-                                } else if is_wired {
-                                    "wired"
-                                } else {
-                                    "udp_lan"
-                                };
+                                // Skip VirtualBox Host-Only `192.168.56.*` & unassociated WFD GO `192.168.137.1`
+                                // (genuine associated WFD peer endpoints are already injected via `wfd_extra`!).
+                                if ip_s.starts_with("192.168.56.") || is_wfd {
+                                    ua = u.Next;
+                                    continue;
+                                }
+                                let tag = if is_wired { "wired" } else { "udp_lan" };
                                 if !results.iter().any(|(x, _)| x == &ip_s) {
                                     results.push((ip_s, tag.into()));
                                 }
@@ -930,8 +963,8 @@ mod tests {
         let tok = crypto::b64_encode(&[9u8; 32]);
         let id_a = crypto::generate_machine_id();
         let id_b = crypto::generate_machine_id();
-        let mut sess_a = UdpPeerSession::from_token(&tok, &id_a).unwrap();
-        let mut sess_b = UdpPeerSession::from_token(&tok, &id_b).unwrap();
+        let mut sess_a = UdpPeerSession::from_token(&tok, &id_a, &id_b).unwrap();
+        let mut sess_b = UdpPeerSession::from_token(&tok, &id_b, &id_a).unwrap();
 
         let mut wire_scratch = Vec::new();
         let mut inner = Vec::new();
@@ -948,6 +981,8 @@ mod tests {
         assert!(sess_a.seal_datagram(&inner, &mut pkt));
 
         let sender_short: [u8; 4] = pkt[20..24].try_into().unwrap();
+        // Self-loopback (e.g. both Windows PCs holding 192.168.137.1 on WFD GO) MUST be rejected!
+        assert!(sess_a.open_datagram(&pkt, sender_short).is_none());
         let opened = sess_b.open_datagram(&pkt, sender_short).expect("valid AEAD UDP");
         match decode_fast_inner(&opened).unwrap() {
             DecodedFastPacket::Wire(WireMsg::MouseMove { seq, dx, dy }) => {

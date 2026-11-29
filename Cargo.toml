@@ -1,6 +1,6 @@
 [package]
 name = "winglide"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 description = "Control up to 3 Windows laptops from one keyboard, mouse & Control Panel named shared mic — with seamless folder drag-and-drop, BLE proximity & Wi-Fi Direct UDP fast-lane in pure Rust + GPUI."
 license = "MIT"

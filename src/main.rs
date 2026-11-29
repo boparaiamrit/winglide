@@ -548,6 +548,19 @@ fn main() {
         run_cli_diagnostics(ipc_port);
         return;
     }
+    if args.iter().any(|a| a == "--reload") {
+        use std::io::{Read, Write};
+        if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
+            let _ = c.write_all(b"reload-all\n");
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            println!("{resp}");
+        } else {
+            config::spawn_self_restart(true);
+            println!("Started WinGlide.");
+        }
+        return;
+    }
     if let Some(mode_arg) = args.iter().find_map(|a| a.strip_prefix("--pull-mic=")) {
         use std::io::{Read, Write};
         if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
@@ -561,14 +574,31 @@ fn main() {
         return;
     }
 
-    // Single-instance local lock (brings existing WinGlide window forward on second launch)
-    let instance_listener = match std::net::TcpListener::bind(("127.0.0.1", ipc_port)) {
-        Ok(listener) => listener,
-        Err(_) => {
-            if !args.iter().any(|a| a == "--background") {
-                let _ = std::net::TcpStream::connect(("127.0.0.1", ipc_port));
+    // Single-instance local lock (with 3s port-release retry when `--restarting`!)
+    let restarting = args.iter().any(|a| a == "--restarting");
+    let instance_listener = {
+        let max_tries = if restarting { 25 } else { 1 };
+        let mut bound = None;
+        for attempt in 0..max_tries {
+            match std::net::TcpListener::bind(("127.0.0.1", ipc_port)) {
+                Ok(l) => {
+                    bound = Some(l);
+                    break;
+                }
+                Err(_) if attempt + 1 < max_tries => {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err(_) => break,
             }
-            return;
+        }
+        match bound {
+            Some(l) => l,
+            None => {
+                if !args.iter().any(|a| a == "--background") {
+                    let _ = std::net::TcpStream::connect(("127.0.0.1", ipc_port));
+                }
+                return;
+            }
         }
     };
 
@@ -657,6 +687,15 @@ fn main() {
                 if trimmed == "diag" {
                     let body = format_live_diag(&snap_ipc);
                     let _ = conn.write_all(body.as_bytes());
+                } else if trimmed == "reload" {
+                    let _ = conn.write_all(b"ok: reloading this laptop\n");
+                    let _ = cmd_ipc.send(MeshCommand::RestartSelf);
+                } else if trimmed == "reload-all" {
+                    let _ = conn.write_all(b"ok: reloading all connected laptops\n");
+                    let _ = cmd_ipc.send(MeshCommand::ReloadAll);
+                } else if trimmed == "push-update" {
+                    let _ = cmd_ipc.send(MeshCommand::PushUpdateToPeer(String::new()));
+                    let _ = conn.write_all(b"ok: syncing binary to peer\n");
                 } else if let Some(mode_s) = trimmed.strip_prefix("pull-mic ") {
                     let mode = config::MicShareMode::from_str_lossy(mode_s.trim());
                     let _ = cmd_ipc.send(MeshCommand::RequestRemoteMic {
@@ -891,6 +930,7 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             total_bytes: 18_450_000,
             is_folder: true,
             sent_by_me: false,
+            is_app_update: false,
             primary_path: std::path::PathBuf::from(r"C:\Users\Demo\Desktop\Q4-Design-Bundle"),
         });
     s.mic_tx_active = true;

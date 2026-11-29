@@ -251,7 +251,7 @@ pub struct AppConfig {
     pub beam_dest: BeamDest,
     #[serde(default = "default_true")]
     pub edge_folder_drag: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub sync_clipboard_files: bool,
     #[serde(default = "default_true")]
     pub auto_direct_link: bool,
@@ -293,7 +293,7 @@ impl Default for AppConfig {
             auto_default_remote_mic: true,
             beam_dest: BeamDest::Desktop,
             edge_folder_drag: true,
-            sync_clipboard_files: true,
+            sync_clipboard_files: false,
             auto_direct_link: true,
             ble_discovery: true,
             theme: "system".into(),
@@ -659,4 +659,25 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn set_autostart(_enable: bool) -> Result<(), String> {
     Ok(())
+}
+
+/// Spawn a fresh instance of `winglide.exe --restarting` so the caller can exit cleanly and reload.
+pub fn spawn_self_restart(background_only: bool) {
+    if let Ok(exe) = std::env::current_exe() {
+        // Clean up any previous `.old.exe` left from an earlier binary hot-update
+        let old = exe.with_extension("old.exe");
+        let _ = fs::remove_file(old);
+
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--restarting");
+        if background_only {
+            cmd.arg("--background");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let _ = cmd.spawn();
+    }
 }

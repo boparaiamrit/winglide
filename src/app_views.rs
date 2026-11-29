@@ -1,8 +1,8 @@
-//! Main GPUI Kit window frame and all four WinGlide pages:
-//! 1. Overview (Live Ownership Hero + 3-Laptop Visual Desk Arrangement + Paired Laptops)
-//! 2. Pair a Laptop (6-Digit Code Host + Auto-Discovered LAN Laptops + 3-Laptop Mesh Check)
-//! 3. Crossing & Input (Edge Resistance, Trigger Key, Drag/Fullscreen Guards, Clipboard, Glow)
-//! 4. Network & System (Identity, Port, Startup, Theme, Windows Firewall Helper, Live Log)
+//! Clean, simplified GPUI Kit interface for WinGlide:
+//! 1. Overview (Desk Map + Simple Shared Mic Switcher & Live Voice Bar + Drag & Drop Box + Connected Laptops)
+//! 2. Pair Laptop (Simple 6-Digit Code + Nearby Laptops)
+//! 3. Mouse & Mic (Pointer Speed, Edge Feel, Shared Microphone & Shortcuts in Plain English)
+//! 4. System & Logs (1-Click Reload, Sync App to Other Laptop, Startup, Theme & Live Logs)
 
 use crate::audio_bridge::{open_sound_control_panel_recording, provision_named_control_panel_mic};
 use crate::config::{
@@ -12,9 +12,12 @@ use crate::config::{
 use crate::direct_radio::BleNearbySighting;
 use crate::edge::Side;
 use crate::file_beam::{format_bytes, spawn_pick_folder_dialog};
-use crate::mesh::MeshCommand;
+use crate::mesh::{MeshCommand, MeshSnapshot};
 use crate::ui::*;
-use crate::{AppState, Page, app, close_main_window, go, go_back, go_forward, notify, send_cmd, set_theme, update_cfg};
+use crate::{
+    AppState, Page, app, close_main_window, go, go_back, go_forward, notify, send_cmd, set_theme,
+    update_cfg,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -166,7 +169,6 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
         bar = bar.child(m);
     }
 
-    // Center live status pill inside non-clickable drag spacer
     bar = bar.child(
         div()
             .id("tb-drag")
@@ -178,16 +180,16 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
             .gap(px(8.))
             .window_control_area(WindowControlArea::Drag)
             .when_some(driving_name, |d, n| {
-                d.child(pill(&pp, Tone::Accent, format!("Controlling {n}"), true))
+                d.child(pill(&pp, Tone::Accent, format!("On {n}"), true))
             })
             .when_some(driven_name, |d, n| {
                 d.child(pill(&pp, Tone::Info, format!("Controlled by {n}"), true))
             })
             .when(st.snap.mic_tx_active, |d| {
-                d.child(pill(&pp, Tone::Ok, "Mic Sharing · 24 kHz", true))
+                d.child(pill(&pp, Tone::Ok, "Sending Mic", true))
             })
             .when(st.snap.mic_rx_active, |d| {
-                d.child(pill(&pp, Tone::Info, "Remote Mic Live", true))
+                d.child(pill(&pp, Tone::Info, "Using Remote Mic", true))
             })
             .when_some(st.snap.active_beam.as_ref(), |d, bm| {
                 let pct = if bm.total_bytes > 0 {
@@ -200,7 +202,7 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
                     Tone::Accent,
                     format!(
                         "{} {} · {}%",
-                        if bm.sending { "Beaming" } else { "Receiving" },
+                        if bm.sending { "Sending" } else { "Receiving" },
                         bm.title,
                         pct.min(100)
                     ),
@@ -249,49 +251,47 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
 
     let entries: Vec<(String, Option<String>, bool, ActionFn)> = match key {
         "file" => vec![
-            item("Pair a Windows Laptop…", Some("Ctrl+P"), false, Rc::new(|_, cx| go(cx, Page::Pair))),
-            item("Bring Input Home", Some("Right Ctrl ×2"), false, Rc::new(|_, cx| send_cmd(cx, MeshCommand::BringInputHome))),
+            item("Reload Both Laptops", None, false, Rc::new(|_, cx| send_cmd(cx, MeshCommand::ReloadAll))),
+            item("Reload This App", None, false, Rc::new(|_, cx| send_cmd(cx, MeshCommand::RestartSelf))),
+            item("Pair a Laptop…", Some("Ctrl+P"), false, Rc::new(|_, cx| go(cx, Page::Pair))),
+            item("Bring Cursor Home", Some("Right Ctrl ×2"), false, Rc::new(|_, cx| send_cmd(cx, MeshCommand::BringInputHome))),
             item(
-                if paused { "Resume Edge Crossing" } else { "Pause Edge Crossing" },
+                if paused { "Resume Screen Crossing" } else { "Pause Screen Crossing" },
                 None,
                 paused,
                 Rc::new(move |_, cx| send_cmd(cx, MeshCommand::SetPaused(!paused))),
             ),
-            item("Open Settings Folder", None, false, Rc::new(|_, _| config::open_folder(&config::data_dir()))),
-            item("Close Window to Tray", None, false, Rc::new(|win, _| win.remove_window())),
+            item("Open Data Folder", None, false, Rc::new(|_, _| config::open_folder(&config::data_dir()))),
+            item("Hide to System Tray", None, false, Rc::new(|win, _| win.remove_window())),
             item("Quit WinGlide", Some("Ctrl+Q"), false, Rc::new(|_, cx| cx.quit())),
         ],
         "view" => vec![
-            item("Overview & 3-Laptop Desk", Some("Ctrl+1"), false, Rc::new(|_, cx| go(cx, Page::Overview))),
-            item("Pair a Laptop", Some("Ctrl+2"), false, Rc::new(|_, cx| go(cx, Page::Pair))),
-            item("Crossing & Input", Some("Ctrl+3"), false, Rc::new(|_, cx| go(cx, Page::Crossing))),
-            item("Network & System", Some("Ctrl+4"), false, Rc::new(|_, cx| go(cx, Page::System))),
-            item("Theme: Match Windows", None, theme == "system", Rc::new(|_, cx| set_theme(cx, "system".into()))),
+            item("Overview", Some("Ctrl+1"), false, Rc::new(|_, cx| go(cx, Page::Overview))),
+            item("Pair Laptop", Some("Ctrl+2"), false, Rc::new(|_, cx| go(cx, Page::Pair))),
+            item("Mouse & Mic", Some("Ctrl+3"), false, Rc::new(|_, cx| go(cx, Page::Crossing))),
+            item("System & Logs", Some("Ctrl+4"), false, Rc::new(|_, cx| go(cx, Page::System))),
+            item("Theme: System", None, theme == "system", Rc::new(|_, cx| set_theme(cx, "system".into()))),
             item("Theme: Dark", None, theme == "dark", Rc::new(|_, cx| set_theme(cx, "dark".into()))),
             item("Theme: Light", None, theme == "light", Rc::new(|_, cx| set_theme(cx, "light".into()))),
         ],
         _ => vec![
             item(
-                concat!("About WinGlide v", env!("CARGO_PKG_VERSION")),
+                concat!("WinGlide v", env!("CARGO_PKG_VERSION")),
                 None,
                 false,
                 Rc::new(|_, cx| {
                     notify(
                         cx,
                         Tone::Info,
-                        concat!(
-                            "WinGlide v",
-                            env!("CARGO_PKG_VERSION"),
-                            " · Pure Rust + GPUI Continuity KVM (BLE + Wi-Fi Direct + AC_VO UDP)"
-                        ),
+                        concat!("WinGlide v", env!("CARGO_PKG_VERSION"), " · Seamless Windows Multi-Laptop Control"),
                     )
                 }),
             ),
             item(
-                "Emergency Rescue: Ctrl+Alt+Home",
+                "Emergency Cursor Rescue: Ctrl+Alt+Home",
                 None,
                 false,
-                Rc::new(|_, cx| notify(cx, Tone::Neutral, "Press Ctrl+Alt+Home anytime to force input back to this PC")),
+                Rc::new(|_, cx| notify(cx, Tone::Neutral, "Press Ctrl+Alt+Home anytime to bring your cursor back here")),
             ),
         ],
     };
@@ -299,7 +299,7 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
     div()
         .occlude()
         .mt(px(34.))
-        .min_w(px(250.))
+        .min_w(px(240.))
         .p(px(4.))
         .rounded(px(8.))
         .bg(p.surface2)
@@ -395,11 +395,11 @@ fn icon_rail(p: &Pal, cx: &App) -> Div {
         p.text3
     };
     let status_line = if paused {
-        "Crossing paused".to_string()
+        "Paused".to_string()
     } else if connected_count > 0 {
-        format!("{connected_count} laptop{} online", if connected_count == 1 { "" } else { "s" })
+        format!("{connected_count} laptop{} connected", if connected_count == 1 { "" } else { "s" })
     } else {
-        "Waiting for peers".to_string()
+        "No laptop connected".to_string()
     };
 
     div()
@@ -414,10 +414,10 @@ fn icon_rail(p: &Pal, cx: &App) -> Div {
         .bg(p.rail)
         .border_r_1()
         .border_color(p.rail_line)
-        .child(item("overview", "house", "Overview & Desk", Page::Overview, false))
-        .child(item("pair", "plus", "Pair a Laptop", Page::Pair, nearby_pairable))
-        .child(item("crossing", "sliders-horizontal", "Crossing & Input", Page::Crossing, false))
-        .child(item("system", "shield-check", "Network & System", Page::System, false))
+        .child(item("overview", "house", "Overview", Page::Overview, false))
+        .child(item("pair", "plus", "Pair Laptop", Page::Pair, nearby_pairable))
+        .child(item("crossing", "sliders-horizontal", "Mouse & Mic", Page::Crossing, false))
+        .child(item("system", "shield-check", "System & Logs", Page::System, false))
         .child(div().flex_1())
         .child(
             div()
@@ -449,21 +449,12 @@ fn icon_rail(p: &Pal, cx: &App) -> Div {
                         .font_family(MONO)
                         .text_size(px(11.5))
                         .text_color(p.text3)
-                        .child(format!("{}:{}", st.snap.lan_ip, st.snap.bound_port)),
-                )
-                .when(st.snap.ble_radio_active || st.snap.wfd_radio_active, |d| {
-                    d.child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.accent_text)
-                            .child(match (st.snap.ble_radio_active, st.snap.wfd_radio_active) {
-                                (true, true) => "BLE + Wi-Fi Direct P2P",
-                                (false, true) => "Wi-Fi Direct P2P Ready",
-                                _ => "BLE Proximity Active",
-                            }),
-                    )
-                }),
+                        .child(format!(
+                            "v{} · {}",
+                            env!("CARGO_PKG_VERSION"),
+                            st.snap.lan_ip
+                        )),
+                ),
         )
 }
 
@@ -499,19 +490,19 @@ fn main_panel(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(
                     div()
                         .w_full()
-                        .px(px(30.))
-                        .pt(px(24.))
-                        .pb(px(40.))
+                        .px(px(28.))
+                        .pt(px(22.))
+                        .pb(px(36.))
                         .flex()
                         .flex_col()
                         .items_start()
                         .child(
                             div()
                                 .w_full()
-                                .max_w(px(980.))
+                                .max_w(px(960.))
                                 .flex()
                                 .flex_col()
-                                .gap(px(22.))
+                                .gap(px(18.))
                                 .child(body),
                         ),
                 ),
@@ -520,7 +511,260 @@ fn main_panel(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
 }
 
 // =========================================================================
-// Page 1: Overview & Interactive 3-Laptop Desk Arrangement
+// Shared Clean Microphone Card (Plain English + Smooth Full-Width Meter Bar)
+// =========================================================================
+
+fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
+    let peer_entry = snap
+        .config
+        .peers
+        .iter()
+        .find(|pr| {
+            snap.peer_status
+                .get(&pr.id)
+                .is_some_and(|s| s.connected_out || s.connected_in)
+        })
+        .or_else(|| snap.config.peers.first());
+
+    let peer_name = peer_entry
+        .map(|pr| pr.display_name().to_string())
+        .unwrap_or_else(|| "Other Laptop".into());
+    let peer_id = peer_entry.map(|pr| pr.id.clone()).unwrap_or_default();
+    let short_peer: String = peer_name.chars().take(16).collect();
+
+    let remote_sending = peer_entry
+        .and_then(|pr| snap.peer_diags.get(&pr.id))
+        .is_some_and(|d| d.mic_share_mode != "off" || d.mic_tx_active)
+        || snap.mic_rx_active;
+
+    let current_choice = if snap.config.mic_share_mode != MicShareMode::Off {
+        "send_mine"
+    } else if remote_sending {
+        "use_remote"
+    } else {
+        "off"
+    };
+
+    let level_pct = if snap.mic_tx_active {
+        snap.mic_tx_level.min(100)
+    } else if snap.mic_rx_active {
+        snap.mic_rx_level.min(100)
+    } else {
+        0
+    };
+
+    let status_line = match current_choice {
+        "send_mine" => {
+            if snap.mic_tx_active {
+                format!(
+                    "Sending '{}' -> {peer_name}",
+                    if snap.mic_tx_device.is_empty() {
+                        "This Laptop's Mic"
+                    } else {
+                        &snap.mic_tx_device
+                    }
+                )
+            } else {
+                format!("Ready to send this laptop's mic -> {peer_name}")
+            }
+        }
+        "use_remote" => {
+            if snap.mic_rx_active {
+                format!("Receiving {peer_name}'s mic into Windows Sound")
+            } else if snap.audio_inventory.virtual_mic_capture_id.is_none() {
+                "Click 'Install Virtual Mic' once so Windows Sound can use the shared mic".into()
+            } else {
+                format!("Connected to {peer_name}'s mic — speak into {peer_name} to test")
+            }
+        }
+        _ => "Off — each laptop is using its own microphone".into(),
+    };
+
+    let send_label = format!("Send My Mic -> {short_peer}");
+    let recv_label = format!("Use {short_peer}'s Mic");
+    let pid_seg = peer_id.clone();
+    let pnm_seg = peer_name.clone();
+    let has_vmic = snap.audio_inventory.virtual_mic_capture_id.is_some();
+    let vmic_is_def = snap.audio_inventory.virtual_mic_is_default;
+    let vmic_id = snap.audio_inventory.virtual_mic_capture_id.clone();
+    let peer_nm_setup = peer_name.clone();
+
+    cardbox(p)
+        .p(px(18.))
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(h2(p, "Shared Microphone"))
+                                .when(has_vmic && vmic_is_def, |d| {
+                                    d.child(pill(p, Tone::Ok, "Selected in Windows", true))
+                                }),
+                        )
+                        .child(muted(p, &status_line)),
+                )
+                .child(seg(
+                    &format!("{id_prefix}-mic-dir"),
+                    p,
+                    &[
+                        ("off", "Off"),
+                        ("send_mine", &send_label),
+                        ("use_remote", &recv_label),
+                    ],
+                    current_choice,
+                    Rc::new(move |val, cx| match val.as_str() {
+                        "send_mine" => {
+                            if !pid_seg.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::RequestRemoteMic {
+                                        peer_id: pid_seg.clone(),
+                                        mode: MicShareMode::Off,
+                                    },
+                                );
+                            }
+                            update_cfg(cx, |c| c.mic_share_mode = MicShareMode::AlwaysStream);
+                            notify(cx, Tone::Ok, format!("Sending this laptop's mic to {pnm_seg}"));
+                        }
+                        "use_remote" => {
+                            update_cfg(cx, |c| {
+                                c.mic_share_mode = MicShareMode::Off;
+                                c.allow_remote_mic = true;
+                            });
+                            if !pid_seg.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::RequestRemoteMic {
+                                        peer_id: pid_seg.clone(),
+                                        mode: MicShareMode::AlwaysStream,
+                                    },
+                                );
+                                notify(cx, Tone::Ok, format!("Using {pnm_seg}'s mic on this laptop"));
+                            }
+                        }
+                        _ => {
+                            update_cfg(cx, |c| c.mic_share_mode = MicShareMode::Off);
+                            if !pid_seg.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::RequestRemoteMic {
+                                        peer_id: pid_seg.clone(),
+                                        mode: MicShareMode::Off,
+                                    },
+                                );
+                            }
+                            notify(cx, Tone::Neutral, "Microphone sharing turned off");
+                        }
+                    }),
+                )),
+        )
+        .child(
+            // Smooth full-width live microphone bar + compact helper button ONLY when needed
+            div()
+                .p(px(10.))
+                .rounded(px(9.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(icon(
+                    "mic",
+                    15.,
+                    if level_pct > 2 { p.green } else { p.text3 },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(10.))
+                        .rounded_full()
+                        .bg(p.code)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((level_pct as f32 / 100.0).clamp(0.0, 1.0)))
+                                .rounded_full()
+                                .bg(if level_pct > 75 { p.accent } else { p.green }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(42.))
+                        .font_family(MONO)
+                        .text_size(px(11.5))
+                        .text_color(p.text2)
+                        .child(format!("{level_pct}%")),
+                )
+                .when(!has_vmic, |d| {
+                    let pnm = peer_nm_setup.clone();
+                    d.child(
+                        button(
+                            sid(format!("{id_prefix}-install-vmic")),
+                            p,
+                            Kind::Secondary,
+                            true,
+                            None,
+                            Some("Install Virtual Mic"),
+                        )
+                        .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
+                            Ok(lbl) => {
+                                send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                                notify(cx, Tone::Ok, format!("Installing '{lbl}'…"));
+                            }
+                            Err(e) => notify(cx, Tone::Err, e),
+                        }),
+                    )
+                })
+                .when_some(vmic_id.filter(|_| !vmic_is_def), |d, ep_id| {
+                    d.child(
+                        button(
+                            sid(format!("{id_prefix}-sel-vmic")),
+                            p,
+                            Kind::Secondary,
+                            true,
+                            Some("check"),
+                            Some("Select in Windows"),
+                        )
+                        .on_click(move |_, _, cx| {
+                            send_cmd(cx, MeshCommand::SetWindowsDefaultMic(ep_id.clone()));
+                            notify(cx, Tone::Ok, "Selected shared mic in Windows Sound");
+                        }),
+                    )
+                })
+                .child(
+                    button(
+                        sid(format!("{id_prefix}-open-cpl")),
+                        p,
+                        Kind::Ghost,
+                        true,
+                        Some("external-link"),
+                        Some("Sound Panel"),
+                    )
+                    .on_click(|_, _, _| open_sound_control_panel_recording()),
+                ),
+        )
+}
+
+// =========================================================================
+// Page 1: Overview (Simple, Scannable, Zero Clutter)
 // =========================================================================
 
 fn overview_page(p: &Pal, cx: &App) -> AnyElement {
@@ -531,8 +775,8 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
     let (hero_tone, hero_title, hero_sub) = if paused {
         (
             Tone::Warn,
-            "Edge crossing is paused".to_string(),
-            "Your mouse and keyboard stay locked to this Windows laptop until you resume.".to_string(),
+            "Screen crossing is paused".to_string(),
+            "Click Resume to move your mouse across laptops again.".to_string(),
         )
     } else if let Some(pid) = &snap.driving_peer {
         let name = cfg
@@ -540,18 +784,12 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
             .iter()
             .find(|x| &x.id == pid)
             .map(|x| x.display_name().to_string())
-            .unwrap_or_else(|| "Remote Laptop".into());
-        let rtt = snap
-            .peer_status
-            .get(pid)
-            .and_then(|s| s.rtt_ms)
-            .map(|m| format!(" · {m:.1} ms RTT"))
-            .unwrap_or_default();
+            .unwrap_or_else(|| "Other Laptop".into());
         (
             Tone::Accent,
-            format!("Controlling {name}{rtt}"),
+            format!("Controlling {name}"),
             format!(
-                "Glide back across the return edge or double-tap {} to return input here.",
+                "Move back across the edge or double-tap {} to return here.",
                 trigger_vk_label(cfg.trigger_vk)
             ),
         )
@@ -561,17 +799,17 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
             .iter()
             .find(|x| &x.id == pid)
             .map(|x| x.display_name().to_string())
-            .unwrap_or_else(|| "Remote Laptop".into());
+            .unwrap_or_else(|| "Other Laptop".into());
         (
             Tone::Info,
-            format!("{name}'s keyboard & mouse are on this screen"),
-            "Move the pointer to an edge to pass control onward, or click Take Back Local Control.".into(),
+            format!("Controlled by {name}"),
+            "Move this laptop's own mouse anytime to take back local control immediately.".into(),
         )
     } else {
         (
             Tone::Ok,
-            format!("Input is on {} (this laptop)", cfg.machine_name),
-            "Push your pointer past an assigned screen edge to glide onto Laptop 2 or Laptop 3.".into(),
+            format!("Cursor is on {} (this laptop)", cfg.machine_name),
+            "Move your mouse past an assigned screen edge — or drag any folder across the edge.".into(),
         )
     };
 
@@ -588,11 +826,11 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .child(h1(p, "Three-Laptop Workspace"))
+                .gap(px(2.))
+                .child(h1(p, "My Desk"))
                 .child(sub(
                     p,
-                    "Control up to three Windows laptops seamlessly from one keyboard and mouse.",
+                    "Move your mouse, keyboard, microphone, and folders seamlessly across laptops.",
                 )),
         )
         .child(
@@ -603,24 +841,52 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
                 .gap(px(8.))
                 .when(can_bring_home, |d| {
                     d.child(
-                        button("btn-home", p, Kind::Secondary, false, Some("corner-down-left"), Some("Bring Input Home"))
-                            .on_click(|_, _, cx| send_cmd(cx, MeshCommand::BringInputHome)),
+                        button(
+                            "btn-home",
+                            p,
+                            Kind::Secondary,
+                            true,
+                            Some("corner-down-left"),
+                            Some("Bring Home"),
+                        )
+                        .on_click(|_, _, cx| send_cmd(cx, MeshCommand::BringInputHome)),
                     )
                 })
+                .child(
+                    button(
+                        "btn-reload-top",
+                        p,
+                        Kind::Secondary,
+                        true,
+                        Some("refresh-cw"),
+                        Some("Reload"),
+                    )
+                    .on_click(|_, _, cx| {
+                        notify(cx, Tone::Info, "Reloading WinGlide…");
+                        send_cmd(cx, MeshCommand::ReloadAll);
+                    }),
+                )
                 .child(
                     button(
                         "btn-pause",
                         p,
                         Kind::Secondary,
-                        false,
+                        true,
                         Some(if paused { "play" } else { "pause" }),
-                        Some(if paused { "Resume" } else { "Pause Crossing" }),
+                        Some(if paused { "Resume" } else { "Pause" }),
                     )
                     .on_click(move |_, _, cx| send_cmd(cx, MeshCommand::SetPaused(!paused))),
                 )
                 .child(
-                    button("btn-pair-top", p, Kind::Primary, false, Some("plus"), Some("Pair a Laptop"))
-                        .on_click(|_, _, cx| go(cx, Page::Pair)),
+                    button(
+                        "btn-pair-top",
+                        p,
+                        Kind::Primary,
+                        true,
+                        Some("plus"),
+                        Some("Pair Laptop"),
+                    )
+                    .on_click(|_, _, cx| go(cx, Page::Pair)),
                 ),
         );
 
@@ -633,22 +899,24 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
     );
 
     let desk_map = crate::canvas::spatial_layout_card(p, &snap, cx);
+    let mic_quick = shared_mic_card(p, &snap, "ov");
     let drop_hub = folder_drop_hub_card(p, &snap);
     let peers_section = paired_laptops_section(p, &snap);
 
     div()
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(18.))
         .child(header)
         .child(status_banner)
         .child(desk_map)
+        .child(mic_quick)
         .child(drop_hub)
         .child(peers_section)
         .into_any_element()
 }
 
-fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
+fn folder_drop_hub_card(p: &Pal, snap: &MeshSnapshot) -> Div {
     let pp = *p;
     let default_peer_name = snap
         .config
@@ -661,7 +929,7 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
         })
         .or_else(|| snap.config.peers.first())
         .map(|pr| pr.display_name().to_string())
-        .unwrap_or_else(|| "paired laptop".into());
+        .unwrap_or_else(|| "other laptop".into());
     let default_peer_id = snap
         .config
         .peers
@@ -676,19 +944,18 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
         .unwrap_or_default();
     let pid_drop = default_peer_id.clone();
     let pname_drop = default_peer_name.clone();
-    let pid_pick = default_peer_id.clone();
-    let edge_drag_on = snap.config.edge_folder_drag;
+    let pid_pick = default_peer_id;
     let cur_dest = snap.config.beam_dest.as_str();
 
     let drop_zone = div()
         .id("folder-drop-zone")
         .mx(px(18.))
-        .mt(px(14.))
-        .mb(px(10.))
-        .p(px(16.))
+        .mt(px(12.))
+        .mb(px(12.))
+        .p(px(14.))
         .rounded(px(10.))
         .bg(p.code)
-        .border_2()
+        .border_1()
         .border_color(p.line2)
         .flex()
         .flex_row()
@@ -696,9 +963,7 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
         .items_center()
         .justify_between()
         .gap(px(12.))
-        .drag_over::<ExternalPaths>(move |s, _, _, _| {
-            s.border_color(pp.accent).bg(pp.accent_soft)
-        })
+        .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(pp.accent).bg(pp.accent_soft))
         .on_drop(move |paths: &ExternalPaths, _win, cx| {
             let list = paths.paths().to_vec();
             if !list.is_empty() {
@@ -710,11 +975,7 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                         is_clipboard: false,
                     },
                 );
-                notify(
-                    cx,
-                    Tone::Ok,
-                    format!("Beaming dropped folder/files to {pname_drop}…"),
-                );
+                notify(cx, Tone::Ok, format!("Sending to {pname_drop}…"));
             }
         })
         .child(
@@ -725,31 +986,29 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                 .gap(px(12.))
                 .child(
                     div()
-                        .size(px(38.))
-                        .rounded(px(9.))
+                        .size(px(34.))
+                        .rounded(px(8.))
                         .bg(p.accent_soft)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon("folder-up", 18., p.accent_text)),
+                        .child(icon("folder-up", 17., p.accent_text)),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(1.))
                         .child(
                             div()
-                                .text_size(px(14.))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text)
-                                .child(format!(
-                                    "Drop any Folder or Files here — or drag straight to a screen edge (-> {default_peer_name})"
-                                )),
+                                .child(format!("Drop files or folders here -> {default_peer_name}")),
                         )
                         .child(muted(
                             p,
-                            "Zero third-party tools: streams nested folders encrypted, saves to Desktop/Downloads, arms Ctrl+V & triggers a Windows notification",
+                            "Or simply drag any folder from Desktop / Explorer straight across your screen edge",
                         )),
                 ),
         )
@@ -758,9 +1017,9 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                 "btn-pick-folder-hub",
                 p,
                 Kind::Secondary,
-                false,
+                true,
                 Some("folder"),
-                Some("Send Folder…"),
+                Some("Choose Folder…"),
             )
             .on_click(move |_, _, cx| {
                 let cmd_tx = cx.global::<crate::MeshGlobal>().0.cmd_tx.clone();
@@ -789,7 +1048,7 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
             };
             div()
                 .px(px(18.))
-                .py(px(9.))
+                .py(px(8.))
                 .border_t_1()
                 .border_color(pp.line)
                 .flex()
@@ -805,7 +1064,7 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                         .gap(px(8.))
                         .child(icon(
                             if item.is_folder { "folder" } else { "file" },
-                            15.,
+                            14.,
                             pp.accent_text,
                         ))
                         .child(
@@ -820,24 +1079,16 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                             dir_badge,
                             !item.sent_by_me,
                         ))
-                        .child(chip(
-                            &pp,
-                            format!(
-                                "{} file{} · {}",
-                                item.file_count,
-                                if item.file_count == 1 { "" } else { "s" },
-                                format_bytes(item.total_bytes)
-                            ),
-                        )),
+                        .child(chip(&pp, format_bytes(item.total_bytes))),
                 )
                 .child(
                     button(
                         sid(format!("btn-open-rx-{i}")),
                         &pp,
-                        Kind::Secondary,
+                        Kind::Ghost,
                         true,
                         Some("external-link"),
-                        Some("Open in Explorer"),
+                        Some("Show"),
                     )
                     .on_click(move |_, _, _| reveal_in_explorer(&path_open)),
                 )
@@ -849,54 +1100,24 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
         .child(
             div()
                 .px(px(18.))
-                .pt(px(15.))
+                .pt(px(14.))
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(h2(p, "Seamless Folder & File Drop (Desktop-to-Desktop)"))
-                        .child(muted(
-                            p,
-                            "Drag folders to a screen edge, drop onto any laptop tile/card, or Ctrl+C -> glide -> Ctrl+V",
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(seg(
-                            "beam-dest-seg",
-                            p,
-                            &[("desktop", "Save to Desktop"), ("downloads", "Downloads\\WinGlide")],
-                            cur_dest,
-                            Rc::new(|v, cx| {
-                                let d = BeamDest::from_str_lossy(&v);
-                                update_cfg(cx, move |c| c.beam_dest = d);
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(muted(p, "Edge Portal"))
-                                .child(switch("sw-edge-drop", p, edge_drag_on).on_click(
-                                    move |_, _, cx| {
-                                        update_cfg(cx, move |c| c.edge_folder_drag = !edge_drag_on);
-                                    },
-                                )),
-                        ),
-                ),
+                .child(h2(p, "Send Folders & Files"))
+                .child(seg(
+                    "beam-dest-seg",
+                    p,
+                    &[("desktop", "Save to Desktop"), ("downloads", "Downloads")],
+                    cur_dest,
+                    Rc::new(|v, cx| {
+                        let d = BeamDest::from_str_lossy(&v);
+                        update_cfg(cx, move |c| c.beam_dest = d);
+                    }),
+                )),
         )
         .child(drop_zone)
         .when_some(snap.active_beam.as_ref(), |d, bm| {
@@ -922,14 +1143,9 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                             .justify_between()
                             .text_size(px(12.5))
                             .child(format!(
-                                "{} '{}' ({} files)",
-                                if bm.sending {
-                                    format!("Beaming to {}", bm.peer_name)
-                                } else {
-                                    format!("Receiving from {}", bm.peer_name)
-                                },
-                                bm.title,
-                                bm.file_count
+                                "{} '{}'",
+                                if bm.sending { "Sending" } else { "Receiving" },
+                                bm.title
                             ))
                             .child(format!(
                                 "{} / {}",
@@ -957,21 +1173,28 @@ fn folder_drop_hub_card(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
         .children(recent_rows)
 }
 
-fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
+fn paired_laptops_section(p: &Pal, snap: &MeshSnapshot) -> Div {
     let pp = *p;
     if snap.config.peers.is_empty() {
         return cardbox(p)
-            .p(px(24.))
+            .p(px(22.))
             .gap(px(10.))
             .items_start()
             .child(h2(p, "No Paired Laptops Yet"))
             .child(sub(
                 p,
-                "Install or copy winglide.exe onto your second and third Windows laptops, open Pair a Laptop, and enter the 6-digit code once.",
+                "Open WinGlide on your other Windows laptop, click Pair Laptop, and enter the 6-digit code once.",
             ))
             .child(
-                button("empty-pair-btn", p, Kind::Primary, false, Some("plus"), Some("Pair First Laptop"))
-                    .on_click(|_, _, cx| go(cx, Page::Pair)),
+                button(
+                    "empty-pair-btn",
+                    p,
+                    Kind::Primary,
+                    true,
+                    Some("plus"),
+                    Some("Pair First Laptop"),
+                )
+                .on_click(|_, _, cx| go(cx, Page::Pair)),
             );
     }
 
@@ -984,17 +1207,11 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
             let pid = peer.id.clone();
             let pid_side = peer.id.clone();
             let pid_mon = peer.id.clone();
-            let pid_send = peer.id.clone();
-            let pid_allow = peer.id.clone();
             let pid_rm = peer.id.clone();
-            let pid_jump = peer.id.clone();
+            let pid_sync = peer.id.clone();
+            let pname_sync = peer.display_name().to_string();
             let pid_beam_drop = peer.id.clone();
             let pname_beam_drop = peer.display_name().to_string();
-            let pid_beam_btn = peer.id.clone();
-            let pid_mic_pull = peer.id.clone();
-            let pname_mic_pull = peer.display_name().to_string();
-            let send_on = peer.send_enabled;
-            let allow_on = peer.allow_drive;
             let cur_side = peer.side.map(|s| s.as_str()).unwrap_or("off");
             let cur_mon_val = peer
                 .source_monitor
@@ -1014,9 +1231,7 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
 
             cardbox(&pp)
                 .id(sid(format!("peer-card-{pid}")))
-                .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                    s.border_color(pp.accent).bg(pp.accent_soft)
-                })
+                .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(pp.accent).bg(pp.accent_soft))
                 .on_drop(move |paths: &ExternalPaths, _win, cx| {
                     let list = paths.paths().to_vec();
                     if !list.is_empty() {
@@ -1028,17 +1243,13 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                 is_clipboard: false,
                             },
                         );
-                        notify(
-                            cx,
-                            Tone::Ok,
-                            format!("Beaming dropped folder/files to {pname_beam_drop}…"),
-                        );
+                        notify(cx, Tone::Ok, format!("Sending to {pname_beam_drop}…"));
                     }
                 })
                 .child(
                     div()
                         .px(px(18.))
-                        .py(px(14.))
+                        .py(px(13.))
                         .border_b_1()
                         .border_color(pp.line)
                         .flex()
@@ -1046,7 +1257,7 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.))
+                        .gap(px(10.))
                         .child(
                             div()
                                 .flex()
@@ -1055,8 +1266,8 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                 .gap(px(10.))
                                 .child(
                                     div()
-                                        .size(px(34.))
-                                        .rounded(px(9.))
+                                        .size(px(32.))
+                                        .rounded(px(8.))
                                         .bg(pp.accent_soft)
                                         .flex()
                                         .items_center()
@@ -1076,7 +1287,7 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.))
+                                        .gap(px(1.))
                                         .child(
                                             div()
                                                 .flex()
@@ -1085,14 +1296,11 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                                 .gap(px(8.))
                                                 .child(
                                                     div()
-                                                        .text_size(px(15.))
+                                                        .text_size(px(14.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .child(peer.display_name().to_string()),
                                                 )
                                                 .child(pill(&pp, badge_tone, st.status_text.clone(), true))
-                                                .when(!st.transport_badge.is_empty(), |d| {
-                                                    d.child(pill(&pp, Tone::Info, st.transport_badge.clone(), false))
-                                                })
                                                 .when_some(st.rtt_ms, |d, ms| {
                                                     d.child(chip(&pp, format!("{ms:.1} ms")))
                                                 }),
@@ -1100,7 +1308,7 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                         .child(
                                             div()
                                                 .font_family(MONO)
-                                                .text_size(px(12.))
+                                                .text_size(px(11.5))
                                                 .text_color(pp.text3)
                                                 .child(format!("{}:{}", peer.host, peer.port)),
                                         ),
@@ -1111,72 +1319,31 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(8.))
-                                .when(st.connected_out || st.connected_in, |d| {
+                                .gap(px(6.))
+                                .when(st.connected_out, |d| {
                                     d.child(
                                         button(
-                                            sid(format!("pull-mic-{pid}")),
+                                            sid(format!("sync-app-{pid}")),
                                             &pp,
                                             Kind::Secondary,
                                             true,
-                                            Some("mic"),
-                                            Some("Use Mic Here"),
+                                            Some("refresh-cw"),
+                                            Some("Sync App"),
                                         )
                                         .on_click(move |_, _, cx| {
                                             send_cmd(
                                                 cx,
-                                                MeshCommand::RequestRemoteMic {
-                                                    peer_id: pid_mic_pull.clone(),
-                                                    mode: MicShareMode::AlwaysStream,
-                                                },
+                                                MeshCommand::PushUpdateToPeer(pid_sync.clone()),
                                             );
                                             notify(
                                                 cx,
                                                 Tone::Ok,
                                                 format!(
-                                                    "Requested {}'s microphone + selected shared mic",
-                                                    pname_mic_pull
+                                                    "Sending WinGlide v{} to {}…",
+                                                    env!("CARGO_PKG_VERSION"),
+                                                    pname_sync
                                                 ),
                                             );
-                                        }),
-                                    )
-                                })
-                                .when(st.connected_out, |d| {
-                                    d.child(
-                                        button(
-                                            sid(format!("beam-folder-{pid}")),
-                                            &pp,
-                                            Kind::Secondary,
-                                            true,
-                                            Some("folder-up"),
-                                            Some("Send Folder…"),
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            let cmd_tx =
-                                                cx.global::<crate::MeshGlobal>().0.cmd_tx.clone();
-                                            let target = pid_beam_btn.clone();
-                                            spawn_pick_folder_dialog(move |folder| {
-                                                let _ = cmd_tx.send(MeshCommand::BeamPaths {
-                                                    peer_id: target,
-                                                    paths: vec![folder],
-                                                    is_clipboard: false,
-                                                });
-                                            });
-                                        }),
-                                    )
-                                })
-                                .when(st.connected_out && st.accepts_input, |d| {
-                                    d.child(
-                                        button(
-                                            sid(format!("jump-{pid}")),
-                                            &pp,
-                                            Kind::Secondary,
-                                            true,
-                                            Some("arrow-right"),
-                                            Some("Send Input"),
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            send_cmd(cx, MeshCommand::SendInputTo(pid_jump.clone()))
                                         }),
                                     )
                                 })
@@ -1191,7 +1358,7 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                     )
                                     .on_click(move |_, _, cx| {
                                         send_cmd(cx, MeshCommand::RemovePeer(pid_rm.clone()));
-                                        notify(cx, Tone::Neutral, "Removed paired laptop");
+                                        notify(cx, Tone::Neutral, "Removed laptop");
                                     }),
                                 ),
                         ),
@@ -1200,8 +1367,8 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                     let mut field_rows = vec![
                         field(
                             &pp,
-                            "Screen Edge Position",
-                            Some("Internal seams between this PC's own monitors always cross locally first"),
+                            "Position on Desk",
+                            Some("Which edge of your screen leads to that laptop"),
                             seg(
                                 &format!("side-{pid}"),
                                 &pp,
@@ -1210,7 +1377,7 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                                     ("right", "Right"),
                                     ("top", "Top"),
                                     ("bottom", "Bottom"),
-                                    ("off", "Shortcut Only"),
+                                    ("off", "Off"),
                                 ],
                                 cur_side,
                                 Rc::new(move |val, cx| {
@@ -1229,8 +1396,10 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                     ];
                     if local_mon_count > 1 || peer.source_monitor.is_some() {
                         let mut mon_choices: Vec<(String, String)> =
-                            vec![("all".into(), "All Outer Walls".into())];
-                        for m_idx in 0..local_mon_count.max(peer.source_monitor.map(|i| i + 1).unwrap_or(1)) {
+                            vec![("all".into(), "Any Outer Edge".into())];
+                        for m_idx in
+                            0..local_mon_count.max(peer.source_monitor.map(|i| i + 1).unwrap_or(1))
+                        {
                             mon_choices.push((m_idx.to_string(), format!("Display {}", m_idx + 1)));
                         }
                         let mon_refs: Vec<(&str, &str)> = mon_choices
@@ -1240,8 +1409,8 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                         field_rows.push(
                             field(
                                 &pp,
-                                "Cross From Local Display",
-                                Some("Restrict crossing to one physical monitor or allow any outer monitor wall"),
+                                "Cross From Monitor",
+                                None,
                                 seg(
                                     &format!("mon-{pid}"),
                                     &pp,
@@ -1262,46 +1431,6 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
                             .into_any_element(),
                         );
                     }
-                    field_rows.push(
-                        field(
-                            &pp,
-                            "Glide from this PC to that laptop",
-                            Some("Allow this PC's keyboard and mouse to drive it"),
-                            switch(sid(format!("sw-send-{pid}")), &pp, send_on).on_click(
-                                move |_, _, cx| {
-                                    send_cmd(
-                                        cx,
-                                        MeshCommand::SetPeerFlags {
-                                            peer_id: pid_send.clone(),
-                                            send_enabled: !send_on,
-                                            allow_drive: allow_on,
-                                        },
-                                    );
-                                },
-                            ),
-                        )
-                        .into_any_element(),
-                    );
-                    field_rows.push(
-                        field(
-                            &pp,
-                            "Allow that laptop to control this PC",
-                            Some("Accept incoming keyboard, mouse, and clipboard from it"),
-                            switch(sid(format!("sw-allow-{pid}")), &pp, allow_on).on_click(
-                                move |_, _, cx| {
-                                    send_cmd(
-                                        cx,
-                                        MeshCommand::SetPeerFlags {
-                                            peer_id: pid_allow.clone(),
-                                            send_enabled: send_on,
-                                            allow_drive: !allow_on,
-                                        },
-                                    );
-                                },
-                            ),
-                        )
-                        .into_any_element(),
-                    );
                     rows(&pp, field_rows)
                 })
                 .into_any_element()
@@ -1311,13 +1440,13 @@ fn paired_laptops_section(p: &Pal, snap: &crate::mesh::MeshSnapshot) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
-        .child(h2(p, &format!("Paired Windows Laptops ({})", snap.config.peers.len())))
+        .gap(px(12.))
+        .child(h2(p, &format!("Connected Laptops ({})", snap.config.peers.len())))
         .children(cards)
 }
 
 // =========================================================================
-// Page 2: Pair a Laptop (6-Digit EKE Host + LAN Discovery + 3-Laptop Mesh Check)
+// Page 2: Pair Laptop
 // =========================================================================
 
 fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -1360,13 +1489,13 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
 
     let host_card = cardbox(p)
         .flex_1()
-        .min_w(px(340.))
+        .min_w(px(330.))
         .p(px(20.))
         .gap(px(14.))
-        .child(h2(p, "1. Show a 6-Digit Code Here"))
+        .child(h2(p, "1. Show Code on This Laptop"))
         .child(muted(
             p,
-            "Click Show Code on this laptop, then enter the 6 digits on Laptop 2 (and repeat for Laptop 3).",
+            "Click Show Code here, then type those 6 digits on your other laptop.",
         ))
         .child(if let Some(code) = &snap.active_pair_code {
             let formatted = if code.pin.len() == 6 {
@@ -1395,7 +1524,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(pill(
                     p,
                     Tone::Accent,
-                    format!("Expires in {} s · Single-use EKE", code.seconds_left),
+                    format!("Expires in {} s", code.seconds_left),
                     true,
                 ))
                 .child(
@@ -1403,7 +1532,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         .font_family(MONO)
                         .text_size(px(12.))
                         .text_color(p.text3)
-                        .child(format!("Address: {}:{}", snap.lan_ip, snap.bound_port)),
+                        .child(format!("IP: {}:{}", snap.lan_ip, snap.bound_port)),
                 )
                 .child(
                     div()
@@ -1429,7 +1558,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .gap(px(12.))
                 .child(
                     div()
-                        .p(px(14.))
+                        .p(px(13.))
                         .rounded(px(9.))
                         .bg(p.surface2)
                         .border_1()
@@ -1443,7 +1572,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.))
-                                .child(muted(p, "This Laptop's LAN Address"))
+                                .child(muted(p, "This Laptop's Address"))
                                 .child(
                                     div()
                                         .font_family(MONO)
@@ -1456,7 +1585,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                             button("copy-my-ip", p, Kind::Secondary, true, None, Some("Copy"))
                                 .on_click(move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(addr_copy.clone()));
-                                    notify(cx, Tone::Ok, "Copied LAN address");
+                                    notify(cx, Tone::Ok, "Copied address");
                                 }),
                         ),
                 )
@@ -1467,7 +1596,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         Kind::Primary,
                         false,
                         Some("lock"),
-                        Some("Show 6-Digit Pairing Code"),
+                        Some("Show 6-Digit Code"),
                     )
                     .on_click(|_, _, cx| send_cmd(cx, MeshCommand::StartPairHost)),
                 )
@@ -1484,11 +1613,9 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
             let has_code = n.pair_id.is_some();
             let radio_meta = if let Some(rssi) = n.rssi_dbm {
                 let prox = BleNearbySighting::proximity_label(rssi);
-                format!("{}:{} · BLE {rssi}dBm · {prox}", n.host, n.port)
-            } else if n.via_ble {
-                format!("{}:{} · BLE Proximity", n.host, n.port)
+                format!("{}:{} · {prox}", n.host, n.port)
             } else {
-                format!("{}:{} · LAN Beacon", n.host, n.port)
+                format!("{}:{}", n.host, n.port)
             };
             div()
                 .id(sid(format!("nb-{i}")))
@@ -1525,15 +1652,11 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                                 .child(radio_meta),
                         ),
                 )
-                .child(
-                    div().flex_none().child(if has_code {
-                        pill(&pp, Tone::Accent, "Code Ready", true)
-                    } else if n.via_ble {
-                        pill(&pp, Tone::Info, "Nearby BLE", true)
-                    } else {
-                        pill(&pp, Tone::Neutral, "On LAN", false)
-                    }),
-                )
+                .child(div().flex_none().child(if has_code {
+                    pill(&pp, Tone::Accent, "Code Ready", true)
+                } else {
+                    pill(&pp, Tone::Info, "Nearby", true)
+                }))
                 .on_click(move |_, _, cx| {
                     let s = cx.global_mut::<AppState>();
                     s.join_host = h.clone();
@@ -1544,17 +1667,18 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
         })
         .collect();
 
-    let can_join = !draft_host.trim().is_empty() && draft_pin.trim().chars().filter(|c| c.is_ascii_digit()).count() == 6;
+    let can_join = !draft_host.trim().is_empty()
+        && draft_pin.trim().chars().filter(|c| c.is_ascii_digit()).count() == 6;
 
     let join_card = cardbox(p)
         .flex_1()
-        .min_w(px(340.))
+        .min_w(px(330.))
         .p(px(20.))
         .gap(px(12.))
         .child(h2(p, "2. Enter Another Laptop's Code"))
         .child(muted(
             p,
-            "Click a laptop discovered via Bluetooth LE proximity or Wi-Fi/Ethernet, then enter its 6-digit code.",
+            "Click a nearby laptop below (or type its IP), then enter its 6-digit code.",
         ))
         .when(!nearby_rows.is_empty(), |d| {
             d.child(
@@ -1562,7 +1686,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(muted(p, "Nearby Windows Laptops (BLE Proximity & LAN)"))
+                    .child(muted(p, "Nearby Laptops"))
                     .children(nearby_rows),
             )
         })
@@ -1577,12 +1701,12 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(muted(p, "Host IPv4"))
+                        .child(muted(p, "Laptop IP"))
                         .child(input_el(&host_in, true)),
                 )
                 .child(
                     div()
-                        .w(px(96.))
+                        .w(px(92.))
                         .flex()
                         .flex_col()
                         .gap(px(4.))
@@ -1595,11 +1719,11 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(muted(p, "6-Digit Code Shown on Other Laptop"))
+                .child(muted(p, "6-Digit Code"))
                 .child(input_el(&pin_in, true)),
         )
         .child(
-            button("btn-do-join", p, Kind::Primary, false, Some("check"), Some("Pair Laptop Now"))
+            button("btn-do-join", p, Kind::Primary, false, Some("check"), Some("Connect Laptop"))
                 .when(!can_join, |d| d.opacity(0.45))
                 .when(can_join, |d| {
                     d.on_click(|_, _, cx| {
@@ -1619,72 +1743,24 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 }),
         );
 
-    // 3-Laptop Mesh Readiness Advisor
-    let peers = &snap.config.peers;
-    let mesh_banner = if peers.len() >= 2 {
-        let p1 = &peers[0];
-        let p2 = &peers[1];
-        let cross_linked =
-            p1.paired_with.contains(&p2.id) || p2.paired_with.contains(&p1.id);
-        if cross_linked {
-            banner(
-                p,
-                Tone::Ok,
-                "circle-check",
-                "Full 3-Laptop Mesh Verified!",
-                &format!(
-                    "{}, {}, and {} are all paired with each other — you can glide across all three laptops from any keyboard.",
-                    snap.config.machine_name,
-                    p1.display_name(),
-                    p2.display_name()
-                ),
-            )
-        } else {
-            banner(
-                p,
-                Tone::Warn,
-                "info",
-                "One More Pairing Completes Your 3-Laptop Chain",
-                &format!(
-                    "This PC is paired with {} and {}. Also pair {} directly with {} once so any laptop can hop straight across all three screens.",
-                    p1.display_name(),
-                    p2.display_name(),
-                    p1.display_name(),
-                    p2.display_name()
-                ),
-            )
-        }
-    } else {
-        banner(
-            p,
-            Tone::Info,
-            "info",
-            "How 3-Laptop Chaining Works",
-            "For 3 laptops (Left · Center · Right), pair each pair once (3 quick 6-digit codes total). Every keystroke then travels over a direct end-to-end encrypted ChaCha20-Poly1305 link with zero relay lag.",
-        )
-    };
-
     div()
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(18.))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .child(h1(p, "Pair a Windows Laptop"))
-                .child(sub(
-                    p,
-                    "Zero cloud accounts — 6-digit Encrypted Key Exchange derives a 256-bit key directly over your LAN.",
-                )),
+                .gap(px(2.))
+                .child(h1(p, "Pair a Laptop"))
+                .child(sub(p, "Connect up to 3 Windows laptops over Wi-Fi or Ethernet.")),
         )
         .when_some(snap.pair_notice.clone(), |d, (ok, msg)| {
             d.child(banner(
                 p,
                 if ok { Tone::Ok } else { Tone::Err },
                 if ok { "circle-check" } else { "circle-alert" },
-                if ok { "Pairing Status" } else { "Pairing Error" },
+                if ok { "Connected" } else { "Could Not Connect" },
                 &msg,
             ))
         })
@@ -1698,46 +1774,41 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(host_card)
                 .child(join_card),
         )
-        .child(mesh_banner)
         .into_any_element()
 }
 
 // =========================================================================
-// Page 3: Crossing, Trigger Shortcut, Clipboard & Edge Glow
+// Page 3: Mouse & Mic (Simple Plain-English Controls)
 // =========================================================================
 
 fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let snap = app(cx).snap.clone();
     let cfg = snap.config.clone();
+
     let res_str = match cfg.resistance_px {
         0 => "0",
         1..=80 => "60",
         81..=165 => "120",
         _ => "220",
     };
-    let spd_str = if cfg.pointer_speed < 0.58 {
-        "0.45"
-    } else if cfg.pointer_speed < 0.85 {
+    let spd_str = if cfg.pointer_speed < 0.85 {
         "0.7"
     } else if cfg.pointer_speed < 1.18 {
         "1.0"
     } else if cfg.pointer_speed < 1.55 {
         "1.35"
-    } else if cfg.pointer_speed < 2.1 {
-        "1.75"
     } else {
-        "2.5"
+        "1.75"
     };
 
     let trig_opts: Vec<(&str, &str)> = TRIGGER_VK_CHOICES
         .iter()
+        .take(3)
         .map(|(vk, lbl)| {
             let code = match *vk {
                 0xA3 => "rctrl",
                 0xA5 => "ralt",
-                0xA1 => "rshift",
-                0x91 => "scroll",
-                _ => "pause",
+                _ => "rshift",
             };
             (code, *lbl)
         })
@@ -1745,52 +1816,16 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let cur_trig = match cfg.trigger_vk {
         0xA5 => "ralt",
         0xA1 => "rshift",
-        0x91 => "scroll",
-        0x13 => "pause",
         _ => "rctrl",
     };
 
     let drag_on = cfg.block_while_dragging;
     let fs_on = cfg.hold_fullscreen;
     let cb_on = cfg.clipboard_sync;
-    let sc_on = cfg.shortcut_enabled;
     let glow_on = cfg.edge_glow;
-    let nat_on = cfg.natural_scroll;
     let dpi_on = cfg.dpi_aware_pointer;
-    let rx_mic_on = cfg.allow_remote_mic;
-    let auto_def_mic_on = cfg.auto_default_remote_mic;
-    let mic_target_cur = if cfg.mic_output_target == "headphones_monitor" {
-        "headphones_monitor"
-    } else {
-        "auto"
-    };
-    let detected_vcable = snap.audio_inventory.detected_virtual_cable.clone();
-    let vmic_cap_id = snap.audio_inventory.virtual_mic_capture_id.clone();
-    let vmic_cap_name = snap.audio_inventory.virtual_mic_capture_name.clone();
-    let vmic_is_def = snap.audio_inventory.virtual_mic_is_default;
-    let remote_peer_entry = snap
-        .driven_by_peer
-        .as_ref()
-        .or(snap.driving_peer.as_ref())
-        .and_then(|id| snap.config.peers.iter().find(|pr| &pr.id == id))
-        .or_else(|| snap.config.peers.first());
-    let remote_peer_for_mic = remote_peer_entry
-        .map(|pr| pr.display_name().to_string())
-        .unwrap_or_else(|| "Remote-PC".into());
-    let remote_peer_id_for_mic = remote_peer_entry
-        .map(|pr| pr.id.clone())
-        .unwrap_or_default();
 
-    // Build source microphone selector choices (`Windows Default` + up to 2 physical mics)
-    let mut src_mic_owned: Vec<(String, String)> = vec![(
-        "default".into(),
-        if snap.audio_inventory.default_mic_name.is_empty() {
-            "Windows Default Mic".into()
-        } else {
-            let short: String = snap.audio_inventory.default_mic_name.chars().take(24).collect();
-            format!("Default ({short})")
-        },
-    )];
+    let mut src_mic_owned: Vec<(String, String)> = vec![("default".into(), "Default Mic".into())];
     for dev in snap
         .audio_inventory
         .input_devices
@@ -1798,13 +1833,13 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
         .filter(|n| !crate::audio_bridge::is_virtual_cable_name(n))
         .take(2)
     {
-        let label: String = dev.chars().take(22).collect();
+        let label: String = dev.chars().take(20).collect();
         src_mic_owned.push((dev.clone(), label));
     }
     if cfg.mic_input_source != "default"
         && !src_mic_owned.iter().any(|(k, _)| k == &cfg.mic_input_source)
     {
-        let label: String = cfg.mic_input_source.chars().take(22).collect();
+        let label: String = cfg.mic_input_source.chars().take(20).collect();
         src_mic_owned.push((cfg.mic_input_source.clone(), label));
     }
     let src_mic_refs: Vec<(&str, &str)> = src_mic_owned
@@ -1812,139 +1847,27 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
-    let mic_level_pct = if snap.mic_tx_active {
-        snap.mic_tx_level
-    } else if snap.mic_rx_active {
-        snap.mic_rx_level
-    } else {
-        0
-    };
-    let cpl_status_label = if let Some(ref vname) = vmic_cap_name {
-        if vmic_is_def {
-            format!("Control Panel Recording Default: {vname}")
-        } else {
-            format!("Available in Control Panel (mmsys.cpl): {vname}")
-        }
-    } else if let Some(ref vc) = detected_vcable {
-        format!("Virtual Cable Ready: {vc}")
-    } else {
-        format!(
-            "Click Setup below to add 'WinGlide Mic ({remote_peer_for_mic})' to Control Panel -> Sound -> Recording"
-        )
-    };
-
     div()
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(18.))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .child(h1(p, "Crossing, Mouse DPI & Microphone Sharing"))
-                .child(sub(
-                    p,
-                    "Sub-millisecond binary input, high-DPI mouse & screen calibration, and live 24 kHz microphone sharing across laptops.",
-                )),
+                .gap(px(2.))
+                .child(h1(p, "Mouse & Microphone"))
+                .child(sub(p, "Simple controls for cursor speed, screen edges, and shared microphone.")),
         )
+        .child(shared_mic_card(p, &snap, "pg"))
         .child(
             cardbox(p).child(rows(
                 p,
                 vec![
                     field(
                         p,
-                        "Match Screen DPI Across Laptops",
-                        Some("Auto-scales cursor speed across mixed-DPI screens (e.g. 100% 1080p <-> 150%/200% 4K) via GetDpiForMonitor"),
-                        switch("sw-dpi-match", p, dpi_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.dpi_aware_pointer = !dpi_on);
-                        }),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Mouse DPI / Sensitivity Multiplier",
-                        Some("Lower for 1600–3200+ DPI gaming mice; raise for touchpads or wide multi-monitor setups"),
-                        seg(
-                            "ptr-spd",
-                            p,
-                            &[
-                                ("0.45", "0.45×"),
-                                ("0.7", "0.7×"),
-                                ("1.0", "1.0×"),
-                                ("1.35", "1.35×"),
-                                ("1.75", "1.75×"),
-                                ("2.5", "2.5×"),
-                            ],
-                            spd_str,
-                            Rc::new(|v, cx| {
-                                let sp = v.parse::<f32>().unwrap_or(1.0);
-                                update_cfg(cx, move |c| c.pointer_speed = sp);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Edge Push Resistance",
-                        Some("Prevents accidental jumps when clicking scrollbars or the × close button"),
-                        seg(
-                            "res-px",
-                            p,
-                            &[
-                                ("0", "Instant (0 px)"),
-                                ("60", "Light (60 px)"),
-                                ("120", "Balanced (120 px)"),
-                                ("220", "Firm (220 px)"),
-                            ],
-                            res_str,
-                            Rc::new(|v, cx| {
-                                let px_val = v.parse::<u32>().unwrap_or(120);
-                                update_cfg(cx, move |c| c.resistance_px = px_val);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Reverse (Natural) Remote Scroll",
-                        Some("Invert wheel direction when scrolling on remote laptops"),
-                        switch("sw-nat", p, nat_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.natural_scroll = !nat_on);
-                        }),
-                    )
-                    .into_any_element(),
-                ],
-            )),
-        )
-        .child(
-            cardbox(p).child(rows(
-                p,
-                vec![
-                    field(
-                        p,
-                        "Share This Laptop's Microphone (24 kHz Live)",
-                        Some("Follow Cursor streams your mic to whichever laptop you are controlling; Always Stream broadcasts continuously"),
-                        seg(
-                            "mic-share-mode",
-                            p,
-                            &[
-                                ("off", "Off"),
-                                ("follow_cursor", "Follow Cursor"),
-                                ("always_stream", "Always Stream"),
-                            ],
-                            cfg.mic_share_mode.as_str(),
-                            Rc::new(|v, cx| {
-                                let m = MicShareMode::from_str_lossy(&v);
-                                update_cfg(cx, move |c| c.mic_share_mode = m);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Source Microphone on This Laptop",
-                        Some("Select Windows Default Mic or lock WinGlide to a specific headset/USB microphone"),
+                        "My Microphone Device",
+                        Some("Which physical mic on this laptop is sent when 'Send My Mic' is on"),
                         seg(
                             "mic-src-select",
                             p,
@@ -1958,167 +1881,53 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Receive Remote Laptop Microphone & Auto-Select Default",
-                        Some("Automatically sets the shared virtual mic as Windows' Default Microphone in Control Panel while receiving"),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(switch("sw-rx-mic", p, rx_mic_on).on_click(move |_, _, cx| {
-                                update_cfg(cx, move |c| c.allow_remote_mic = !rx_mic_on);
-                            }))
-                            .child(muted(p, "Auto-Default"))
-                            .child(switch("sw-auto-def-mic", p, auto_def_mic_on).on_click(
-                                move |_, _, cx| {
-                                    update_cfg(cx, move |c| {
-                                        c.auto_default_remote_mic = !auto_def_mic_on
-                                    });
-                                },
-                            )),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Incoming Mic Audio Routing (Anti-Echo Protected)",
-                        Some("Routes strictly into the Control Panel Virtual Mic (Zoom, Teams, Discord) — never plays out loud on laptop speakers"),
+                        "Pointer Speed on Other Laptop",
+                        Some("Adjust how fast your cursor moves on connected screens"),
                         seg(
-                            "mic-out-target",
+                            "ptr-spd",
                             p,
                             &[
-                                ("auto", "Virtual Mic Only (Zero Echo)"),
-                                ("headphones_monitor", "Headphones Monitor"),
+                                ("0.7", "Slow"),
+                                ("1.0", "Normal"),
+                                ("1.35", "Fast"),
+                                ("1.75", "Faster"),
                             ],
-                            mic_target_cur,
+                            spd_str,
                             Rc::new(|v, cx| {
-                                update_cfg(cx, move |c| c.mic_output_target = v.clone());
+                                let sp = v.parse::<f32>().unwrap_or(1.0);
+                                update_cfg(cx, move |c| c.pointer_speed = sp);
                             }),
                         ),
                     )
                     .into_any_element(),
                     field(
                         p,
-                        "Windows Control Panel Shared Mic (mmsys.cpl)",
-                        Some(&cpl_status_label),
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .w(px(76.))
-                                    .h(px(8.))
-                                    .rounded_full()
-                                    .bg(p.code)
-                                    .border_1()
-                                    .border_color(p.line2)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px((mic_level_pct as f32 * 0.74).clamp(0.0, 74.0)))
-                                            .rounded_full()
-                                            .bg(p.green),
-                                    ),
-                            )
-                            .when(!remote_peer_id_for_mic.is_empty(), |d| {
-                                let pull_pid = remote_peer_id_for_mic.clone();
-                                let pull_nm = remote_peer_for_mic.clone();
-                                d.child(
-                                    button(
-                                        "btn-pull-peer-mic",
-                                        p,
-                                        Kind::Primary,
-                                        true,
-                                        Some("mic"),
-                                        Some(&format!("Use {pull_nm}'s Mic Here")),
-                                    )
-                                    .on_click(move |_, _, cx| {
-                                        send_cmd(
-                                            cx,
-                                            MeshCommand::RequestRemoteMic {
-                                                peer_id: pull_pid.clone(),
-                                                mode: MicShareMode::AlwaysStream,
-                                            },
-                                        );
-                                        notify(
-                                            cx,
-                                            Tone::Ok,
-                                            format!(
-                                                "Activated {pull_nm}'s microphone & selected Control Panel shared mic"
-                                            ),
-                                        );
-                                    }),
-                                )
-                            })
-                            .when_some(vmic_cap_id.clone(), |d, ep_id| {
-                                if vmic_is_def {
-                                    d.child(pill(p, Tone::Ok, "Default Mic", true))
-                                } else {
-                                    d.child(
-                                        button(
-                                            "btn-set-def-mic",
-                                            p,
-                                            Kind::Secondary,
-                                            true,
-                                            Some("check"),
-                                            Some("Set Default Mic"),
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            send_cmd(
-                                                cx,
-                                                MeshCommand::SetWindowsDefaultMic(ep_id.clone()),
-                                            );
-                                            notify(
-                                                cx,
-                                                Tone::Ok,
-                                                "Set shared virtual mic as Windows Default Microphone",
-                                            );
-                                        }),
-                                    )
-                                }
-                            })
-                            .child({
-                                let peer_nm = remote_peer_for_mic.clone();
-                                button(
-                                    "btn-name-cpl-mic",
-                                    p,
-                                    Kind::Secondary,
-                                    true,
-                                    Some("mic"),
-                                    Some(if vmic_cap_name.is_some() {
-                                        "Rename for Peer"
-                                    } else {
-                                        "Setup Control Panel Mic"
-                                    }),
-                                )
-                                .on_click(move |_, _, cx| {
-                                    match provision_named_control_panel_mic(&peer_nm) {
-                                        Ok(lbl) => {
-                                            send_cmd(cx, MeshCommand::RefreshAudioInventory);
-                                            notify(
-                                                cx,
-                                                Tone::Ok,
-                                                format!("Configuring '{lbl}' in Sound Control Panel…"),
-                                            );
-                                        }
-                                        Err(e) => notify(cx, Tone::Err, e),
-                                    }
-                                })
-                            })
-                            .child(
-                                button(
-                                    "btn-open-mmsys",
-                                    p,
-                                    Kind::Ghost,
-                                    true,
-                                    Some("external-link"),
-                                    Some("Control Panel"),
-                                )
-                                .on_click(|_, _, _| open_sound_control_panel_recording()),
-                            ),
+                        "Edge Crossing Feel",
+                        Some("How gently or firmly you push the screen edge to switch laptops"),
+                        seg(
+                            "res-px",
+                            p,
+                            &[
+                                ("0", "Instant"),
+                                ("60", "Easy"),
+                                ("120", "Normal"),
+                                ("220", "Firm"),
+                            ],
+                            res_str,
+                            Rc::new(|v, cx| {
+                                let px_val = v.parse::<u32>().unwrap_or(120);
+                                update_cfg(cx, move |c| c.resistance_px = px_val);
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Match Screen Scaling (DPI)",
+                        Some("Keeps cursor speed smooth between 100%, 150%, and 200% screens"),
+                        switch("sw-dpi-match", p, dpi_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.dpi_aware_pointer = !dpi_on);
+                        }),
                     )
                     .into_any_element(),
                 ],
@@ -2130,26 +1939,8 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                 vec![
                     field(
                         p,
-                        "Hold Edge While Dragging",
-                        Some("Never switch laptops while holding a mouse button to drag windows or text"),
-                        switch("sw-drag", p, drag_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.block_while_dragging = !drag_on);
-                        }),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Hold Edge in Fullscreen Apps & Games",
-                        Some("Keep pointer inside fullscreen games or videos (keyboard shortcut still works)"),
-                        switch("sw-fs", p, fs_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.hold_fullscreen = !fs_on);
-                        }),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Sync Clipboard on Crossing",
-                        Some("Non-blocking background sync of text (256 KB) and images (4 MB) via GetClipboardSequenceNumber"),
+                        "Sync Copy & Paste",
+                        Some("Copy text or screenshots on one laptop and paste on the other"),
                         switch("sw-cb", p, cb_on).on_click(move |_, _, cx| {
                             update_cfg(cx, move |c| c.clipboard_sync = !cb_on);
                         }),
@@ -2157,21 +1948,29 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Keyboard Switch Shortcut",
-                        Some("Switch laptops or bring input home without moving the mouse"),
-                        switch("sw-sc", p, sc_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.shortcut_enabled = !sc_on);
+                        "Block Crossing While Dragging Windows",
+                        Some("Drag folders across edges freely while keeping app windows on their own screen"),
+                        switch("sw-drag", p, drag_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.block_while_dragging = !drag_on);
                         }),
                     )
                     .into_any_element(),
                     field(
                         p,
-                        "Trigger Key & Action",
-                        Some("Emergency local rescue Ctrl+Alt+Home is always active regardless"),
+                        "Keep Cursor Inside Fullscreen Games",
+                        None,
+                        switch("sw-fs", p, fs_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.hold_fullscreen = !fs_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Quick Switch Key",
+                        Some("Double-tap to jump between laptops (Ctrl+Alt+Home always returns home)"),
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
                             .items_center()
                             .gap(px(8.))
                             .child(seg(
@@ -2183,8 +1982,6 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                                     let vk = match v.as_str() {
                                         "ralt" => 0xA5,
                                         "rshift" => 0xA1,
-                                        "scroll" => 0x91,
-                                        "pause" => 0x13,
                                         _ => 0xA3,
                                     };
                                     update_cfg(cx, move |c| c.trigger_vk = vk);
@@ -2208,8 +2005,8 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Edge Glow & Accent Color",
-                        Some("Click-through border light that tracks push pressure and flashes on landing"),
+                        "Edge Glow Color",
+                        None,
                         div()
                             .flex()
                             .flex_row()
@@ -2242,7 +2039,7 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
 }
 
 // =========================================================================
-// Page 4: Network, Startup, Firewall Helper & Live Diagnostics Log
+// Page 4: System & Logs (1-Click Reload, Peer Sync & Clean Logs)
 // =========================================================================
 
 fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -2252,44 +2049,35 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
     let fw_cmd = firewall_powershell_command(snap.bound_port);
     let fw_copy = fw_cmd.clone();
     let direct_on = snap.config.auto_direct_link;
-    let ble_on = snap.config.ble_discovery;
-    let fast_port = if snap.fast_udp_port > 0 {
-        snap.fast_udp_port
-    } else {
-        snap.bound_port.saturating_add(1)
-    };
 
     let name_in = text_input(
         window,
         cx,
         "machine-name",
         &draft_name,
-        "Windows Laptop Name",
+        "Laptop Name",
         Rc::new(|v, cx| {
             cx.global_mut::<AppState>().name_draft = v;
         }),
     );
 
-    let storage_mode = if config::is_portable_mode() {
-        "Portable folder beside winglide.exe"
-    } else {
-        "%LOCALAPPDATA%\\winglide"
-    };
+    let first_peer = snap
+        .config
+        .peers
+        .first()
+        .map(|pr| (pr.id.clone(), pr.display_name().to_string()));
 
     div()
         .flex()
         .flex_col()
-        .gap(px(20.))
+        .gap(px(18.))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .child(h1(p, "Continuity Radios, Network & Windows Integration"))
-                .child(sub(
-                    p,
-                    "Mac-style Bluetooth LE proximity discovery, concurrent Wi-Fi Direct P2P, and sub-ms AC_VO Direct UDP fast-lane.",
-                )),
+                .gap(px(2.))
+                .child(h1(p, "System & Logs"))
+                .child(sub(p, "Reload WinGlide, sync app updates to your other laptop, and view live logs.")),
         )
         .child(
             cardbox(p).child(rows(
@@ -2297,55 +2085,58 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 vec![
                     field(
                         p,
-                        "Auto Direct Boost (Wi-Fi Direct P2P + AC_VO UDP Fast-Lane)",
-                        Some("Upgrades paired laptops to Windows' concurrent Wi-Fi Direct Virtual Adapter + DSCP EF voice-queue UDP (keeps internet active)"),
-                        switch("sw-direct-boost", p, direct_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.auto_direct_link = !direct_on);
-                        }),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Bluetooth LE Proximity Discovery & IP Auto-Heal",
-                        Some("Broadcasts & scans 23-byte BLE beacons with RSSI distance (-dBm) so nearby laptops pair & reconnect even under AP Isolation"),
-                        switch("sw-ble-disc", p, ble_on).on_click(move |_, _, cx| {
-                            update_cfg(cx, move |c| c.ble_discovery = !ble_on);
-                        }),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "Live Continuity Radio Status",
-                        Some("Multi-path probes every 1.4 s automatically lock onto the lowest-microsecond wireless or wired path"),
+                        "Reload WinGlide",
+                        Some("Restarts WinGlide cleanly in 1 second if audio or network settings changed"),
                         div()
                             .flex()
                             .flex_row()
-                            .flex_wrap()
                             .items_center()
-                            .gap(px(6.))
-                            .child(pill(
+                            .gap(px(8.))
+                            .child(
+                                button(
+                                    "btn-reload-self",
+                                    p,
+                                    Kind::Secondary,
+                                    true,
+                                    Some("refresh-cw"),
+                                    Some("Reload This PC"),
+                                )
+                                .on_click(|_, _, cx| send_cmd(cx, MeshCommand::RestartSelf)),
+                            )
+                            .child(
+                                button(
+                                    "btn-reload-both",
+                                    p,
+                                    Kind::Primary,
+                                    true,
+                                    Some("refresh-cw"),
+                                    Some("Reload Both PCs"),
+                                )
+                                .on_click(|_, _, cx| send_cmd(cx, MeshCommand::ReloadAll)),
+                            ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Sync App Version to Connected Laptop",
+                        Some("Sends this exact WinGlide version to your other laptop and reloads it"),
+                        if let Some((pid, pnm)) = first_peer {
+                            button(
+                                "btn-push-update",
                                 p,
-                                if snap.ble_radio_active { Tone::Ok } else { Tone::Neutral },
-                                if snap.ble_radio_active {
-                                    "BLE Radar Active"
-                                } else {
-                                    "BLE Standby"
-                                },
-                                snap.ble_radio_active,
-                            ))
-                            .child(pill(
-                                p,
-                                if snap.wfd_radio_active { Tone::Info } else { Tone::Neutral },
-                                if snap.wfd_radio_active && !snap.wfd_ssid.is_empty() {
-                                    format!("Wi-Fi Direct: {}", snap.wfd_ssid)
-                                } else if snap.wfd_radio_active {
-                                    "Wi-Fi Direct P2P".into()
-                                } else {
-                                    "WFD Standby".into()
-                                },
-                                snap.wfd_radio_active,
-                            ))
-                            .child(chip(p, format!("UDP Fast :{fast_port} · AC_VO"))),
+                                Kind::Secondary,
+                                true,
+                                Some("arrow-right"),
+                                Some(&format!("Send v{} -> {pnm}", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .on_click(move |_, _, cx| {
+                                send_cmd(cx, MeshCommand::PushUpdateToPeer(pid.clone()));
+                                notify(cx, Tone::Ok, format!("Sending WinGlide update to {pnm}…"));
+                            })
+                            .into_any_element()
+                        } else {
+                            muted(p, "Pair a laptop first").into_any_element()
+                        },
                     )
                     .into_any_element(),
                 ],
@@ -2358,20 +2149,20 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     field(
                         p,
                         "This Laptop's Name",
-                        Some("Shown to your other Windows laptops during discovery and pairing"),
+                        None,
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.))
-                            .child(div().w(px(220.)).child(input_el(&name_in, false)))
+                            .child(div().w(px(210.)).child(input_el(&name_in, false)))
                             .child(
-                                button("btn-save-name", p, Kind::Secondary, false, Some("check"), Some("Save"))
+                                button("btn-save-name", p, Kind::Secondary, true, Some("check"), Some("Save"))
                                     .on_click(|_, _, cx| {
                                         let nm = app(cx).name_draft.trim().to_string();
                                         if !nm.is_empty() {
                                             update_cfg(cx, move |c| c.machine_name = nm.clone());
-                                            notify(cx, Tone::Ok, "Saved laptop name");
+                                            notify(cx, Tone::Ok, "Saved name");
                                         }
                                     }),
                             ),
@@ -2379,15 +2170,21 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "LAN Endpoint",
-                        Some("Single port handles UDP discovery, 6-digit pairing, and ChaCha20-Poly1305 links"),
-                        chip(p, format!("{}:{} (TCP + UDP)", snap.lan_ip, snap.bound_port)),
+                        "Fast Direct Wireless Link",
+                        Some("Uses low-latency direct UDP & Bluetooth discovery automatically"),
+                        switch("sw-direct-boost", p, direct_on).on_click(move |_, _, cx| {
+                            let next = !direct_on;
+                            update_cfg(cx, move |c| {
+                                c.auto_direct_link = next;
+                                c.ble_discovery = next;
+                            });
+                        }),
                     )
                     .into_any_element(),
                     field(
                         p,
-                        "Start at Windows Sign-In",
-                        Some("Launch silently in the system tray when you sign in to Windows"),
+                        "Start Automatically with Windows",
+                        None,
                         switch("sw-autostart", p, autostart).on_click(|_, _, cx| {
                             crate::toggle_autostart(cx);
                         }),
@@ -2395,13 +2192,13 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Window Appearance",
+                        "Appearance",
                         None,
                         seg(
                             "app-theme",
                             p,
                             &[
-                                ("system", "Match Windows"),
+                                ("system", "System"),
                                 ("dark", "Dark"),
                                 ("light", "Light"),
                             ],
@@ -2412,10 +2209,27 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Settings Storage",
-                        Some(storage_mode),
-                        button("btn-open-dir", p, Kind::Secondary, true, None, Some("Open Folder"))
-                            .on_click(|_, _, _| config::open_folder(&config::data_dir())),
+                        "Settings & Log Files",
+                        Some(if config::is_portable_mode() {
+                            "Portable folder beside winglide.exe"
+                        } else {
+                            "%LOCALAPPDATA%\\winglide"
+                        }),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .child(
+                                button("btn-copy-fw", p, Kind::Ghost, true, Some("terminal"), Some("Copy Firewall Rule"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(fw_copy.clone()));
+                                        notify(cx, Tone::Ok, "Copied PowerShell firewall command");
+                                    }),
+                            )
+                            .child(
+                                button("btn-open-dir", p, Kind::Secondary, true, None, Some("Open Folder"))
+                                    .on_click(|_, _, _| config::open_folder(&config::data_dir())),
+                            ),
                     )
                     .into_any_element(),
                 ],
@@ -2424,64 +2238,22 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
         .child(
             cardbox(p)
                 .p(px(18.))
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(h2(p, "Windows Firewall Private-LAN Rule"))
-                        .child(
-                            button(
-                                "btn-copy-fw",
-                                p,
-                                Kind::Secondary,
-                                true,
-                                Some("terminal"),
-                                Some("Copy PowerShell Command"),
-                            )
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(fw_copy.clone()));
-                                notify(cx, Tone::Ok, "Copied Administrator PowerShell firewall command");
-                            }),
-                        ),
-                )
-                .child(muted(
-                    p,
-                    "If another laptop cannot connect, ensure your Wi-Fi/Ethernet network is set to Private and run this once in an elevated PowerShell:",
-                ))
-                .child(code_block(p, std::iter::once(fw_cmd))),
-        )
-        .child(
-            cardbox(p)
-                .p(px(18.))
-                .gap(px(10.))
-                .child(h2(p, "This Laptop Activity Log (winglide.log)"))
+                .gap(px(8.))
+                .child(h2(p, "This Laptop Log"))
                 .child(code_block(p, snap.logs.iter().cloned())),
         )
         .children(snap.peer_diags.values().map(|diag| {
             let vmic = diag
                 .virtual_mic_name
                 .as_deref()
-                .unwrap_or("No virtual mic installed");
+                .unwrap_or("Not installed");
             let summary = format!(
-                "v{} · Mic Share: {} · TX={} · RX={} · Default Mic: {} · Virtual Mic: {}{}",
+                "v{} · Mic: {} · Sending={} · Receiving={} · Virtual Mic: {}",
                 diag.version,
                 diag.mic_share_mode,
-                if diag.mic_tx_active { "LIVE" } else { "idle" },
-                if diag.mic_rx_active { "LIVE" } else { "idle" },
-                if diag.default_mic_name.is_empty() {
-                    "none"
-                } else {
-                    &diag.default_mic_name
-                },
+                if diag.mic_tx_active { "Yes" } else { "No" },
+                if diag.mic_rx_active { "Yes" } else { "No" },
                 vmic,
-                if diag.virtual_mic_is_default {
-                    " (DEFAULT)"
-                } else {
-                    ""
-                }
             );
             cardbox(p)
                 .p(px(18.))
@@ -2490,24 +2262,10 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     div()
                         .flex()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.))
-                        .child(h2(
-                            p,
-                            &format!("Connected Laptop Diagnostics: {}", diag.machine_name),
-                        ))
-                        .child(pill(
-                            p,
-                            if diag.mic_tx_active || diag.virtual_mic_is_default {
-                                Tone::Ok
-                            } else {
-                                Tone::Info
-                            },
-                            format!("Mic Mode: {}", diag.mic_share_mode),
-                            true,
-                        )),
+                        .child(h2(p, &format!("{} Log", diag.machine_name)))
+                        .child(chip(p, format!("v{}", diag.version))),
                 )
                 .child(muted(p, &summary))
                 .child(code_block(p, diag.logs.iter().cloned()))
@@ -2534,8 +2292,8 @@ fn toast_overlay(p: &Pal, cx: &App) -> Option<Div> {
         .flex_row()
         .items_center()
         .gap(px(10.))
-        .min_w(px(250.))
-        .max_w(px(420.))
+        .min_w(px(240.))
+        .max_w(px(400.))
         .pl(px(12.))
         .pr(px(16.))
         .py(px(10.))
@@ -2593,7 +2351,7 @@ fn close_hint_dialog(p: &Pal) -> AnyElement {
             div()
                 .id("close-hint-modal")
                 .occlude()
-                .w(px(430.))
+                .w(px(420.))
                 .p(px(20.))
                 .flex()
                 .flex_col()
@@ -2607,13 +2365,13 @@ fn close_hint_dialog(p: &Pal) -> AnyElement {
                     div()
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("WinGlide keeps running in the system tray"),
+                        .child("Keep WinGlide running in the tray?"),
                 )
                 .child(
                     div()
                         .text_size(px(13.5))
                         .text_color(p.text2)
-                        .child("Closing this window leaves edge crossing active in your Windows taskbar tray. Click the tray icon anytime to reopen, or choose Quit WinGlide."),
+                        .child("Closing this window leaves screen crossing active in your taskbar tray."),
                 )
                 .child(
                     div()
@@ -2623,7 +2381,7 @@ fn close_hint_dialog(p: &Pal) -> AnyElement {
                         .justify_end()
                         .gap(px(8.))
                         .child(
-                            button("ch-quit", p, Kind::Secondary, true, None, Some("Quit WinGlide"))
+                            button("ch-quit", p, Kind::Secondary, true, None, Some("Quit App"))
                                 .on_click(|_, win, cx| close_main_window(win, cx, true)),
                         )
                         .child(

@@ -17,6 +17,8 @@ pub const MAX_CLIPBOARD_FRAME: usize = 10 * 1024 * 1024;
 pub const PROTO_CAPS_V050: u32 = 0x0001;
 /// Advertises `v0.5.1+` strict Virtual-Mic-Only routing (never falls back to physical speakers -> zero desk echo).
 pub const PROTO_CAPS_NO_SPEAKER_ECHO: u32 = 0x0002;
+/// Advertises `v0.6.0+` remote app reload & 1-click peer binary hot-update support.
+pub const PROTO_CAPS_V060: u32 = 0x0004;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -268,6 +270,8 @@ pub enum WireMsg {
         is_clipboard: bool,
         #[serde(default)]
         is_live_drag: bool,
+        #[serde(default)]
+        is_app_update: bool,
     },
     BeamDir {
         transfer_id: u64,
@@ -307,6 +311,7 @@ pub enum WireMsg {
     PeerDiag {
         report: PeerDiagReport,
     },
+    ReloadApp,
     Ping {
         probe_id: u64,
         sent_us: u64,

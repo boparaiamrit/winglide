@@ -27,8 +27,9 @@ use crate::file_beam::{
 };
 use crate::protocol::{
     DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050,
-    PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg, read_encrypted_msg_reuse,
-    read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse, write_pair_msg,
+    PROTO_CAPS_V060, PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg,
+    read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
+    write_pair_msg,
 };
 use crate::win_input::{
     CaptureControl, CapturedEvent, InputDriver, elevate_input_thread_priority, monotonic_ms,
@@ -188,6 +189,9 @@ pub enum MeshCommand {
     SetBeamDestOverride(Option<PathBuf>),
     RefreshAudioInventory,
     SetWindowsDefaultMic(String),
+    RestartSelf,
+    ReloadAll,
+    PushUpdateToPeer(String),
     Shutdown,
 }
 
@@ -373,8 +377,28 @@ pub fn start_mesh(
     capture_ctl: Arc<CaptureControl>,
     enable_udp_beacon: bool,
 ) -> Result<MeshHandle, String> {
-    let tcp_listener = TcpListener::bind(("0.0.0.0", initial_config.listen_port))
-        .map_err(|e| format!("Could not bind TCP port {}: {e}", initial_config.listen_port))?;
+    let tcp_listener = {
+        let mut bound = None;
+        let attempts = if initial_config.listen_port > 0 { 15 } else { 1 };
+        for i in 0..attempts {
+            match TcpListener::bind(("0.0.0.0", initial_config.listen_port)) {
+                Ok(l) => {
+                    bound = Some(l);
+                    break;
+                }
+                Err(_) if i + 1 < attempts => {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Could not bind TCP port {}: {e}",
+                        initial_config.listen_port
+                    ));
+                }
+            }
+        }
+        bound.ok_or_else(|| "Could not bind TCP listener".to_string())?
+    };
     let bound_port = tcp_listener
         .local_addr()
         .map(|a| a.port())
@@ -1177,7 +1201,7 @@ fn run_inbound_link(
                 monitors: Vec::new(),
                 paired_ids: Vec::new(),
                 error: Some("wrong_id".into()),
-                proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
+                proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO | PROTO_CAPS_V060,
             },
         );
         return;
@@ -1191,7 +1215,7 @@ fn run_inbound_link(
         monitors: driver.monitors(),
         paired_ids,
         error: None,
-        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
+        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO | PROTO_CAPS_V060,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1338,7 +1362,7 @@ fn run_outbound_link(
         hw_mac: String::new(),
         monitors: driver.monitors(),
         paired_ids: paired_ids.clone(),
-        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO,
+        proto_caps: PROTO_CAPS_V050 | PROTO_CAPS_NO_SPEAKER_ECHO | PROTO_CAPS_V060,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -1707,6 +1731,81 @@ fn run_coordinator_loop(
                     driver.release_all_injected();
                     return;
                 }
+                MeshCommand::RestartSelf => {
+                    shared.lock().unwrap().log("Reloading WinGlide…");
+                    shutdown.store(true, Ordering::SeqCst);
+                    capture_ctl.set_redirecting(false);
+                    driver.release_all_injected();
+                    config::spawn_self_restart(false);
+                    std::process::exit(0);
+                }
+                MeshCommand::ReloadAll => {
+                    {
+                        let mut st = shared.lock().unwrap();
+                        st.log("Reloading WinGlide across all connected laptops…");
+                        for (pid, l) in &st.out_links {
+                            if (l.peer_caps & PROTO_CAPS_V060) != 0 {
+                                let _ = l.tx.send(WireMsg::ReloadApp);
+                            } else if let Some(in_l) = st.in_links.get(pid)
+                                && (in_l.peer_caps & PROTO_CAPS_V060) != 0
+                            {
+                                let _ = in_l.tx.send(WireMsg::ReloadApp);
+                            }
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                    shutdown.store(true, Ordering::SeqCst);
+                    capture_ctl.set_redirecting(false);
+                    driver.release_all_injected();
+                    config::spawn_self_restart(false);
+                    std::process::exit(0);
+                }
+                MeshCommand::PushUpdateToPeer(peer_id) => {
+                    if let Ok(exe_path) = std::env::current_exe() {
+                        let (target_tx, peer_name, my_name, peer_v060) = {
+                            let mut st = shared.lock().unwrap();
+                            let resolved_pid = if peer_id.is_empty() {
+                                pick_shortcut_peer(&st)
+                                    .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                                    .unwrap_or_default()
+                            } else {
+                                peer_id
+                            };
+                            let out_e = st.out_links.get(&resolved_pid);
+                            let tx_opt = out_e.map(|l| l.tx.clone());
+                            let v060 = out_e.is_some_and(|l| (l.peer_caps & PROTO_CAPS_V060) != 0);
+                            let pname = st
+                                .config
+                                .peers
+                                .iter()
+                                .find(|p| p.id == resolved_pid)
+                                .map(|p| p.display_name().to_string())
+                                .unwrap_or_else(|| "Remote Laptop".into());
+                            st.log(if v060 {
+                                format!("Syncing WinGlide v{} binary to {pname} & auto-reloading…", env!("CARGO_PKG_VERSION"))
+                            } else {
+                                format!("Sending WinGlide v{} binary to {pname}'s Desktop (run it once there to enable 1-click reload!)", env!("CARGO_PKG_VERSION"))
+                            });
+                            (tx_opt, pname, st.config.machine_name.clone(), v060)
+                        };
+                        if let Some(out_tx) = target_tx {
+                            let tid = beam_id_counter;
+                            beam_id_counter = beam_id_counter.wrapping_add(1);
+                            spawn_beam_sender(
+                                tid,
+                                peer_name,
+                                my_name,
+                                vec![exe_path],
+                                false,
+                                false,
+                                peer_v060,
+                                Arc::new(AtomicBool::new(false)),
+                                out_tx,
+                                ev_tx.clone(),
+                            );
+                        }
+                    }
+                }
                 MeshCommand::SetPaused(paused) => {
                     let mut st = shared.lock().unwrap();
                     st.config.paused = paused;
@@ -2011,6 +2110,7 @@ fn run_coordinator_loop(
                             paths.clone(),
                             false,
                             peer_v050,
+                            false,
                             Arc::clone(&cancel_flag),
                             out_tx,
                             ev_tx.clone(),
@@ -2052,6 +2152,7 @@ fn run_coordinator_loop(
                             my_name,
                             paths,
                             is_clipboard,
+                            false,
                             false,
                             Arc::new(AtomicBool::new(false)),
                             out_tx,
@@ -2140,6 +2241,7 @@ fn run_coordinator_loop(
                             my_name,
                             paths,
                             true,
+                            false,
                             false,
                             Arc::new(AtomicBool::new(false)),
                             tx,
@@ -2670,7 +2772,21 @@ fn run_coordinator_loop(
                                     let _ = wfd_assoc_tx.send(peer_wfd_ssid);
                                 }
                                 if let Some(sess) = udp_sessions.get_mut(&peer_id) {
-                                    sess.update_candidates(udp_port, &candidates, &fallback_host);
+                                    let own_ips: Vec<String> = if enable_live_io {
+                                        direct_radio::enumerate_local_candidate_ips(&wfd_ips)
+                                            .into_iter()
+                                            .map(|(ip, _)| ip)
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    sess.update_candidates(
+                                        udp_port,
+                                        &candidates,
+                                        &fallback_host,
+                                        &own_ips,
+                                        fast_udp_port,
+                                    );
                                     if st.config.auto_direct_link
                                         && let Some(ref sock) = fast_udp
                                     {
@@ -2855,6 +2971,7 @@ fn run_coordinator_loop(
                                                     paths.clone(),
                                                     false,
                                                     peer_v050,
+                                                    false,
                                                     Arc::clone(&cflag),
                                                     out_tx,
                                                     ev_tx.clone(),
@@ -2880,6 +2997,15 @@ fn run_coordinator_loop(
                             WireMsg::PeerDiag { report } => {
                                 record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                 dirty = true;
+                            }
+                            WireMsg::ReloadApp => {
+                                st.log("Connected laptop requested reload — restarting WinGlide…");
+                                drop(st);
+                                shutdown.store(true, Ordering::SeqCst);
+                                capture_ctl.set_redirecting(false);
+                                driver.release_all_injected();
+                                config::spawn_self_restart(true);
+                                std::process::exit(0);
                             }
                             _ => {}
                         },
@@ -2953,10 +3079,20 @@ fn run_coordinator_loop(
                                         let _ = wfd_assoc_tx.send(peer_wfd_ssid);
                                     }
                                     if let Some(sess) = udp_sessions.get_mut(&peer_id) {
+                                        let own_ips: Vec<String> = if enable_live_io {
+                                            direct_radio::enumerate_local_candidate_ips(&wfd_ips)
+                                                .into_iter()
+                                                .map(|(ip, _)| ip)
+                                                .collect()
+                                        } else {
+                                            Vec::new()
+                                        };
                                         sess.update_candidates(
                                             udp_port,
                                             &candidates,
                                             &fallback_host,
+                                            &own_ips,
+                                            fast_udp_port,
                                         );
                                         if st.config.auto_direct_link
                                             && let Some(ref sock) = fast_udp
@@ -2982,6 +3118,15 @@ fn run_coordinator_loop(
                                 WireMsg::PeerDiag { report } => {
                                     record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                     dirty = true;
+                                }
+                                WireMsg::ReloadApp => {
+                                    st.log("Connected laptop requested reload — restarting WinGlide…");
+                                    drop(st);
+                                    shutdown.store(true, Ordering::SeqCst);
+                                    capture_ctl.set_redirecting(false);
+                                    driver.release_all_injected();
+                                    config::spawn_self_restart(true);
+                                    std::process::exit(0);
                                 }
                                 WireMsg::LiveDragEnter {
                                     transfer_id,
@@ -3050,6 +3195,7 @@ fn run_coordinator_loop(
                                         active_beam = None;
                                         finalize_received_transfer(
                                             &mut st,
+                                            &peer_id,
                                             done,
                                             committed,
                                             is_cb,
@@ -3096,6 +3242,7 @@ fn run_coordinator_loop(
                                     is_folder,
                                     is_clipboard,
                                     is_live_drag,
+                                    is_app_update,
                                 } => {
                                     let dest_dir = st
                                         .beam_dest_override
@@ -3113,6 +3260,7 @@ fn run_coordinator_loop(
                                         is_folder,
                                         is_clipboard,
                                         is_live_drag,
+                                        is_app_update,
                                         &dest_dir,
                                     ) {
                                         active_beam = Some(prog);
@@ -3150,8 +3298,27 @@ fn run_coordinator_loop(
                                         beam_rx_hub.finish_receive(&peer_id, transfer_id)
                                     {
                                         active_beam = None;
+                                        if done.is_app_update && enable_live_io {
+                                            match file_beam::apply_staged_self_update(&done.primary_path) {
+                                                Ok(()) => {
+                                                    st.log("Installed updated WinGlide binary from peer — reloading now…");
+                                                    drop(st);
+                                                    shutdown.store(true, Ordering::SeqCst);
+                                                    capture_ctl.set_redirecting(false);
+                                                    driver.release_all_injected();
+                                                    config::spawn_self_restart(true);
+                                                    std::process::exit(0);
+                                                }
+                                                Err(e) => {
+                                                    st.log(format!("Auto-update failed: {e}"));
+                                                }
+                                            }
+                                            dirty = true;
+                                            continue;
+                                        }
                                         finalize_received_transfer(
                                             &mut st,
+                                            &peer_id,
                                             done,
                                             committed,
                                             is_cb,
@@ -3284,16 +3451,27 @@ fn run_coordinator_loop(
                             }
                         }
                     } else if let Some((owner_id, route)) = st.driven_by.clone() {
-                        check_driven_edge_crossing(
-                            &mut st,
-                            &owner_id,
-                            route,
-                            dx,
-                            dy,
-                            &driver,
-                            &cached_monitors,
-                            &mut driven_edge,
-                        );
+                        // Apple Universal Control-style handoff: if the remote mouse has been idle
+                        // for > 1.2 s and the user moves THIS laptop's own physical mouse, reclaim
+                        // local control immediately so neither laptop ever feels stuck!
+                        if st.driven_last_input_at.elapsed() >= Duration::from_millis(1200)
+                            && dx.abs() + dy.abs() >= 24
+                        {
+                            end_driven(&mut st, &driver, true);
+                            local_edge.arm_arrival_grace(Instant::now());
+                            dirty = true;
+                        } else {
+                            check_driven_edge_crossing(
+                                &mut st,
+                                &owner_id,
+                                route,
+                                dx,
+                                dy,
+                                &driver,
+                                &cached_monitors,
+                                &mut driven_edge,
+                            );
+                        }
                     } else if !st.config.paused {
                         if zones_dirty {
                             let zones: Vec<EdgeZoneConfig> = st
@@ -3462,6 +3640,7 @@ fn run_coordinator_loop(
                                         paths.clone(),
                                         false,
                                         peer_v050,
+                                        false,
                                         Arc::clone(&cflag),
                                         out_tx,
                                         ev_tx.clone(),
@@ -3792,7 +3971,9 @@ fn run_coordinator_loop(
 
         // 5. Periodic cleanup & Snapshot publish for GPUI
         let live_meters = mic_tx.is_some() || mic_rx.is_some();
-        let sync_interval = if has_countdown || live_meters {
+        let sync_interval = if live_meters {
+            Duration::from_millis(70)
+        } else if has_countdown {
             Duration::from_millis(120)
         } else {
             Duration::from_millis(400)
@@ -3993,7 +4174,7 @@ fn sync_udp_sessions(st: &SharedCore, sessions: &mut BTreeMap<String, UdpPeerSes
     });
     for p in &st.config.peers {
         if !sessions.contains_key(&p.id)
-            && let Some(sess) = UdpPeerSession::from_token(&p.token, &st.config.machine_id)
+            && let Some(sess) = UdpPeerSession::from_token(&p.token, &st.config.machine_id, &p.id)
         {
             sessions.insert(p.id.clone(), sess);
         }
@@ -4218,6 +4399,7 @@ fn spawn_beam_sender(
     paths: Vec<PathBuf>,
     is_clipboard: bool,
     is_live_drag: bool,
+    is_app_update: bool,
     cancel_flag: Arc<AtomicBool>,
     out_tx: Sender<WireMsg>,
     ev_tx: Sender<InternalEvent>,
@@ -4263,6 +4445,7 @@ fn spawn_beam_sender(
                     is_folder: manifest.is_folder,
                     is_clipboard,
                     is_live_drag,
+                    is_app_update,
                 })
                 .is_err()
             {
@@ -4270,7 +4453,9 @@ fn spawn_beam_sender(
             }
 
             let mut done_bytes: u64 = 0;
+            let mut chunk_idx: u64 = 0;
             let mut last_prog = Instant::now() - Duration::from_millis(200);
+            // Use 16 KiB chunks + micro-yield so Focus/Switch/Key/MouseButton NEVER wait behind file transfers!
             let mut buf = vec![0u8; BEAM_CHUNK_BYTES];
 
             for item in &manifest.items {
@@ -4342,6 +4527,10 @@ fn spawn_beam_sender(
                                 return;
                             }
                             done_bytes = done_bytes.saturating_add(n as u64);
+                            chunk_idx += 1;
+                            if chunk_idx % 4 == 0 {
+                                thread::sleep(Duration::from_millis(1));
+                            }
                             if !is_clipboard && last_prog.elapsed() >= Duration::from_millis(90) {
                                 last_prog = Instant::now();
                                 let _ = ev_tx.send(InternalEvent::BeamTxProgress(
@@ -4371,6 +4560,7 @@ fn spawn_beam_sender(
                     total_bytes: manifest.total_bytes,
                     is_folder: manifest.is_folder,
                     sent_by_me: true,
+                    is_app_update,
                     primary_path: paths.first().cloned().unwrap_or_default(),
                 }));
             }
@@ -4392,6 +4582,7 @@ fn cancel_tx_live_drag(
 
 fn finalize_received_transfer(
     st: &mut SharedCore,
+    peer_id: &str,
     done: CompletedTransferView,
     committed: Vec<PathBuf>,
     is_cb: bool,
@@ -4400,6 +4591,9 @@ fn finalize_received_transfer(
     target_label: Option<&str>,
 ) {
     if enable_live_io && !committed.is_empty() {
+        // Record received paths hash BEFORE writing to clipboard so crossing back NEVER ping-pongs the file!
+        let h = file_beam::hash_path_list(&committed);
+        st.last_hdrop_hash_by_peer.insert(peer_id.to_string(), h);
         let _ = file_beam::write_clipboard_hdrop(&committed);
     }
     let kind_word = if done.is_folder { "folder" } else { "file" };

@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-pub const BEAM_CHUNK_BYTES: usize = 64 * 1024;
+pub const BEAM_CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_BEAM_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB per drop
 pub const MAX_CLIPBOARD_FILES_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB auto-sync on Ctrl+C
 
@@ -48,6 +48,7 @@ pub struct CompletedTransferView {
     pub total_bytes: u64,
     pub is_folder: bool,
     pub sent_by_me: bool,
+    pub is_app_update: bool,
     pub primary_path: PathBuf,
 }
 
@@ -322,6 +323,7 @@ struct ActiveReceive {
     is_folder: bool,
     is_clipboard: bool,
     is_live_drag: bool,
+    is_app_update: bool,
     stream_complete: bool,
     drop_committed_dir: Option<PathBuf>,
     staging_dir: PathBuf,
@@ -347,12 +349,18 @@ impl BeamReceiverHub {
         is_folder: bool,
         is_clipboard: bool,
         is_live_drag: bool,
+        is_app_update: bool,
         dest_dir: &Path,
     ) -> Result<TransferProgressView, String> {
         if total_bytes > MAX_BEAM_TOTAL_BYTES {
             return Err("Incoming transfer exceeds 1 GB safety limit".into());
         }
-        let final_parent_dir = if is_clipboard {
+        let final_parent_dir = if is_app_update {
+            let up_dir = crate::config::data_dir().join("updates");
+            let _ = fs::remove_dir_all(&up_dir);
+            fs::create_dir_all(&up_dir).map_err(|e| e.to_string())?;
+            up_dir
+        } else if is_clipboard {
             let cb_dir = crate::config::data_dir()
                 .join("clipboard-files")
                 .join(format!("cb-{transfer_id}"));
@@ -395,6 +403,7 @@ impl BeamReceiverHub {
                 is_folder,
                 is_clipboard,
                 is_live_drag,
+                is_app_update,
                 stream_complete: false,
                 drop_committed_dir: None,
                 staging_dir,
@@ -565,6 +574,7 @@ impl BeamReceiverHub {
                 total_bytes: rx.received_bytes.max(rx.total_bytes),
                 is_folder: rx.is_folder,
                 sent_by_me: false,
+                is_app_update: rx.is_app_update,
                 primary_path,
             },
             committed_paths,
@@ -1101,6 +1111,24 @@ pub fn resolve_drop_target_at(
     (fallback_dir.to_path_buf(), fallback_label.to_string())
 }
 
+/// Replace this running `winglide.exe` in-place on Windows NTFS by renaming the running binary
+/// to `winglide.old.exe` (permitted by Windows while mapped!) and copying `staged_exe` into `current_exe()`.
+pub fn apply_staged_self_update(staged_exe: &Path) -> Result<(), String> {
+    if !staged_exe.is_file() {
+        return Err("Staged update binary missing".into());
+    }
+    let cur = std::env::current_exe().map_err(|e| format!("Cannot locate current_exe: {e}"))?;
+    let old = cur.with_extension("old.exe");
+    let _ = fs::remove_file(&old);
+    fs::rename(&cur, &old).map_err(|e| format!("Failed to move running binary aside: {e}"))?;
+    if let Err(e) = fs::copy(staged_exe, &cur) {
+        let _ = fs::rename(&old, &cur);
+        return Err(format!("Failed to write updated binary: {e}"));
+    }
+    let _ = fs::remove_file(staged_exe);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,6 +1174,7 @@ mod tests {
             manifest.file_count,
             manifest.total_bytes,
             manifest.is_folder,
+            false,
             false,
             false,
             &dst_desktop,
@@ -1208,6 +1237,7 @@ mod tests {
             true,
             false,
             true, // is_live_drag = true!
+            false,
             &fallback_desk,
         )
         .unwrap();
