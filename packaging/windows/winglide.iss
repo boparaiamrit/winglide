@@ -1,15 +1,16 @@
 ; WinGlide for Windows: a per-user installer (no admin prompt required) built with Inno Setup 6.
 ;
-;   iscc /DAppVersion=0.1.0 /DOutputName=winglide-v0.1.0-windows-x64-setup packaging\windows\winglide.iss
+;   iscc /DAppVersion=0.7.3 /DOutputName=winglide-v0.7.3-windows-x64-setup packaging\windows\winglide.iss
 ;
-; Installs winglide.exe to %LOCALAPPDATA%\winglide\bin and adds a Start menu shortcut.
-; Uninstalling removes winglide.exe and shortcuts while keeping paired tokens in %LOCALAPPDATA%\winglide.
+; Installs winglide.exe to %LOCALAPPDATA%\winglide\bin, registers Windows sign-in autostart by default,
+; and adds a Start menu shortcut. Uninstalling removes winglide.exe, shortcuts, and the startup entry
+; while keeping paired laptop tokens in %LOCALAPPDATA%\winglide.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.7.3"
 #endif
 #ifndef OutputName
-  #define OutputName "winglide-setup"
+  #define OutputName "winglide-v0.7.3-windows-x64-setup"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\release"
@@ -25,10 +26,11 @@ AppPublisherURL=https://github.com/boparaiamrit/winglide
 AppSupportURL=https://github.com/boparaiamrit/winglide/issues
 AppUpdatesURL=https://github.com/boparaiamrit/winglide/releases
 VersionInfoVersion={#AppVersion}
-VersionInfoDescription=WinGlide setup
+VersionInfoDescription=WinGlide Windows x64 Setup
 DefaultDirName={localappdata}\winglide\bin
 DisableDirPage=yes
 DisableProgramGroupPage=yes
+UsePreviousTasks=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -44,36 +46,79 @@ CloseApplications=force
 RestartApplications=no
 
 [Messages]
-WelcomeLabel2=This installs WinGlide {#AppVersion}: control up to three Windows laptops and multi-monitor setups seamlessly from one keyboard and mouse over LAN.%n%nPair your laptops once with a 6-digit code and glide across screen edges. No administrator rights are needed.
+WelcomeLabel2=This installs WinGlide {#AppVersion}: control up to three Windows laptops seamlessly from one keyboard, DPI-matched mouse, native folder drag-and-drop, and shared microphone.%n%nWinGlide starts automatically in the system tray when you sign in to Windows. No administrator rights are needed.
 
 [Tasks]
-Name: "autostart"; Description: "Start WinGlide in the system tray when Windows signs in"; Flags: checkedonce
+Name: "autostart"; Description: "Start WinGlide automatically in the system tray when Windows signs in"
+Name: "firewall"; Description: "Allow WinGlide through Windows Defender Firewall (Private & Public Wi-Fi)"
 Name: "desktopicon"; Description: "Add a desktop shortcut"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\winglide.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\WinGlide"; Filename: "{app}\winglide.exe"; Comment: "One keyboard and mouse across three Windows laptops"
-Name: "{autodesktop}\WinGlide"; Filename: "{app}\winglide.exe"; Comment: "One keyboard and mouse across three Windows laptops"; Tasks: desktopicon
+Name: "{autoprograms}\WinGlide"; Filename: "{app}\winglide.exe"; Comment: "One keyboard, mouse, folder drag & shared mic across Windows laptops"
+Name: "{autodesktop}\WinGlide"; Filename: "{app}\winglide.exe"; Comment: "One keyboard, mouse, folder drag & shared mic across Windows laptops"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "WinGlide"; ValueData: """{app}\winglide.exe"" --background"; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "WinGlide"; Flags: deletevalue; Tasks: not autostart
 
 [Run]
-Filename: "{app}\winglide.exe"; Description: "Launch WinGlide"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\winglide.exe"; Description: "Launch WinGlide now"; Flags: postinstall nowait skipifsilent
 
 [Code]
+procedure ConfigureFirewallRule(AppExe: String);
+var
+  Cmd: String;
+  Code: Integer;
+begin
+  Cmd := '/C netsh advfirewall firewall delete rule name="WinGlide" >nul 2>&1 & ' +
+         'netsh advfirewall firewall delete rule name="winglide.exe" program="' + AppExe + '" >nul 2>&1 & ' +
+         'netsh advfirewall firewall delete rule name="WinGlide — Multi-Laptop Windows Keyboard & Mouse Bridge" program="' + AppExe + '" >nul 2>&1 & ' +
+         'netsh advfirewall firewall add rule name="WinGlide" dir=in action=allow profile=private,public program="' + AppExe + '" enable=yes >nul 2>&1';
+  if IsAdmin then
+    Exec(ExpandConstant('{cmd}'), Cmd, '', SW_HIDE, ewWaitUntilTerminated, Code)
+  else if not WizardSilent then
+    ShellExec('runas', ExpandConstant('{cmd}'), Cmd, '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
   Exec('taskkill.exe', '/F /IM winglide.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(350);
   Result := '';
 end;
 
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('firewall') then
+    ConfigureFirewallRule(ExpandConstant('{app}\winglide.exe'));
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  Code: Integer;
+begin
+  Exec('taskkill.exe', '/F /IM winglide.exe', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(250);
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'WinGlide');
+    if IsAdmin then
+      Exec(ExpandConstant('{cmd}'), '/C netsh advfirewall firewall delete rule name="WinGlide" >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  end;
   if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
     MsgBox('WinGlide has been removed. Paired laptop keys and settings remain in ' +
       ExpandConstant('{localappdata}\winglide') + '. Delete that folder to remove them too.', mbInformation, MB_OK);

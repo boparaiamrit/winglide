@@ -2336,7 +2336,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     field(
                         p,
                         "Start Automatically with Windows",
-                        None,
+                        Some("Enabled by default — launches WinGlide silently in the system tray at login"),
                         switch("sw-autostart", p, autostart).on_click(|_, _, cx| {
                             crate::toggle_autostart(cx);
                         }),

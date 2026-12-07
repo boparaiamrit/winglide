@@ -257,6 +257,8 @@ pub struct AppConfig {
     pub auto_direct_link: bool,
     #[serde(default = "default_true")]
     pub ble_discovery: bool,
+    #[serde(default = "default_true")]
+    pub start_at_login: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -296,6 +298,7 @@ impl Default for AppConfig {
             sync_clipboard_files: false,
             auto_direct_link: true,
             ble_discovery: true,
+            start_at_login: true,
             theme: "system".into(),
             close_hint_seen: false,
             peers: Vec::new(),
@@ -592,8 +595,12 @@ pub const TRIGGER_VK_CHOICES: &[(u16, &str)] = &[
 
 pub fn firewall_powershell_command(port: u16) -> String {
     let fast_udp = port.saturating_add(1);
+    let exe = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| r"$env:LOCALAPPDATA\winglide\bin\winglide.exe".into());
     format!(
-        "New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Direct UDP & Discovery' -Direction Inbound -Profile Private -Action Allow -Protocol UDP -LocalPort {port},{fast_udp}"
+        "Get-NetFirewallRule | Where-Object {{ $_.DisplayName -match 'WinGlide|winglide' -and $_.Action -eq 'Block' }} | Remove-NetFirewallRule; Remove-NetFirewallRule -DisplayName 'WinGlide App','WinGlide LAN','WinGlide Direct UDP & Discovery' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'WinGlide App' -Direction Inbound -Profile Private,Public -Action Allow -Program '{exe}'; New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private,Public -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Direct UDP & Discovery' -Direction Inbound -Profile Private,Public -Action Allow -Protocol UDP -LocalPort {port},{fast_udp}"
     )
 }
 
@@ -609,6 +616,10 @@ pub fn open_folder(path: &Path) {
 
 #[cfg(not(windows))]
 pub fn open_folder(_path: &Path) {}
+
+pub fn autostart_command_for(exe: &Path) -> String {
+    format!("\"{}\" --background", exe.display())
+}
 
 #[cfg(windows)]
 pub fn is_autostart_enabled() -> bool {
@@ -636,7 +647,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     if enable {
         let exe = std::env::current_exe().map_err(|e| format!("Cannot locate winglide.exe: {e}"))?;
-        let value = format!("\"{}\" --background", exe.display());
+        let value = autostart_command_for(&exe);
         let status = std::process::Command::new("reg")
             .args([
                 "add", run_key, "/v", "WinGlide", "/t", "REG_SZ", "/d", &value, "/f",
@@ -661,6 +672,18 @@ pub fn set_autostart(_enable: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Ensure Start-at-Windows-Login is registered by default (`--background` pointing to the active
+/// `winglide.exe`) whenever `cfg.start_at_login` is true and we are not running in portable mode.
+pub fn sync_autostart_on_boot(cfg: &AppConfig) -> bool {
+    if is_portable_mode() {
+        return is_autostart_enabled();
+    }
+    if cfg.start_at_login {
+        let _ = set_autostart(true);
+    }
+    is_autostart_enabled()
+}
+
 /// Spawn a fresh instance of `winglide.exe --restarting` so the caller can exit cleanly and reload.
 pub fn spawn_self_restart(background_only: bool) {
     if let Ok(exe) = std::env::current_exe() {
@@ -679,5 +702,28 @@ pub fn spawn_self_restart(background_only: bool) {
             cmd.creation_flags(0x0800_0000);
         }
         let _ = cmd.spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_at_login_is_enabled_by_default_and_respects_user_opt_out() {
+        assert!(AppConfig::default().start_at_login);
+
+        let legacy: AppConfig = serde_json::from_str("{}").expect("parse legacy config");
+        assert!(legacy.start_at_login);
+
+        let opted_out: AppConfig =
+            serde_json::from_str(r#"{"start_at_login": false}"#).expect("parse opt-out config");
+        assert!(!opted_out.start_at_login);
+
+        let exe = Path::new(r"C:\Users\demo\AppData\Local\winglide\bin\winglide.exe");
+        assert_eq!(
+            autostart_command_for(exe),
+            r#""C:\Users\demo\AppData\Local\winglide\bin\winglide.exe" --background"#
+        );
     }
 }

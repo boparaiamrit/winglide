@@ -22,7 +22,7 @@ mod win_input;
 // GPUI's `actions!` macro expands `gpui::`; alias `gpui_kit` as `gpui` just like `tez-app` & `voicebar`.
 extern crate gpui_kit as gpui;
 
-use crate::config::{AppConfig, INSTANCE_PORT, is_autostart_enabled, set_autostart};
+use crate::config::{AppConfig, INSTANCE_PORT, set_autostart};
 use crate::mesh::{MeshCommand, MeshHandle, MeshSnapshot};
 use crate::overlay::GlowWindowState;
 use crate::tray::{Tray, TrayAction, TrayMood};
@@ -174,6 +174,7 @@ pub fn toggle_autostart(cx: &mut App) {
     match set_autostart(target) {
         Ok(()) => {
             cx.global_mut::<AppState>().autostart = target;
+            update_cfg(cx, move |c| c.start_at_login = target);
             notify(
                 cx,
                 ui::Tone::Ok,
@@ -715,7 +716,11 @@ fn main() {
     }
 
     let initial_snap = mesh.snapshot.read().unwrap().clone();
-    let autostart = is_autostart_enabled();
+    let autostart = if demo_mode {
+        true
+    } else {
+        config::sync_autostart_on_boot(&initial_snap.config)
+    };
 
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
