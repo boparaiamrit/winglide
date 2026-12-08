@@ -462,7 +462,33 @@ pub fn configure_realtime_udp_socket(sock: &UdpSocket) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn configure_realtime_udp_socket(sock: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+    const NET_SERVICE_TYPE_VO: libc::c_int = 3;
+    let fd = sock.as_raw_fd();
+    unsafe {
+        let tos: libc::c_int = 0xB8;
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let svc: libc::c_int = NET_SERVICE_TYPE_VO;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            SO_NET_SERVICE_TYPE,
+            &svc as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn configure_realtime_udp_socket(_sock: &UdpSocket) {}
 
 /// Enumerate all active local IPv4 interfaces classified as `(ip, "wfd" | "wired" | "udp_lan")`.
@@ -566,7 +592,66 @@ unsafe fn pwstr_to_string(ptr: *const u16) -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn enumerate_local_candidate_ips(wfd_extra: &[String]) -> Vec<(String, String)> {
+    use std::ffi::CStr;
+
+    let mut results: Vec<(String, String)> = Vec::new();
+    for ip in wfd_extra {
+        if !ip.is_empty() && !results.iter().any(|(x, _)| x == ip) {
+            results.push((ip.clone(), "wfd".into()));
+        }
+    }
+
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return results;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            let is_up = (flags & libc::IFF_UP) != 0;
+            let is_loop = (flags & libc::IFF_LOOPBACK) != 0;
+            if is_up && !is_loop && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+                let sa_family = (*ifa.ifa_addr).sa_family as i32;
+                if sa_family == libc::AF_INET {
+                    let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                    let skip = name.starts_with("utun")
+                        || name.starts_with("ipsec")
+                        || name.starts_with("awdl")
+                        || name.starts_with("llw")
+                        || name.starts_with("anpi")
+                        || name.starts_with("gif")
+                        || name.starts_with("stf")
+                        || name.starts_with("vmenet");
+                    if !skip {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let octets = sin.sin_addr.s_addr.to_ne_bytes();
+                        let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+                        if !ip.is_loopback() && !ip.is_unspecified() {
+                            let ip_s = ip.to_string();
+                            let tag = if name.starts_with("bridge") {
+                                "wired"
+                            } else {
+                                "udp_lan"
+                            };
+                            if !results.iter().any(|(x, _)| x == &ip_s) {
+                                results.push((ip_s, tag.into()));
+                            }
+                        }
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    results
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn enumerate_local_candidate_ips(wfd_extra: &[String]) -> Vec<(String, String)> {
     wfd_extra
         .iter()

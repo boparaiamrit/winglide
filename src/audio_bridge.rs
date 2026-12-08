@@ -31,6 +31,8 @@ const VIRTUAL_CABLE_KEYWORDS: &[&str] = &[
     "virtual audio",
     "virtual cable",
     "steam streaming microphone",
+    "blackhole",
+    "loopback",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1124,7 +1126,14 @@ pub fn open_sound_control_panel_recording() {
         .spawn();
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn open_sound_control_panel_recording() {
+    let _ = std::process::Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.Sound-Settings.extension")
+        .spawn();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_sound_control_panel_recording() {}
 
 /// Provision & dynamically label the shared virtual microphone in Windows Control Panel (`mmsys.cpl`)

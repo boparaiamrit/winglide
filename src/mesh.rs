@@ -26,10 +26,10 @@ use crate::file_beam::{
     MAX_CLIPBOARD_FILES_BYTES, ManifestItem, TransferProgressView,
 };
 use crate::protocol::{
-    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050,
-    PROTO_CAPS_V060, PROTO_CAPS_V070, PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg,
-    read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
-    write_pair_msg,
+    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_CROSS_OS,
+    PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050, PROTO_CAPS_V060, PROTO_CAPS_V070, PairWireMsg,
+    PeerDiagReport, PeerOs, WireMsg, read_encrypted_msg, read_encrypted_msg_reuse, read_pair_msg,
+    write_encrypted_msg, write_encrypted_msg_reuse, write_pair_msg,
 };
 use crate::win_input::{
     CaptureControl, CapturedEvent, InputDriver, LIVE_GHOST_OFFSET_X, LIVE_GHOST_OFFSET_Y,
@@ -243,6 +243,7 @@ enum InternalEvent {
         monitors: Vec<MonitorRect>,
         paired_ids: Vec<String>,
         peer_caps: u32,
+        peer_os: PeerOs,
         tx: Sender<WireMsg>,
     },
     OutLinkMsg {
@@ -261,6 +262,7 @@ enum InternalEvent {
         port: u16,
         paired_ids: Vec<String>,
         peer_caps: u32,
+        peer_os: PeerOs,
         tx: Sender<WireMsg>,
     },
     InLinkMsg {
@@ -928,6 +930,7 @@ fn handle_incoming_pair_exchange(
         allow_drive: true,
         paired_at: config::unix_now(),
         hw_mac,
+        os: PeerOs::Unknown,
         paired_with: Vec::new(),
     };
 
@@ -1115,6 +1118,7 @@ fn run_join_pair_client(
                 allow_drive: true,
                 paired_at: config::unix_now(),
                 hw_mac,
+                os: PeerOs::Unknown,
                 paired_with: Vec::new(),
             };
             let _ = ev_tx.send(InternalEvent::PairCompleted {
@@ -1196,6 +1200,7 @@ fn run_inbound_link(
         port,
         paired_ids: remote_paired,
         proto_caps: remote_caps,
+        os: remote_os,
         ..
     }) = read_encrypted_msg(&mut stream, &mut opener, 8192)
     else {
@@ -1216,7 +1221,9 @@ fn run_inbound_link(
                 proto_caps: PROTO_CAPS_V050
                     | PROTO_CAPS_NO_SPEAKER_ECHO
                     | PROTO_CAPS_V060
-                    | PROTO_CAPS_V070,
+                    | PROTO_CAPS_V070
+                    | PROTO_CAPS_CROSS_OS,
+                os: PeerOs::current(),
             },
         );
         return;
@@ -1233,7 +1240,9 @@ fn run_inbound_link(
         proto_caps: PROTO_CAPS_V050
             | PROTO_CAPS_NO_SPEAKER_ECHO
             | PROTO_CAPS_V060
-            | PROTO_CAPS_V070,
+            | PROTO_CAPS_V070
+            | PROTO_CAPS_CROSS_OS,
+        os: PeerOs::current(),
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1256,6 +1265,7 @@ fn run_inbound_link(
         port,
         paired_ids: remote_paired,
         peer_caps: remote_caps,
+        peer_os: remote_os,
         tx: out_tx.clone(),
     });
 
@@ -1389,7 +1399,9 @@ fn run_outbound_link(
         proto_caps: PROTO_CAPS_V050
             | PROTO_CAPS_NO_SPEAKER_ECHO
             | PROTO_CAPS_V060
-            | PROTO_CAPS_V070,
+            | PROTO_CAPS_V070
+            | PROTO_CAPS_CROSS_OS,
+        os: PeerOs::current(),
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -1404,6 +1416,7 @@ fn run_outbound_link(
         paired_ids: remote_paired,
         error,
         proto_caps: remote_caps,
+        os: remote_os,
     }) = read_encrypted_msg(&mut stream, &mut opener, 8192)
     else {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
@@ -1454,6 +1467,7 @@ fn run_outbound_link(
         monitors,
         paired_ids: remote_paired,
         peer_caps: remote_caps,
+        peer_os: remote_os,
         tx: out_tx.clone(),
     });
 
@@ -1878,6 +1892,16 @@ fn run_coordinator_loop(
                         next_cfg.double_tap_ms,
                     );
                     st.config = next_cfg;
+                    let active_peer = st
+                        .driving_peer
+                        .clone()
+                        .or_else(|| st.driven_by.as_ref().map(|(id, _)| id.clone()));
+                    if let Some(pid) = active_peer {
+                        capture_ctl.adapt_os_shortcuts.store(
+                            should_adapt_shortcuts(&st, &pid),
+                            Ordering::Relaxed,
+                        );
+                    }
                     let _ = st.config.save_to(&st.settings_path);
                 }
                 MeshCommand::AssignSide { peer_id, side } => {
@@ -2812,6 +2836,7 @@ fn run_coordinator_loop(
                             monitors,
                             paired_ids,
                             peer_caps,
+                            peer_os,
                             tx,
                         } => {
                             dirty = true;
@@ -2819,6 +2844,9 @@ fn run_coordinator_loop(
                             if let Some(p) = st.config.peers.iter_mut().find(|p| p.id == peer_id) {
                                 p.name = name.clone();
                                 p.paired_with = paired_ids;
+                                if peer_os != PeerOs::Unknown {
+                                    p.os = peer_os;
+                                }
                             }
                             if st.config.auto_direct_link && fast_udp_port > 0 {
                                 let _ = tx.send(build_direct_offer(
@@ -3156,6 +3184,7 @@ fn run_coordinator_loop(
                             port,
                             paired_ids,
                             peer_caps,
+                            peer_os,
                             tx,
                             ..
                         } => {
@@ -3164,6 +3193,10 @@ fn run_coordinator_loop(
                             if let Some(p) = st.config.peers.iter_mut().find(|p| p.id == peer_id) {
                                 p.name = name;
                                 p.paired_with = paired_ids;
+                                if peer_os != PeerOs::Unknown && p.os != peer_os {
+                                    p.os = peer_os;
+                                    saved = true;
+                                }
                                 if port > 0
                                     && !p.host_pinned
                                     && !host_ip.is_empty()
@@ -3607,8 +3640,15 @@ fn run_coordinator_loop(
                                     let cur_ghost_lbl = rx_live_drag
                                         .as_ref()
                                         .map(|(g, _, _)| g.target_label.clone());
-                                    if st.driven_by != was_driven || cur_ghost_lbl != prev_ghost_lbl
-                                    {
+                                    if st.driven_by != was_driven {
+                                        if let Some((ref pid, _)) = st.driven_by {
+                                            capture_ctl.adapt_os_shortcuts.store(
+                                                should_adapt_shortcuts(&st, pid),
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                        dirty = true;
+                                    } else if cur_ghost_lbl != prev_ghost_lbl {
                                         dirty = true;
                                     }
                                 }
@@ -4587,6 +4627,24 @@ fn pick_shortcut_peer(st: &SharedCore) -> Option<String> {
         .map(|p| p.id.clone())
 }
 
+fn should_adapt_shortcuts(st: &SharedCore, peer_id: &str) -> bool {
+    if !st.config.adapt_os_shortcuts {
+        return false;
+    }
+    let peer_os = st
+        .config
+        .peers
+        .iter()
+        .find(|p| p.id == peer_id)
+        .map(|p| p.os)
+        .unwrap_or(PeerOs::Unknown);
+    let effective_peer = match peer_os {
+        PeerOs::Unknown => PeerOs::Windows,
+        other => other,
+    };
+    effective_peer != PeerOs::current()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_driving_peer(
     st: &mut SharedCore,
@@ -4651,6 +4709,9 @@ fn start_driving_peer(
     st.last_target_peer = Some(peer_id.to_string());
     st.frac_x = 0.0;
     st.frac_y = 0.0;
+    capture_ctl
+        .adapt_os_shortcuts
+        .store(should_adapt_shortcuts(st, peer_id), Ordering::Relaxed);
     capture_ctl.set_redirecting(true);
 }
 
@@ -5166,6 +5227,7 @@ fn handle_inbound_peer_msg(
                 st.driven_reach.clear();
                 if st.config.clipboard_sync {
                     let tx_cb = ev_tx.clone();
+                    let pid_cb = peer_id.to_string();
                     clipboard_worker.capture_async(peer_id.to_string(), move |pid, payload| {
                         let _ = tx_cb.send(InternalEvent::ClipboardCaptured {
                             peer_id: pid,
@@ -5173,6 +5235,20 @@ fn handle_inbound_peer_msg(
                             via_inbound: true,
                         });
                     });
+                    if enable_live_io && st.config.sync_clipboard_files {
+                        let tx_cf = ev_tx.clone();
+                        thread::spawn(move || {
+                            let paths = file_beam::read_clipboard_hdrop();
+                            if !paths.is_empty() {
+                                let h = file_beam::hash_path_list(&paths);
+                                let _ = tx_cf.send(InternalEvent::ClipboardFilesCaptured {
+                                    peer_id: pid_cb,
+                                    hash: h,
+                                    paths,
+                                });
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -6201,5 +6277,89 @@ mod tests {
             PROTO_CAPS_V050,
             &diags
         ));
+    }
+
+    #[test]
+    fn cross_os_shortcut_adaptation_matches_peer_os() {
+        let mut st = SharedCore {
+            config: AppConfig::default(),
+            settings_path: PathBuf::from("settings.json"),
+            pair_host: None,
+            out_links: BTreeMap::new(),
+            in_links: BTreeMap::new(),
+            nearby: BTreeMap::new(),
+            driving_peer: None,
+            driven_by: None,
+            driven_last_input_at: Instant::now(),
+            driven_reach: Vec::new(),
+            driven_resistance_px: 120,
+            driven_owner_dpi: 96,
+            driven_frac_x: 0.0,
+            driven_frac_y: 0.0,
+            driven_press_pos: None,
+            driven_press_probed: false,
+            driven_drag_paths: Vec::new(),
+            route_counter: 1,
+            seq_counter: 0,
+            last_target_peer: None,
+            frac_x: 0.0,
+            frac_y: 0.0,
+            last_clipboard_hash_by_peer: BTreeMap::new(),
+            last_hdrop_hash_by_peer: BTreeMap::new(),
+            beam_dest_override: None,
+            glow: None,
+            pair_notice: None,
+            logs: VecDeque::new(),
+        };
+        st.config.peers.push(PeerEntry {
+            id: "win-peer".into(),
+            name: "Win-Laptop".into(),
+            label: String::new(),
+            host: "192.168.1.20".into(),
+            host_pinned: false,
+            port: 24840,
+            token: "tok".into(),
+            side: Some(Side::Right),
+            source_monitor: None,
+            side_set_at: 1,
+            side_by: String::new(),
+            send_enabled: true,
+            allow_drive: true,
+            paired_at: 1,
+            hw_mac: String::new(),
+            os: PeerOs::Windows,
+            paired_with: Vec::new(),
+        });
+        st.config.peers.push(PeerEntry {
+            id: "mac-peer".into(),
+            name: "Mac-Studio".into(),
+            label: String::new(),
+            host: "192.168.1.21".into(),
+            host_pinned: false,
+            port: 24840,
+            token: "tok".into(),
+            side: Some(Side::Left),
+            source_monitor: None,
+            side_set_at: 1,
+            side_by: String::new(),
+            send_enabled: true,
+            allow_drive: true,
+            paired_at: 1,
+            hw_mac: String::new(),
+            os: PeerOs::Macos,
+            paired_with: Vec::new(),
+        });
+
+        st.config.adapt_os_shortcuts = true;
+        if cfg!(target_os = "macos") {
+            assert!(should_adapt_shortcuts(&st, "win-peer"));
+            assert!(!should_adapt_shortcuts(&st, "mac-peer"));
+        } else if cfg!(target_os = "windows") {
+            assert!(!should_adapt_shortcuts(&st, "win-peer"));
+            assert!(should_adapt_shortcuts(&st, "mac-peer"));
+        }
+        st.config.adapt_os_shortcuts = false;
+        assert!(!should_adapt_shortcuts(&st, "win-peer"));
+        assert!(!should_adapt_shortcuts(&st, "mac-peer"));
     }
 }

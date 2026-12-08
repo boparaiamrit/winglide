@@ -1960,6 +1960,7 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
             let code = match *vk {
                 0xA3 => "rctrl",
                 0xA5 => "ralt",
+                0x5C => "rcmd",
                 _ => "rshift",
             };
             (code, *lbl)
@@ -1967,6 +1968,7 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
         .collect();
     let cur_trig = match cfg.trigger_vk {
         0xA5 => "ralt",
+        0x5C => "rcmd",
         0xA1 => "rshift",
         _ => "rctrl",
     };
@@ -1974,6 +1976,8 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let drag_on = cfg.block_while_dragging;
     let fs_on = cfg.hold_fullscreen;
     let cb_on = cfg.clipboard_sync;
+    let cb_files_on = cfg.sync_clipboard_files;
+    let adapt_keys_on = cfg.adapt_os_shortcuts;
     let glow_on = cfg.edge_glow;
     let dpi_on = cfg.dpi_aware_pointer;
 
@@ -2011,6 +2015,51 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                 .child(h1(p, "Mouse & Microphone"))
                 .child(sub(p, "Simple controls for cursor speed, screen edges, and shared microphone.")),
         )
+        .when(cfg!(target_os = "macos") && !crate::mac_input::is_accessibility_trusted(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(p.amber)
+                    .bg(p.amber_soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("macOS Accessibility Permission Required"),
+                            )
+                            .child(muted(
+                                p,
+                                "Allow WinGlide in System Settings -> Privacy & Security -> Accessibility so cursor crossing and keyboard control work.",
+                            )),
+                    )
+                    .child(
+                        button(
+                            "btn-mac-ax",
+                            p,
+                            Kind::Primary,
+                            true,
+                            Some("shield"),
+                            Some("Open Accessibility Settings"),
+                        )
+                        .on_click(|_, _, _| crate::mac_input::open_accessibility_settings()),
+                    ),
+            )
+        })
         .child(shared_mic_card(p, &snap, "pg"))
         .child(
             cardbox(p).child(rows(
@@ -2092,9 +2141,27 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     field(
                         p,
                         "Sync Copy & Paste",
-                        Some("Copy text or screenshots on one laptop and paste on the other"),
+                        Some("Copy text or screenshots on one computer and paste on the other"),
                         switch("sw-cb", p, cb_on).on_click(move |_, _, cx| {
                             update_cfg(cx, move |c| c.clipboard_sync = !cb_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Sync File & Folder Copy-Paste",
+                        Some("Copy files or folders (Ctrl+C / Cmd+C) and paste across Windows & Mac"),
+                        switch("sw-cb-files", p, cb_files_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.sync_clipboard_files = !cb_files_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Adapt Mac / Windows Shortcuts (Ctrl <-> Cmd)",
+                        Some("Automatically makes Ctrl act like Cmd on Mac and Cmd act like Ctrl on Windows"),
+                        switch("sw-adapt-keys", p, adapt_keys_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.adapt_os_shortcuts = !adapt_keys_on);
                         }),
                     )
                     .into_any_element(),
@@ -2133,6 +2200,7 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                                 Rc::new(|v, cx| {
                                     let vk = match v.as_str() {
                                         "ralt" => 0xA5,
+                                        "rcmd" => 0x5C,
                                         "rshift" => 0xA1,
                                         _ => 0xA3,
                                     };
@@ -2335,7 +2403,11 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                     .into_any_element(),
                     field(
                         p,
-                        "Start Automatically with Windows",
+                        if cfg!(target_os = "macos") {
+                            "Start Automatically at Login"
+                        } else {
+                            "Start Automatically with Windows"
+                        },
                         Some("Enabled by default — launches WinGlide silently in the system tray at login"),
                         switch("sw-autostart", p, autostart).on_click(|_, _, cx| {
                             crate::toggle_autostart(cx);
@@ -2363,7 +2435,9 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         p,
                         "Settings & Log Files",
                         Some(if config::is_portable_mode() {
-                            "Portable folder beside winglide.exe"
+                            "Portable folder beside winglide executable"
+                        } else if cfg!(target_os = "macos") {
+                            "~/Library/Application Support/winglide"
                         } else {
                             "%LOCALAPPDATA%\\winglide"
                         }),
@@ -2371,13 +2445,15 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                             .flex()
                             .flex_row()
                             .gap(px(8.))
-                            .child(
-                                button("btn-copy-fw", p, Kind::Ghost, true, Some("terminal"), Some("Copy Firewall Rule"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(fw_copy.clone()));
-                                        notify(cx, Tone::Ok, "Copied PowerShell firewall command");
-                                    }),
-                            )
+                            .when(cfg!(windows), |d| {
+                                d.child(
+                                    button("btn-copy-fw", p, Kind::Ghost, true, Some("terminal"), Some("Copy Firewall Rule"))
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(fw_copy.clone()));
+                                            notify(cx, Tone::Ok, "Copied PowerShell firewall command");
+                                        }),
+                                )
+                            })
                             .child(
                                 button("btn-open-dir", p, Kind::Secondary, true, None, Some("Open Folder"))
                                     .on_click(|_, _, _| config::open_folder(&config::data_dir())),

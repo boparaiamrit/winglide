@@ -12,6 +12,7 @@ mod crypto;
 mod direct_radio;
 mod edge;
 mod file_beam;
+mod mac_input;
 mod mesh;
 mod overlay;
 mod protocol;
@@ -26,7 +27,10 @@ use crate::config::{AppConfig, INSTANCE_PORT, set_autostart};
 use crate::mesh::{MeshCommand, MeshHandle, MeshSnapshot};
 use crate::overlay::GlowWindowState;
 use crate::tray::{Tray, TrayAction, TrayMood};
+#[cfg(windows)]
 use crate::win_input::{CaptureControl, Win32Driver, start_win32_capture_thread};
+#[cfg(not(windows))]
+use crate::win_input::CaptureControl;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use std::borrow::Cow;
@@ -612,10 +616,15 @@ fn main() {
     };
     let capture_ctl = Arc::new(CaptureControl::default());
     let (cap_tx, cap_rx) = mpsc::channel();
-    if !demo_mode
-        && let Err(e) = start_win32_capture_thread(Arc::clone(&capture_ctl), cap_tx)
-    {
-        eprintln!("winglide warning: {e}");
+    if !demo_mode {
+        #[cfg(windows)]
+        if let Err(e) = start_win32_capture_thread(Arc::clone(&capture_ctl), cap_tx) {
+            eprintln!("winglide warning: {e}");
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(e) = mac_input::start_mac_capture_thread(Arc::clone(&capture_ctl), cap_tx) {
+            eprintln!("winglide warning: {e}");
+        }
     }
 
     let settings_path = if demo_mode {
@@ -643,12 +652,19 @@ fn main() {
             (1280, 720),
         ))
     } else {
-        Arc::new(Win32Driver::new())
+        #[cfg(target_os = "macos")]
+        {
+            Arc::new(mac_input::MacDriver::new(Arc::clone(&capture_ctl)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Arc::new(Win32Driver::new())
+        }
     };
     let mesh = mesh::start_mesh(
         cfg.clone(),
         settings_path,
-        driver,
+        Arc::clone(&driver),
         cap_rx,
         Arc::clone(&capture_ctl),
         !demo_mode,
@@ -661,7 +677,7 @@ fn main() {
         mesh::start_mesh(
             alt,
             config::settings_file_path(),
-            Arc::new(Win32Driver::new()),
+            driver,
             dummy_rx,
             capture_ctl,
             false,
@@ -829,6 +845,7 @@ fn build_demo_config() -> AppConfig {
                 allow_drive: true,
                 paired_at: 1,
                 hw_mac: String::new(),
+                os: crate::protocol::PeerOs::Windows,
                 paired_with: vec!["peer-right-demo-0002".into()],
             },
             PeerEntry {
@@ -847,6 +864,7 @@ fn build_demo_config() -> AppConfig {
                 allow_drive: true,
                 paired_at: 1,
                 hw_mac: String::new(),
+                os: crate::protocol::PeerOs::Windows,
                 paired_with: vec!["peer-left-demo-0001".into()],
             },
         ],

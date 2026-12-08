@@ -789,7 +789,36 @@ pub fn read_clipboard_hdrop() -> Vec<PathBuf> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_hdrop() -> Vec<PathBuf> {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL};
+    use objc2_foundation::NSURL;
+
+    let mut out = Vec::new();
+    let pb = NSPasteboard::generalPasteboard();
+    let Some(items) = pb.pasteboardItems() else {
+        return out;
+    };
+    let file_url_type = unsafe { NSPasteboardTypeFileURL };
+    for item in items {
+        if let Some(url_str) = item.stringForType(file_url_type)
+            && let Some(url) = NSURL::URLWithString(&url_str)
+            && url.isFileURL()
+            && let Some(path_ns) = url.path()
+        {
+            let pb = PathBuf::from(path_ns.to_string());
+            if pb.exists() && !out.contains(&pb) {
+                out.push(pb);
+                if out.len() >= 128 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn read_clipboard_hdrop() -> Vec<PathBuf> {
     Vec::new()
 }
@@ -853,7 +882,30 @@ pub fn write_clipboard_hdrop(paths: &[PathBuf]) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn write_clipboard_hdrop(paths: &[PathBuf]) -> bool {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::{NSPasteboard, NSPasteboardWriting};
+    use objc2_foundation::{NSArray, NSString, NSURL};
+
+    if paths.is_empty() {
+        return false;
+    }
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    let mut urls = Vec::with_capacity(paths.len());
+    for p in paths {
+        let s = NSString::from_str(&p.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&s);
+        let writer: objc2::rc::Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(url);
+        urls.push(writer);
+    }
+    let arr = NSArray::from_retained_slice(&urls);
+    pb.writeObjects(&arr)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn write_clipboard_hdrop(_paths: &[PathBuf]) -> bool {
     false
 }
@@ -933,7 +985,23 @@ pub fn show_windows_tray_notification(title: &str, body: &str) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn show_windows_tray_notification(title: &str, body: &str) {
+    let t = title.to_string();
+    let b = body.to_string();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv\ndisplay notification (item 1 of argv) with title (item 2 of argv)\nend run",
+                &b,
+                &t,
+            ])
+            .output();
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn show_windows_tray_notification(_title: &str, _body: &str) {}
 
 /// Open modern Windows 11 Explorer Folder Picker (`IFileOpenDialog` `FOS_PICKFOLDERS`) on an STA thread.
@@ -972,7 +1040,29 @@ where
     });
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn spawn_pick_folder_dialog<F>(on_picked: F)
+where
+    F: FnOnce(PathBuf) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        if let Ok(out) = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"Select a folder to send via WinGlide\")",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !chosen.is_empty() {
+                on_picked(PathBuf::from(chosen));
+            }
+        }
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn spawn_pick_folder_dialog<F>(_on_picked: F)
 where
     F: FnOnce(PathBuf) + Send + 'static,

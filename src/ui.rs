@@ -10,6 +10,9 @@ pub const BODY: f32 = 14.0;
 pub const MONO: &str = "JetBrains Mono";
 
 pub fn sans() -> &'static str {
+    if cfg!(target_os = "macos") {
+        return "Inter";
+    }
     static F: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     F.get_or_init(|| {
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());

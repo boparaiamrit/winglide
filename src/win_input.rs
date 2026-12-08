@@ -45,6 +45,8 @@ pub struct CaptureControl {
     pub trigger_style: AtomicU8, // 0 = DoubleTap, 1 = Hold
     pub double_tap_ms: AtomicU32,
     pub held_buttons_mask: AtomicU8,
+    /// When `true`, adapt OS shortcut modifiers (`Ctrl <-> Command`, `Win <-> Control`) for cross-OS Windows <-> macOS links.
+    pub adapt_os_shortcuts: AtomicBool,
     /// Live empirical calibration gain (`1000` = `1.000×`) matching this PC's exact OS cursor speed (including Logitech G HUB / DPI).
     pub calibrated_gain_x1000: AtomicU32,
 }
@@ -61,6 +63,7 @@ impl Default for CaptureControl {
             trigger_style: AtomicU8::new(0),
             double_tap_ms: AtomicU32::new(300),
             held_buttons_mask: AtomicU8::new(0),
+            adapt_os_shortcuts: AtomicBool::new(true),
             calibrated_gain_x1000: AtomicU32::new(1000),
         }
     }
@@ -260,12 +263,14 @@ impl InputDriver for VirtualDriver {
 // Win32Driver (Production Windows driver)
 // =========================================================================
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Default)]
 struct HeldInjected {
     keys: HashSet<(u16, u16, bool)>,
     buttons: HashSet<MouseBtn>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct CachedDesktopGeom {
     monitors: Vec<MonitorRect>,
     vx: i32,
@@ -288,6 +293,7 @@ impl Default for CachedDesktopGeom {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Default)]
 pub struct Win32Driver {
     held: Mutex<HeldInjected>,
@@ -1235,6 +1241,7 @@ pub fn start_win32_capture_thread(
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn start_win32_capture_thread(
     _ctl: Arc<CaptureControl>,
     _tx: Sender<CapturedEvent>,
@@ -1532,5 +1539,10 @@ pub fn style_click_through_popups() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn style_click_through_popups() {
+    crate::mac_input::style_mac_popup_windows();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn style_click_through_popups() {}

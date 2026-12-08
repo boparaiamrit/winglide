@@ -21,6 +21,37 @@ pub const PROTO_CAPS_NO_SPEAKER_ECHO: u32 = 0x0002;
 pub const PROTO_CAPS_V060: u32 = 0x0004;
 /// Advertises `v0.7.0+` native Windows OLE `SHDoDragDrop` cross-screen folder carry.
 pub const PROTO_CAPS_V070: u32 = 0x0008;
+/// Advertises cross-OS platform identity & shortcut adaptation support (`v0.8.0+`).
+pub const PROTO_CAPS_CROSS_OS: u32 = 0x0010;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerOs {
+    #[default]
+    Unknown,
+    Windows,
+    Macos,
+}
+
+impl PeerOs {
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Macos => "macOS",
+            Self::Unknown => "Windows",
+        }
+    }
+}
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -157,6 +188,8 @@ pub enum WireMsg {
         paired_ids: Vec<String>,
         #[serde(default)]
         proto_caps: u32,
+        #[serde(default)]
+        os: PeerOs,
     },
     Welcome {
         version: u8,
@@ -171,6 +204,8 @@ pub enum WireMsg {
         error: Option<String>,
         #[serde(default)]
         proto_caps: u32,
+        #[serde(default)]
+        os: PeerOs,
     },
     Arrangement {
         side_facing_you: Option<Side>,
