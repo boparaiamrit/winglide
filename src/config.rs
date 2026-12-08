@@ -156,7 +156,9 @@ pub struct PeerEntry {
     pub paired_at: u64,
     #[serde(default)]
     pub hw_mac: String,
-    /// IDs of other Windows laptops that this peer is also paired with (for 3-PC mesh checks).
+    #[serde(default)]
+    pub os: crate::protocol::PeerOs,
+    /// IDs of other laptops that this peer is also paired with (for 3-PC mesh checks).
     #[serde(default)]
     pub paired_with: Vec<String>,
 }
@@ -181,7 +183,11 @@ fn default_resistance() -> u32 {
     120
 }
 fn default_trigger_vk() -> u16 {
-    0xA3 // VK_RCONTROL (Right Ctrl)
+    if cfg!(target_os = "macos") {
+        0xA5 // Right Option (Alt) — present on every MacBook keyboard
+    } else {
+        0xA3 // VK_RCONTROL (Right Ctrl)
+    }
 }
 fn default_tap_ms() -> u32 {
     300
@@ -218,6 +224,8 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub clipboard_sync: bool,
     #[serde(default = "default_true")]
+    pub adapt_os_shortcuts: bool,
+    #[serde(default = "default_true")]
     pub shortcut_enabled: bool,
     #[serde(default = "default_trigger_vk")]
     pub trigger_vk: u16,
@@ -251,7 +259,7 @@ pub struct AppConfig {
     pub beam_dest: BeamDest,
     #[serde(default = "default_true")]
     pub edge_folder_drag: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub sync_clipboard_files: bool,
     #[serde(default = "default_true")]
     pub auto_direct_link: bool,
@@ -278,6 +286,7 @@ impl Default for AppConfig {
             block_while_dragging: true,
             hold_fullscreen: false,
             clipboard_sync: true,
+            adapt_os_shortcuts: true,
             shortcut_enabled: true,
             trigger_vk: 0xA3,
             trigger_style: TriggerStyle::DoubleTap,
@@ -295,7 +304,7 @@ impl Default for AppConfig {
             auto_default_remote_mic: true,
             beam_dest: BeamDest::Desktop,
             edge_folder_drag: true,
-            sync_clipboard_files: false,
+            sync_clipboard_files: true,
             auto_direct_link: true,
             ble_discovery: true,
             start_at_login: true,
@@ -450,12 +459,31 @@ pub fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 pub fn default_computer_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            && out.status.success()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Windows-Laptop".into())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "Mac".into()
+            } else {
+                "Windows-Laptop".into()
+            }
+        })
 }
 
 pub fn is_portable_mode() -> bool {
@@ -474,6 +502,15 @@ pub fn data_dir() -> PathBuf {
         && (dir.join("portable.txt").exists() || dir.join("winglide-data").is_dir())
     {
         return dir.join("winglide-data");
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("winglide");
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA")
         && !local.trim().is_empty()
@@ -526,6 +563,7 @@ pub fn write_peer_diag_snapshot(dir: &Path, peer_name: &str, body: &str) {
 
 pub fn resolve_beam_destination_dir(dest: BeamDest) -> PathBuf {
     let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
@@ -557,7 +595,19 @@ pub fn reveal_in_explorer(path: &Path) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn reveal_in_explorer(path: &Path) {
+    if path.exists() {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    } else if let Some(parent) = path.parent() {
+        open_folder(parent);
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn reveal_in_explorer(_path: &Path) {}
 
 /// Detect the primary private LAN IPv4 address via a non-transmitting UDP route lookup.
@@ -577,7 +627,20 @@ pub fn primary_lan_ipv4() -> String {
 pub fn trigger_vk_label(vk: u16) -> &'static str {
     match vk {
         0xA3 => "Right Ctrl",
-        0xA5 => "Right Alt",
+        0xA5 => {
+            if cfg!(target_os = "macos") {
+                "Right Option"
+            } else {
+                "Right Alt"
+            }
+        }
+        0x5C => {
+            if cfg!(target_os = "macos") {
+                "Right Command"
+            } else {
+                "Right Win"
+            }
+        }
         0xA1 => "Right Shift",
         0x91 => "Scroll Lock",
         0x13 => "Pause / Break",
@@ -585,13 +648,23 @@ pub fn trigger_vk_label(vk: u16) -> &'static str {
     }
 }
 
-pub const TRIGGER_VK_CHOICES: &[(u16, &str)] = &[
-    (0xA3, "Right Ctrl"),
-    (0xA5, "Right Alt"),
-    (0xA1, "Right Shift"),
-    (0x91, "Scroll Lock"),
-    (0x13, "Pause"),
-];
+pub const TRIGGER_VK_CHOICES: &[(u16, &str)] = if cfg!(target_os = "macos") {
+    &[
+        (0xA5, "Right Option"),
+        (0x5C, "Right Command"),
+        (0xA1, "Right Shift"),
+        (0xA3, "Right Ctrl"),
+    ]
+} else {
+    &[
+        (0xA3, "Right Ctrl"),
+        (0xA5, "Right Alt"),
+        (0x5C, "Right Win"),
+        (0xA1, "Right Shift"),
+        (0x91, "Scroll Lock"),
+        (0x13, "Pause"),
+    ]
+};
 
 pub fn firewall_powershell_command(port: u16) -> String {
     let fast_udp = port.saturating_add(1);
@@ -614,7 +687,13 @@ pub fn open_folder(path: &Path) {
         .spawn();
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn open_folder(path: &Path) {
+    let _ = fs::create_dir_all(path);
+    let _ = std::process::Command::new("open").arg(path).spawn();
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn open_folder(_path: &Path) {}
 
 pub fn autostart_command_for(exe: &Path) -> String {
@@ -636,7 +715,26 @@ pub fn is_autostart_enabled() -> bool {
     out.map(|o| o.status.success()).unwrap_or(false)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("dev.winglide.app.plist"),
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_autostart_enabled() -> bool {
+    macos_launch_agent_path().is_some_and(|p| p.is_file())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn is_autostart_enabled() -> bool {
     false
 }
@@ -667,7 +765,48 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    let plist_path = macos_launch_agent_path()
+        .ok_or_else(|| "Cannot locate HOME for LaunchAgents".to_string())?;
+    if enable {
+        let exe = std::env::current_exe().map_err(|e| format!("Cannot locate winglide: {e}"))?;
+        if let Some(parent) = plist_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create LaunchAgents dir: {e}"))?;
+        }
+        let exe_str = exe
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.winglide.app</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe_str}</string>
+    <string>--background</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"#
+        );
+        fs::write(&plist_path, plist)
+            .map_err(|e| format!("Failed to write LaunchAgent plist: {e}"))?;
+    } else if plist_path.exists() {
+        let _ = fs::remove_file(&plist_path);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn set_autostart(_enable: bool) -> Result<(), String> {
     Ok(())
 }

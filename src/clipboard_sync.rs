@@ -92,7 +92,14 @@ pub fn clipboard_sequence_number() -> u32 {
     unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn clipboard_sequence_number() -> u32 {
+    use objc2_app_kit::NSPasteboard;
+    let pb = NSPasteboard::generalPasteboard();
+    (pb.changeCount() as u64 & 0xFFFF_FFFF) as u32
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn clipboard_sequence_number() -> u32 {
     0
 }
@@ -109,6 +116,13 @@ fn fnv1a_64(chunks: &[&[u8]]) -> u64 {
 }
 
 pub fn capture_local_clipboard() -> Option<ClipboardPayload> {
+    #[cfg(target_os = "macos")]
+    if !crate::file_beam::read_clipboard_hdrop().is_empty() {
+        // Finder puts both file URLs and the bare filename string on NSPasteboard;
+        // let `sync_clipboard_files` transfer the actual file/folder instead of clobbering with text.
+        return None;
+    }
+
     let mut cb = Clipboard::new().ok()?;
     let text = cb
         .get_text()

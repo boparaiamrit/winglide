@@ -1,11 +1,12 @@
 <p align="center">
-  <img src="docs/images/cover.png" alt="winglide: one keyboard, mouse, Control Panel shared microphone, and seamless folder drop across three Windows laptops" width="100%">
+  <img src="docs/images/cover.png" alt="winglide: one keyboard, mouse, shared microphone, and seamless folder/clipboard sharing across Windows and macOS" width="100%">
 </p>
 
 <p align="center">
   <a href="https://github.com/boparaiamrit/winglide/releases/latest"><img src="https://img.shields.io/github/v/release/boparaiamrit/winglide?color=7c5cff&label=release" alt="Latest release"></a>
   <a href="https://github.com/boparaiamrit/winglide/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/boparaiamrit/winglide/ci.yml?branch=main&label=CI" alt="CI"></a>
   <img src="https://img.shields.io/badge/Windows%2010%20%C2%B7%2011-native-1f1d2e" alt="Windows 10 and 11 native">
+  <img src="https://img.shields.io/badge/macOS-CoreGraphics%20%C2%B7%20AppKit-1f1d2e" alt="macOS native">
   <img src="https://img.shields.io/badge/built%20with-Rust-1f1d2e?logo=rust" alt="Built with Rust">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-7c5cff" alt="MIT license"></a>
 </p>
@@ -13,6 +14,7 @@
 <p align="center">
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="#windows--macos-cross-os-control">Windows ↔ macOS</a> ·
   <a href="#seamless-folder--file-drop-desktop-to-desktop">Folder Drop</a> ·
   <a href="#control-panel-named-shared-microphone-24-khz">Control Panel Mic</a> ·
   <a href="#effortless-continuity-ble--wi-fi-direct-p2p--ac_vo-fast-lane">Continuity Fast-Lane</a> ·
@@ -23,25 +25,30 @@
 
 ---
 
-**winglide** is a single native Rust + GPUI desktop binary that lets you control **up to three Windows laptops (and multi-monitor desktops)** from one keyboard, mouse, clipboard, **seamless Desktop-to-Desktop folder & file drag-and-drop**, and a **Control Panel-named 24 kHz shared microphone** — powered by Apple Universal Control-style **Bluetooth LE proximity discovery**, **concurrent Wi-Fi Direct P2P**, and a **sub-millisecond `AC_VO` encrypted Direct UDP fast-lane**.
+**winglide** is a single native Rust + GPUI desktop binary that lets you control **up to three Windows laptops and Macs** from one keyboard, mouse, **cross-OS clipboard (text, images & files)**, **seamless Desktop-to-Desktop folder & file drag-and-drop**, and a **24 kHz shared microphone** — powered by native **Win32/WinRT** on Windows, native **CoreGraphics / AppKit / Darwin QoS** on macOS, **Bluetooth LE proximity discovery**, **concurrent Wi-Fi Direct P2P**, and a **sub-millisecond `AC_VO` encrypted Direct UDP fast-lane**.
 
-Push your pointer past any outer screen wall — or double-tap **`Right Ctrl`** — and it glides straight onto the laptop beside, above, or below it with zero-sleep binary precision, automatic mixed-DPI cursor scaling, instant folder/clipboard continuity, and native Windows Action Center notifications.
+Push your pointer past any outer screen wall — or double-tap **`Right Ctrl`** (Windows) / **`Right Option`** (macOS) — and it glides straight onto the computer beside, above, or below it with OS-native keyboard behavior, automatic mixed-DPI cursor scaling, instant clipboard/folder continuity, and native desktop notifications.
 
 No Python runtime, no PyQt6 bundle, no Electron, no third-party file-transfer apps, no cloud accounts, and your keystrokes, files, and voice never leave your encrypted peer-to-peer mesh.
 
 ## Highlights
 
+- **OS-Native Windows ↔ macOS Keyboard & Mouse (`CoreGraphics` + `Win32`).** Each OS uses its own native input stack (`WH_KEYBOARD_LL` / `WH_MOUSE_LL` / `WM_INPUT` / `SendInput` on Windows; `CGEventTap` / `CGEventPost` / `CGDisplay` on macOS). Peers exchange `PeerOs` during handshake:
+  - **Windows → Mac:** `Ctrl` adapts to `Command (⌘)`, `Win` to `Control (⌃)`, and `Alt` to `Option (⌥)` so `Ctrl+C`, `Ctrl+V`, `Ctrl+Tab`, etc. behave natively on macOS.
+  - **Mac → Windows:** `Command (⌘)` adapts to `Ctrl`, `Control (⌃)` to `Win`, and `Option (⌥)` to `Alt` when your cursor is on Windows — and returns to native Mac behavior the instant you glide back to Mac.
+  - **Same-OS (`Windows ↔ Windows`, `Mac ↔ Mac`):** uses 1:1 physical key mapping (and cross-OS shortcut adaptation can be toggled anytime in **Mouse & Microphone**).
+- **Cross-OS Copy & Paste (`Text`, `Images` & `Files/Folders`).** Syncs clipboard text (`≤ 256 KiB`), RGBA screenshots (`≤ 4 MiB`), and copied files/folders (`≤ 128 MiB`) seamlessly across Windows (`GetClipboardSequenceNumber` + `CF_HDROP`) and macOS (`NSPasteboard.changeCount` + `public.file-url`), so `Ctrl+C` ↔ `Cmd+V` works in both directions.
 - **True Native Windows Shell `SHDoDragDrop` Cross-Screen Folder Carry (Zero Third-Party Apps).** Move entire nested folders or multi-file selections across laptops in **four** effortless ways:
   1. **Native Same-PC Folder Carry (`Laptop 1` ↔ `Laptop 2` ↔ `Laptop 3`):** grab any folder or file(s) from Desktop or File Explorer (`Windows 10` & `Windows 11 24H2` XAML Islands) and drag straight across the screen edge in either direction — WinGlide cleanly cancels local Explorer's drag, pre-creates staged roots and launches **real Windows Shell OLE `SHDoDragDrop`** on the next laptop (`IShellItemArray` → `IDataObject` with genuine Windows 11 folder drag handle, Explorer subfolder highlight, Desktop icon-grid placement, and browser/Slack/Teams/VS Code upload drop zones, with zero extra popup clutter!) while chunks stream in the background.
   2. **Drop onto WinGlide's Edge Drop Portal, 2D Desk Map, Laptop Cards, or Drop Hub:** drop external items onto the DPI-calibrated edge portal or onto any laptop tile/card.
-  3. **`Ctrl+C` -> Glide -> `Ctrl+V` (`CF_HDROP` Folder Clipboard):** copy any folder/file in File Explorer on Laptop 1, glide your pointer onto Laptop 2, and press `Ctrl+V` directly onto Laptop 2's Desktop or any open Explorer window.
-  4. **Native Windows 11 `Send Folder…` Picker (`IFileOpenDialog`):** select and beam up to `1 GB` per drop in `16 KiB` micro-yielded binary chunks (`0xB6`) with atomic staging and non-destructive `Folder (2)` collision safety.
-- **Zero-UAC Peer-Named Shared Microphone (`WinGlide Mic (<ComputerName>)`) & Automatic Speaker Protection.** Click **`Use <Peer>'s Mic`** on either laptop to remotely activate the other laptop's `24 kHz` microphone stream (`PROTO_CAPS_NO_SPEAKER_ECHO` Virtual-Mic-Only anti-echo engine), automatically label the Windows Sound device **`WinGlide Mic (<PeerComputerName>)` (`Shared Laptop Microphone`)** via `IPolicyConfig::SetPropertyValue` with zero UAC prompt, hide `CABLE In 16ch` clutter, and automatically restore real physical Speakers if VB-Cable ever hijacks Default Output.
-- **Live Dual-Computer Diagnostics & Persistent Logs (`winglide.log` + `--diag`).** Syncs live `PeerDiag` telemetry (version, mic share mode, active TX/RX streams, Control Panel default mic, virtual mic status, and recent logs) across connected laptops every `3.5 s` — viewable live in **Network & System**, saved to `%LOCALAPPDATA%\winglide\winglide.log` & `peer-<name>.log`, and inspectable from PowerShell via `winglide.exe --diag`.
-- **Effortless Mac-style Continuity (`BLE` + `Wi-Fi Direct P2P` + `AC_VO` Direct UDP).** Discovers nearby Windows laptops automatically via 23-byte **Bluetooth Low Energy (`BLE`)** proximity beacons with RSSI distance (`-44 dBm · Desk Range` — even under Guest/Corporate AP Isolation!), spins up Windows' concurrent **`Microsoft Wi-Fi Direct Virtual Adapter`** (`5 GHz` Autonomous Group Owner) without dropping regular Wi-Fi internet, marks datagrams with `DSCP EF` (`0xB8` → 802.11e Hardware Voice Queue `AC_VO`), and probes all candidate paths every `1.4 s` to lock onto the lowest-microsecond link automatically.
-- **Sub-millisecond zero-sleep input + High-DPI mouse & screen calibration.** Event-driven OS futex wakeups (`< 0.03 ms`), 17-byte binary `ChaCha20-Poly1305` fast-frames (`0xB1..0xB6`), 8× micro-burst coalescing for `1,000 Hz–8,000 Hz` gaming mice, configurable `0.45×–2.5×` Mouse DPI multiplier, and automatic `GetDpiForMonitor` (`MDT_EFFECTIVE_DPI`) screen-DPI matching (`100%` 1080p ↔ `150%`/`200%` 4K).
-- **Interactive 2D drag-and-drop & programmatic multi-connector layout.** Arrange up to 3 laptops diagrammatically or programmatically across **`Up`, `Down`, `Left`, or `Right`** connectors per physical monitor, with magnetic snap previews, live `0.3 ms` RTT cables, **Identify Displays**, and 1-click **Row**, **L-Desk**, and **Stack** presets.
-- **1:1 native Windows keys + lock-free fail-open safety watchdog.** Direct Win32 `VK` + `ScanCode` + `Extended` injection (`Win+Tab`, `Alt+Tab`, `Win+Shift+S`, media keys, side buttons), unclamped `WM_INPUT` edge resistance (`120 px`), and an `O(1)` atomic hook watchdog (`1.8 s` timeout + instant **`Ctrl + Alt + Home`** local rescue).
+  3. **`Ctrl+C` / `Cmd+C` -> Glide -> `Ctrl+V` / `Cmd+V`:** copy any folder/file in File Explorer or Finder, glide your pointer onto the next computer, and paste directly onto Desktop or any open folder window.
+  4. **Native Folder Picker (`IFileOpenDialog` on Windows / Finder picker on macOS):** select and beam up to `1 GB` per drop in `16 KiB` micro-yielded binary chunks (`0xB6`) with atomic staging and non-destructive `Folder (2)` collision safety.
+- **Zero-UAC Peer-Named Shared Microphone (`WinGlide Mic (<ComputerName>)`) & Automatic Speaker Protection.** Click **`Use <Peer>'s Mic`** on either computer to remotely activate the other's `24 kHz` microphone stream (`PROTO_CAPS_NO_SPEAKER_ECHO` Virtual-Mic-Only anti-echo engine). On Windows, WinGlide labels the Sound device **`WinGlide Mic (<PeerComputerName>)`** via `IPolicyConfig::SetPropertyValue` with zero UAC prompt and protects physical Speakers; on macOS, it captures via CoreAudio (`cpal`) and recognizes virtual cables such as **BlackHole** and **Loopback**.
+- **Live Dual-Computer Diagnostics & Persistent Logs (`winglide.log` + `--diag`).** Syncs live `PeerDiag` telemetry across connected peers every `3.5 s` — viewable live in **Network & System**, saved to `%LOCALAPPDATA%\winglide` (Windows) or `~/Library/Application Support/winglide` (macOS), and inspectable via `winglide --diag`.
+- **Effortless Continuity (`BLE` + `Wi-Fi Direct P2P` + `AC_VO` Fast-Lane).** On Windows, discovers peers via 23-byte `BLE` beacons + LAN UDP and spins up a concurrent `Wi-Fi Direct` virtual adapter (`5 GHz` Autonomous Group Owner). On macOS, enumerates wired/Thunderbolt/LAN interfaces via `getifaddrs` and marks UDP port `24841` with `DSCP EF` (`0xB8`) + `SO_NET_SERVICE_TYPE` (`NET_SERVICE_TYPE_VO`) for hardware `AC_VO` voice-queue priority alongside reliable `TCP_NODELAY` `ChaCha20-Poly1305` streams.
+- **Sub-millisecond zero-sleep input + High-DPI mouse & screen calibration.** Event-driven OS futex wakeups (`< 0.03 ms`), 17-byte binary `ChaCha20-Poly1305` fast-frames (`0xB1..0xB6`), 8× micro-burst coalescing for `1,000 Hz–8,000 Hz` gaming mice, configurable `0.45×–2.5×` Mouse DPI multiplier, and automatic DPI/point scaling across `100%` 1080p, `150%`/`200%` 4K Windows displays, and macOS Retina displays.
+- **Interactive 2D drag-and-drop & programmatic multi-connector layout.** Arrange up to 3 computers diagrammatically or programmatically across **`Up`, `Down`, `Left`, or `Right`** connectors per physical monitor, with magnetic snap previews, live `0.3 ms` RTT cables, **Identify Displays**, and 1-click **Row**, **L-Desk**, and **Stack** presets.
+- **Native keys + lock-free fail-open safety watchdog.** Direct Win32 `VK` + `ScanCode` + `Extended` injection on Windows, `CoreGraphics` `CGEventPost` + `CGEventFlags` tracking on macOS, unclamped edge resistance (`120 px`), and an `O(1)` atomic hook watchdog (`1.8 s` timeout + instant **`Ctrl + Alt + Home`** on Windows / **`Ctrl + Option + Esc`** on macOS local rescue).
 
 ## Screenshots
 
@@ -55,6 +62,12 @@ No Python runtime, no PyQt6 bundle, no Electron, no third-party file-transfer ap
     <td width="50%"><img src="docs/images/system.png" alt="Continuity Radios, Network & System: Auto Direct Boost, BLE Proximity Discovery, live radio status pills, firewall helper, and live log"><br><sub><b>Continuity Radios & System.</b> Auto Direct Boost (`Wi-Fi Direct P2P` + `AC_VO` UDP), BLE Proximity Discovery & IP Auto-Heal, Windows Sign-In startup, and Firewall PowerShell helper.</sub></td>
   </tr>
 </table>
+
+## Windows ↔ macOS Cross-OS Control
+
+- **Automatic OS-Native Key & Modifier Translation:** When crossing between Windows and macOS with **Adapt Mac / Windows Shortcuts** enabled (on by default), `Ctrl ↔ Command (⌘)`, `Win ↔ Control (⌃)`, and `Alt ↔ Option (⌥)` translate automatically so your keyboard behaves like a Mac keyboard on macOS and a Windows keyboard on Windows. Same-OS links (`Windows ↔ Windows` or `Mac ↔ Mac`) keep 1:1 physical keys automatically.
+- **macOS Permissions:** On first launch on macOS, grant **Accessibility** permission (**System Settings → Privacy & Security → Accessibility**) so `CGEventTap` can capture and inject mouse and keyboard events.
+- **Cross-OS Clipboard:** Copy text, screenshots, or files/folders (`Ctrl+C` on Windows ↔ `Cmd+C` on macOS) and paste directly on the other OS (`Cmd+V` / `Ctrl+V`).
 
 ## Seamless Folder & File Drop (Desktop-to-Desktop)
 
@@ -118,6 +131,8 @@ Create an empty `portable.txt` file or a `winglide-data\` folder beside `winglid
 
 ## Build from source
 
+### Windows (PowerShell)
+
 ```powershell
 $env:CARGO_PROFILE_RELEASE_PANIC = 'unwind'
 cargo test --release -j 4
@@ -126,24 +141,37 @@ Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC
 cargo build --release -j 4
 ```
 
+### macOS (Terminal)
+
+Requires Xcode Command Line Tools (`xcode-select --install`) and Rust 1.85+ (`rustup`):
+
+```bash
+# Run unit & mesh tests
+cargo test
+
+# Build & run (grant Accessibility permission when prompted)
+cargo run --release
+```
+
 ## Layout
 
 ```text
 src/
   main.rs            single-instance lifecycle, Per-Monitor DPI v2, GPUI Kit init & revision-gated UI
-  app_views.rs       Windows 11 Mica frame + Overview/Drop Hub, Pair, Crossing/Control-Panel-Mic & System
+  app_views.rs       Windows 11 Mica / macOS GPUI frame + Overview/Drop Hub, Pair, Crossing/Mic & System
   canvas.rs          interactive 2D drag-and-drop 4-way multi-monitor connector map & tile folder drops
-  file_beam.rs       recursive folder/file beam engine, CF_HDROP clipboard, IFileOpenDialog & notifications
-  direct_radio.rs    WinRT BLE proximity radar, concurrent Wi-Fi Direct P2P & AC_VO AEAD UDP fast-lane
-  audio_bridge.rs    24 kHz WASAPI mic, Control Panel mmsys.cpl naming & IPolicyConfig default-mic switcher
-  overlay.rs         click-through edge glow, Identify Displays & interactive Edge Drop Portal (IDropTarget)
+  file_beam.rs       recursive folder/file beam, CF_HDROP & NSPasteboard file URLs, pickers & notifications
+  direct_radio.rs    WinRT BLE + Wi-Fi Direct (Windows), getifaddrs + SO_NET_SERVICE_TYPE AC_VO (macOS)
+  audio_bridge.rs    24 kHz WASAPI/CoreAudio mic, VB-Cable mmsys.cpl naming & BlackHole/Loopback support
+  overlay.rs         click-through edge glow, Identify Displays & interactive Edge Drop Portal
   tray.rs            4-state procedural 32x32 RGBA system tray icon & quick-open received folder menu
   mesh.rs            futex-driven coordinator, EKE pairing, hybrid TCP+UDP fast-lane, folder beam & 3-PC mesh
   win_input.rs       Win32 RawInput + WH_*_LL capture, GetDpiForMonitor, SendInput & fail-open fence
+  mac_input.rs       macOS CoreGraphics CGEventTap/CGEventPost, CGDisplay, VK<->CGKeyCode & AppKit popups
   edge.rs            multi-monitor outer-wall & seam-gap geometry, pressure decay & arrival grace
   crypto.rs          X25519 EKE 6-digit pairing + HKDF-SHA256 + ChaCha20-Poly1305 ciphers
   protocol.rs        compact binary hot-path & chunk frames (0xB1..0xB6) + Serde control framing
-  clipboard_sync.rs  non-blocking background clipboard worker gated by GetClipboardSequenceNumber
+  clipboard_sync.rs  non-blocking clipboard worker (GetClipboardSequenceNumber / NSPasteboard changeCount)
   config.rs          atomic JSON persistence, Desktop/Downloads beam paths, autostart & firewall helpers
 ```
 
