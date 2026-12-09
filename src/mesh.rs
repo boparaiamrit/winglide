@@ -7,8 +7,9 @@
 use crate::audio_bridge::{
     self, AudioInventory, MicCaptureStream, MicPlayoutStream, VOICE_SAMPLE_RATE,
 };
+use crate::cam_bridge::{self, CamCaptureStream, CameraInventory, VirtualCameraSession};
 use crate::clipboard_sync::{ClipboardPayload, ClipboardWorker};
-use crate::config::{self, AppConfig, MAX_PEERS, MicShareMode, PeerEntry};
+use crate::config::{self, AppConfig, CamShareMode, MAX_PEERS, MicShareMode, PeerEntry};
 use crate::crypto::{
     self, LINK_MAGIC, LINK_VERSION, PREAMBLE_LEN, PairClientState, PairIdentity, Preamble,
 };
@@ -27,7 +28,8 @@ use crate::file_beam::{
 };
 use crate::protocol::{
     DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050,
-    PROTO_CAPS_V060, PROTO_CAPS_V070, PairWireMsg, PeerDiagReport, WireMsg, read_encrypted_msg,
+    PROTO_CAPS_V060, PROTO_CAPS_V070, PROTO_CAPS_V090_WEBCAM, PairWireMsg, PeerDiagReport,
+    WireMsg, read_encrypted_msg,
     read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
     write_pair_msg,
 };
@@ -143,6 +145,15 @@ pub struct MeshSnapshot {
     pub mic_rx_sink: String,
     pub mic_rx_is_virtual_cable: bool,
     pub mic_rx_level: u32,
+    pub camera_inventory: CameraInventory,
+    pub cam_tx_active: bool,
+    pub cam_tx_device: String,
+    pub cam_tx_fps_x10: u32,
+    pub cam_vcam_active: bool,
+    pub cam_vcam_name: String,
+    pub cam_rx_in_demand: bool,
+    pub cam_rx_active: bool,
+    pub cam_error: String,
     pub ble_radio_active: bool,
     pub wfd_radio_active: bool,
     pub wfd_ssid: String,
@@ -197,8 +208,17 @@ pub enum MeshCommand {
         peer_id: String,
         mode: MicShareMode,
     },
+    RequestRemoteCam {
+        peer_id: String,
+        enable: bool,
+    },
+    OfferLocalCam {
+        peer_id: String,
+        enable: bool,
+    },
     SetBeamDestOverride(Option<PathBuf>),
     RefreshAudioInventory,
+    RefreshCameraInventory,
     SetWindowsDefaultMic(String),
     RestartSelf,
     ReloadAll,
@@ -300,6 +320,8 @@ enum InternalEvent {
     },
     PairFailed(String),
     AudioInventoryReady(AudioInventory),
+    CameraInventoryReady(CameraInventory),
+    CameraTxFrameReady,
     LocalMicFrame(Vec<i16>),
     ClipboardCaptured {
         peer_id: String,
@@ -1264,7 +1286,8 @@ fn run_inbound_link(
                 proto_caps: PROTO_CAPS_V050
                     | PROTO_CAPS_NO_SPEAKER_ECHO
                     | PROTO_CAPS_V060
-                    | PROTO_CAPS_V070,
+                    | PROTO_CAPS_V070
+            | PROTO_CAPS_V090_WEBCAM,
             },
         );
         return;
@@ -1281,7 +1304,8 @@ fn run_inbound_link(
         proto_caps: PROTO_CAPS_V050
             | PROTO_CAPS_NO_SPEAKER_ECHO
             | PROTO_CAPS_V060
-            | PROTO_CAPS_V070,
+            | PROTO_CAPS_V070
+            | PROTO_CAPS_V090_WEBCAM,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1522,7 +1546,8 @@ fn run_outbound_link(
         proto_caps: PROTO_CAPS_V050
             | PROTO_CAPS_NO_SPEAKER_ECHO
             | PROTO_CAPS_V060
-            | PROTO_CAPS_V070,
+            | PROTO_CAPS_V070
+            | PROTO_CAPS_V090_WEBCAM,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -1695,6 +1720,23 @@ fn run_coordinator_loop(
                         let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
                     }
                     thread::sleep(Duration::from_secs(4));
+                }
+            })
+            .ok();
+
+        let tx_cam_inv = ev_tx.clone();
+        let sht_cam_inv = Arc::clone(&shutdown);
+        thread::Builder::new()
+            .name("winglide-cam-probe".into())
+            .spawn(move || {
+                let mut prev: Option<CameraInventory> = None;
+                while !sht_cam_inv.load(Ordering::Relaxed) {
+                    let inv = cam_bridge::enumerate_cameras();
+                    if prev.as_ref() != Some(&inv) {
+                        prev = Some(inv.clone());
+                        let _ = tx_cam_inv.send(InternalEvent::CameraInventoryReady(inv));
+                    }
+                    thread::sleep(Duration::from_secs(5));
                 }
             })
             .ok();
@@ -1907,6 +1949,52 @@ fn run_coordinator_loop(
     let mut saved_physical_mic_id: Option<String> = None;
     let mut auto_switched_mic = false;
     let mut prefer_virtual_default_mic = false;
+
+    // On-Demand Native Windows 11 Shared Webcam state
+    let mut camera_inventory = CameraInventory::default();
+    let mut cam_tx: Option<CamCaptureStream> = None;
+    let mut active_cam_source = String::new();
+    let cam_latest_tx: Arc<Mutex<Option<(u32, u16, u16, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+    let mut cam_remote_demand: Option<(String, Instant)> = None;
+    let cam_vcam: Arc<Mutex<Option<(String, VirtualCameraSession)>>> = Arc::new(Mutex::new(None));
+    let cam_rx_last_at: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+    let mut cam_rx_in_demand = false;
+    let mut cam_last_demand_poll = Instant::now() - Duration::from_secs(1);
+    let mut cam_last_demand_sent = Instant::now() - Duration::from_secs(2);
+    let mut cam_vcam_last_try = Instant::now() - Duration::from_secs(10);
+    let mut cam_tx_last_try = Instant::now() - Duration::from_secs(10);
+    let mut cam_error = String::new();
+    let cam_rx_slot: Arc<(Mutex<Option<Vec<u8>>>, std::sync::Condvar)> =
+        Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+    if enable_live_io {
+        let slot_rx = Arc::clone(&cam_rx_slot);
+        let vcam_rx = Arc::clone(&cam_vcam);
+        let rx_at = Arc::clone(&cam_rx_last_at);
+        let sht_rx = Arc::clone(&shutdown);
+        thread::Builder::new()
+            .name("winglide-cam-rx".into())
+            .spawn(move || {
+                let (lock, cvar) = &*slot_rx;
+                while !sht_rx.load(Ordering::Relaxed) {
+                    let jpeg_opt = {
+                        let mut g = lock.lock().unwrap();
+                        if g.is_none() {
+                            let (g2, _) = cvar.wait_timeout(g, Duration::from_millis(250)).unwrap();
+                            g = g2;
+                        }
+                        g.take()
+                    };
+                    if let Some(jpeg) = jpeg_opt
+                        && let Ok(mut vc) = vcam_rx.lock()
+                        && let Some((_, sess)) = vc.as_mut()
+                    {
+                        sess.push_jpeg(&jpeg);
+                        rx_at.store(monotonic_ms(), Ordering::Relaxed);
+                    }
+                }
+            })
+            .ok();
+    }
     let mut beam_rx_hub = BeamReceiverHub::default();
     let mut beam_id_counter: u64 = 1;
     let mut active_beam: Option<TransferProgressView> = None;
@@ -2042,13 +2130,19 @@ fn run_coordinator_loop(
                             (tx_opt, pname, st.config.machine_name.clone(), v060)
                         };
                         if let Some(out_tx) = target_tx {
+                            let mut bundle = vec![exe_path.clone()];
+                            if let Some(dll) = exe_path.parent().map(|d| d.join("winglide_vcam.dll"))
+                                && dll.is_file()
+                            {
+                                bundle.push(dll);
+                            }
                             let tid = beam_id_counter;
                             beam_id_counter = beam_id_counter.wrapping_add(1);
                             spawn_beam_sender(
                                 tid,
                                 peer_name,
                                 my_name,
-                                vec![exe_path],
+                                bundle,
                                 false,
                                 false,
                                 peer_v060,
@@ -2329,6 +2423,131 @@ fn run_coordinator_loop(
                         let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
                     });
                 }
+                MeshCommand::RefreshCameraInventory => {
+                    cam_vcam_last_try = Instant::now() - Duration::from_secs(10);
+                    let tx_inv = ev_tx.clone();
+                    thread::spawn(move || {
+                        let inv = cam_bridge::enumerate_cameras();
+                        let _ = tx_inv.send(InternalEvent::CameraInventoryReady(inv));
+                    });
+                }
+                MeshCommand::RequestRemoteCam { peer_id, enable } => {
+                    let mut st = shared.lock().unwrap();
+                    let resolved_pid = if peer_id.is_empty() {
+                        pick_shortcut_peer(&st)
+                            .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                    } else {
+                        peer_id
+                    };
+                    if enable {
+                        st.config.allow_remote_cam = true;
+                        st.config.cam_share_mode = CamShareMode::Off;
+                        st.config.cam_receive_from_peer = if resolved_pid.is_empty() {
+                            None
+                        } else {
+                            Some(resolved_pid.clone())
+                        };
+                    } else {
+                        st.config.cam_receive_from_peer = None;
+                    }
+                    let _ = st.config.save_to(&st.settings_path);
+                    cam_error.clear();
+                    cam_vcam_last_try = Instant::now() - Duration::from_secs(10);
+                    let peer_link = st
+                        .out_links
+                        .get(&resolved_pid)
+                        .map(|l| (l.tx.clone(), l.peer_caps))
+                        .or_else(|| {
+                            st.in_links
+                                .get(&resolved_pid)
+                                .map(|l| (l.tx.clone(), l.peer_caps))
+                        });
+                    let pname = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == resolved_pid)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| "Remote Laptop".into());
+                    match peer_link {
+                        Some((tx, caps)) if (caps & PROTO_CAPS_V090_WEBCAM) != 0 => {
+                            let _ = tx.send(WireMsg::RequestRemoteCam {
+                                enable,
+                                receive_from_sender: false,
+                            });
+                            st.log(if enable {
+                                format!("Enabled on-demand virtual camera from {pname} (LED stays off until an app opens WinGlide Camera)")
+                            } else {
+                                format!("Stopped receiving camera from {pname}")
+                            });
+                        }
+                        Some(_) if enable => {
+                            st.log(format!(
+                                "Sync {pname} to WinGlide v0.9.0+ to enable shared webcam"
+                            ));
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+                MeshCommand::OfferLocalCam { peer_id, enable } => {
+                    let mut st = shared.lock().unwrap();
+                    let resolved_pid = if peer_id.is_empty() {
+                        pick_shortcut_peer(&st)
+                            .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                    } else {
+                        peer_id
+                    };
+                    st.config.cam_share_mode = if enable {
+                        CamShareMode::OnDemand
+                    } else {
+                        CamShareMode::Off
+                    };
+                    st.config.cam_receive_from_peer = None;
+                    let _ = st.config.save_to(&st.settings_path);
+                    if !enable {
+                        cam_remote_demand = None;
+                    }
+                    cam_error.clear();
+                    let peer_link = st
+                        .out_links
+                        .get(&resolved_pid)
+                        .map(|l| (l.tx.clone(), l.peer_caps))
+                        .or_else(|| {
+                            st.in_links
+                                .get(&resolved_pid)
+                                .map(|l| (l.tx.clone(), l.peer_caps))
+                        });
+                    let pname = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == resolved_pid)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| "Remote Laptop".into());
+                    match peer_link {
+                        Some((tx, caps)) if (caps & PROTO_CAPS_V090_WEBCAM) != 0 => {
+                            let _ = tx.send(WireMsg::RequestRemoteCam {
+                                enable: false,
+                                receive_from_sender: enable,
+                            });
+                            st.log(if enable {
+                                format!("Offering this laptop's webcam to {pname} (on demand · LED stays off until opened)")
+                            } else {
+                                "Turned off shared webcam".into()
+                            });
+                        }
+                        Some(_) if enable => {
+                            st.log(format!(
+                                "Sync {pname} to WinGlide v0.9.0+ to receive this laptop's webcam"
+                            ));
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                }
                 MeshCommand::SetWindowsDefaultMic(ep_id) => {
                     prefer_virtual_default_mic = true;
                     let tx_inv = ev_tx.clone();
@@ -2503,6 +2722,33 @@ fn run_coordinator_loop(
                 InternalEvent::AudioInventoryReady(inv) => {
                     audio_inventory = inv;
                     dirty = true;
+                }
+                InternalEvent::CameraInventoryReady(inv) => {
+                    camera_inventory = inv;
+                    dirty = true;
+                }
+                InternalEvent::CameraTxFrameReady => {
+                    let frame = cam_latest_tx.lock().ok().and_then(|mut g| g.take());
+                    if let Some((seq, width, height, jpeg)) = frame
+                        && let Some((ref target_pid, _)) = cam_remote_demand
+                    {
+                        let st = shared.lock().unwrap();
+                        if !st.config.paused && st.config.cam_share_mode == CamShareMode::OnDemand {
+                            let tx_opt = st
+                                .out_links
+                                .get(target_pid)
+                                .map(|l| l.tx.clone())
+                                .or_else(|| st.in_links.get(target_pid).map(|l| l.tx.clone()));
+                            if let Some(tx) = tx_opt {
+                                let _ = tx.send(WireMsg::CameraFrame {
+                                    seq,
+                                    width,
+                                    height,
+                                    jpeg,
+                                });
+                            }
+                        }
+                    }
                 }
                 InternalEvent::LocalDragCandidate(paths) => {
                     if (capture_ctl.held_buttons_mask.load(Ordering::Relaxed) & 1) != 0
@@ -3517,6 +3763,71 @@ fn run_coordinator_loop(
                                 ));
                                 dirty = true;
                             }
+                            WireMsg::RequestRemoteCam {
+                                enable,
+                                receive_from_sender,
+                            } => {
+                                st.config.cam_share_mode = if enable {
+                                    CamShareMode::OnDemand
+                                } else {
+                                    CamShareMode::Off
+                                };
+                                if enable {
+                                    st.config.cam_receive_from_peer = None;
+                                } else {
+                                    if cam_remote_demand
+                                        .as_ref()
+                                        .is_some_and(|(pid, _)| pid == &peer_id)
+                                    {
+                                        cam_remote_demand = None;
+                                    }
+                                    if receive_from_sender && st.config.allow_remote_cam {
+                                        st.config.cam_receive_from_peer = Some(peer_id.clone());
+                                        cam_vcam_last_try = Instant::now() - Duration::from_secs(10);
+                                        cam_error.clear();
+                                    } else if !receive_from_sender
+                                        && st.config.cam_receive_from_peer.as_deref()
+                                            == Some(peer_id.as_str())
+                                    {
+                                        st.config.cam_receive_from_peer = None;
+                                    }
+                                }
+                                let _ = st.config.save_to(&st.settings_path);
+                                st.log(if enable {
+                                    "Remote laptop enabled on-demand webcam sharing (LED stays off until an app opens it)"
+                                } else if receive_from_sender {
+                                    "Remote laptop offered its webcam — exposing WinGlide Camera on this laptop"
+                                } else {
+                                    "Remote laptop disabled webcam sharing"
+                                });
+                                dirty = true;
+                            }
+                            WireMsg::CameraDemand { active, .. } => {
+                                if active {
+                                    let was_active = cam_remote_demand
+                                        .as_ref()
+                                        .is_some_and(|(pid, _)| pid == &peer_id);
+                                    cam_remote_demand = Some((peer_id.clone(), Instant::now()));
+                                    if !was_active {
+                                        dirty = true;
+                                    }
+                                } else if cam_remote_demand
+                                    .as_ref()
+                                    .is_some_and(|(pid, _)| pid == &peer_id)
+                                {
+                                    cam_remote_demand = None;
+                                    dirty = true;
+                                }
+                            }
+                            WireMsg::CameraFrame { jpeg, .. } => {
+                                if enable_live_io && st.config.cam_receive_from_peer.is_some() {
+                                    let (lock, cvar) = &*cam_rx_slot;
+                                    if let Ok(mut g) = lock.lock() {
+                                        *g = Some(jpeg);
+                                        cvar.notify_one();
+                                    }
+                                }
+                            }
                             WireMsg::PeerDiag { report } => {
                                 record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                 dirty = true;
@@ -3670,6 +3981,71 @@ fn run_coordinator_loop(
                                         mode.as_str()
                                     ));
                                     dirty = true;
+                                }
+                                WireMsg::RequestRemoteCam {
+                                    enable,
+                                    receive_from_sender,
+                                } => {
+                                    st.config.cam_share_mode = if enable {
+                                        CamShareMode::OnDemand
+                                    } else {
+                                        CamShareMode::Off
+                                    };
+                                    if enable {
+                                        st.config.cam_receive_from_peer = None;
+                                    } else {
+                                        if cam_remote_demand
+                                            .as_ref()
+                                            .is_some_and(|(pid, _)| pid == &peer_id)
+                                        {
+                                            cam_remote_demand = None;
+                                        }
+                                        if receive_from_sender && st.config.allow_remote_cam {
+                                            st.config.cam_receive_from_peer = Some(peer_id.clone());
+                                            cam_vcam_last_try = Instant::now() - Duration::from_secs(10);
+                                            cam_error.clear();
+                                        } else if !receive_from_sender
+                                            && st.config.cam_receive_from_peer.as_deref()
+                                                == Some(peer_id.as_str())
+                                        {
+                                            st.config.cam_receive_from_peer = None;
+                                        }
+                                    }
+                                    let _ = st.config.save_to(&st.settings_path);
+                                    st.log(if enable {
+                                        "Remote laptop enabled on-demand webcam sharing (LED stays off until an app opens it)"
+                                    } else if receive_from_sender {
+                                        "Remote laptop offered its webcam — exposing WinGlide Camera on this laptop"
+                                    } else {
+                                        "Remote laptop disabled webcam sharing"
+                                    });
+                                    dirty = true;
+                                }
+                                WireMsg::CameraDemand { active, .. } => {
+                                    if active {
+                                        let was_active = cam_remote_demand
+                                            .as_ref()
+                                            .is_some_and(|(pid, _)| pid == &peer_id);
+                                        cam_remote_demand = Some((peer_id.clone(), Instant::now()));
+                                        if !was_active {
+                                            dirty = true;
+                                        }
+                                    } else if cam_remote_demand
+                                        .as_ref()
+                                        .is_some_and(|(pid, _)| pid == &peer_id)
+                                    {
+                                        cam_remote_demand = None;
+                                        dirty = true;
+                                    }
+                                }
+                                WireMsg::CameraFrame { jpeg, .. } => {
+                                    if enable_live_io && st.config.cam_receive_from_peer.is_some() {
+                                        let (lock, cvar) = &*cam_rx_slot;
+                                        if let Ok(mut g) = lock.lock() {
+                                            *g = Some(jpeg);
+                                            cvar.notify_one();
+                                        }
+                                    }
                                 }
                                 WireMsg::PeerDiag { report } => {
                                     record_peer_diag(&st, &peer_id, report, &mut peer_diags);
@@ -4608,6 +4984,165 @@ fn run_coordinator_loop(
             dirty = true;
         }
 
+        // Native Windows 11 On-Demand Shared Webcam Lifecycle (Receiver Virtual Camera + Sender Capture)
+        if enable_live_io {
+            let (cam_mode, cam_src, rx_peer_opt, paused_now) = {
+                let st = shared.lock().unwrap();
+                let rx_peer = st.config.cam_receive_from_peer.as_ref().and_then(|pid| {
+                    let pname = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| &p.id == pid)
+                        .map(|p| p.display_name().to_string())?;
+                    let tx = st
+                        .out_links
+                        .get(pid)
+                        .map(|l| l.tx.clone())
+                        .or_else(|| st.in_links.get(pid).map(|l| l.tx.clone()));
+                    Some((pid.clone(), pname, tx))
+                });
+                (
+                    st.config.cam_share_mode,
+                    st.config.cam_input_source.clone(),
+                    rx_peer,
+                    st.config.paused,
+                )
+            };
+
+            // 1. Receiver Virtual Camera (`MFCreateVirtualCamera` -> "WinGlide Camera (<Peer>)")
+            if let Some((ref rx_pid, ref rx_name, ref rx_tx)) = rx_peer_opt {
+                let need_start = cam_vcam
+                    .lock()
+                    .map(|g| g.as_ref().is_none_or(|(p, _)| p != rx_pid))
+                    .unwrap_or(false);
+                if need_start && cam_vcam_last_try.elapsed() >= Duration::from_secs(4) {
+                    cam_vcam_last_try = Instant::now();
+                    if let Ok(mut g) = cam_vcam.lock() {
+                        *g = None;
+                    }
+                    match VirtualCameraSession::start(rx_name) {
+                        Ok(sess) => {
+                            let cname = sess.friendly_name.clone();
+                            if let Ok(mut g) = cam_vcam.lock() {
+                                *g = Some((rx_pid.clone(), sess));
+                            }
+                            cam_error.clear();
+                            shared.lock().unwrap().log(format!(
+                                "Virtual webcam ready: \"{cname}\" (select it in Zoom, Teams, Meet, Chrome or Camera)"
+                            ));
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            if cam_error != e {
+                                cam_error = e;
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+                // Poll FrameServer demand every 250 ms and notify sender to wake/sleep its webcam LED!
+                if cam_last_demand_poll.elapsed() >= Duration::from_millis(250) {
+                    cam_last_demand_poll = Instant::now();
+                    let now_demand = cam_vcam
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|(_, s)| s.is_in_demand()))
+                        .unwrap_or(false)
+                        && !paused_now;
+                    let flipped = now_demand != cam_rx_in_demand;
+                    if flipped
+                        || (now_demand && cam_last_demand_sent.elapsed() >= Duration::from_millis(1400))
+                    {
+                        cam_rx_in_demand = now_demand;
+                        cam_last_demand_sent = Instant::now();
+                        if let Some(tx) = rx_tx {
+                            let _ = tx.send(WireMsg::CameraDemand {
+                                active: now_demand,
+                                width: cam_bridge::CAM_WIDTH as u16,
+                                height: cam_bridge::CAM_HEIGHT as u16,
+                                fps: cam_bridge::CAM_FPS,
+                            });
+                        }
+                        if flipped {
+                            dirty = true;
+                        }
+                    }
+                }
+            } else {
+                let had_vcam = cam_vcam
+                    .lock()
+                    .map(|mut g| g.take().is_some())
+                    .unwrap_or(false);
+                if had_vcam || cam_rx_in_demand {
+                    cam_rx_in_demand = false;
+                    cam_error.clear();
+                    dirty = true;
+                }
+            }
+
+            // 2. Sender Physical Webcam Capture (ONLY opens camera & turns LED ON while demanded!)
+            if cam_remote_demand
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+            {
+                cam_remote_demand = None;
+                dirty = true;
+            }
+            let demand_peer_connected = cam_remote_demand.as_ref().is_some_and(|(pid, _)| {
+                let st = shared.lock().unwrap();
+                st.out_links.contains_key(pid) || st.in_links.contains_key(pid)
+            });
+            let want_cam_tx = !paused_now
+                && cam_mode == CamShareMode::OnDemand
+                && demand_peer_connected;
+
+            if want_cam_tx {
+                let need_restart = cam_tx.is_none() || active_cam_source != cam_src;
+                if need_restart && cam_tx_last_try.elapsed() >= Duration::from_secs(2) {
+                    cam_tx_last_try = Instant::now();
+                    cam_tx = None;
+                    let latest_slot = Arc::clone(&cam_latest_tx);
+                    let tx_ev = ev_tx.clone();
+                    match CamCaptureStream::start(&cam_src, move |seq, w, h, jpeg| {
+                        if let Ok(mut g) = latest_slot.lock() {
+                            *g = Some((seq, w, h, jpeg));
+                        }
+                        let _ = tx_ev.send(InternalEvent::CameraTxFrameReady);
+                    }) {
+                        Ok(stream) => {
+                            let dev = stream.device_name.clone();
+                            active_cam_source = cam_src;
+                            cam_tx = Some(stream);
+                            cam_error.clear();
+                            shared
+                                .lock()
+                                .unwrap()
+                                .log(format!("Streaming webcam ({dev}) at 720p30 on demand"));
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            if cam_error != e {
+                                cam_error = e.clone();
+                                shared
+                                    .lock()
+                                    .unwrap()
+                                    .log(format!("Webcam share failed: {e}"));
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            } else if cam_tx.is_some() {
+                cam_tx = None;
+                shared
+                    .lock()
+                    .unwrap()
+                    .log("Stopped webcam capture (camera LED off)");
+                dirty = true;
+            }
+        }
+
         // Periodic Dual-Computer Live Log & Mic State Sync (every 3.5 s across connected v0.5+ peers)
         if last_diag_broadcast.elapsed() >= Duration::from_millis(3500) {
             last_diag_broadcast = Instant::now();
@@ -4964,6 +5499,28 @@ fn run_coordinator_loop(
                         .as_ref()
                         .map(|(m, _, _)| m.rx_level_pct.load(Ordering::Relaxed))
                         .unwrap_or(0);
+                    snap.camera_inventory = camera_inventory.clone();
+                    snap.cam_tx_active = cam_tx.is_some();
+                    snap.cam_tx_device = cam_tx
+                        .as_ref()
+                        .map(|c| c.device_name.clone())
+                        .unwrap_or_default();
+                    snap.cam_tx_fps_x10 = cam_tx
+                        .as_ref()
+                        .map(|c| c.tx_fps_x10.load(Ordering::Relaxed))
+                        .unwrap_or(0);
+                    let (vcam_on, vcam_name) = cam_vcam
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|(_, s)| (true, s.friendly_name.clone())))
+                        .unwrap_or((false, String::new()));
+                    snap.cam_vcam_active = vcam_on;
+                    snap.cam_vcam_name = vcam_name;
+                    snap.cam_rx_in_demand = cam_rx_in_demand;
+                    let rx_ms = cam_rx_last_at.load(Ordering::Relaxed);
+                    snap.cam_rx_active =
+                        rx_ms > 0 && monotonic_ms().saturating_sub(rx_ms) <= 2500;
+                    snap.cam_error = cam_error.clone();
                     snap.ble_radio_active = ble_radio_active;
                     snap.wfd_radio_active = wfd_radio_active;
                     snap.wfd_ssid = wfd_ssid.clone();

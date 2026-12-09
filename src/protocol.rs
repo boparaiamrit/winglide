@@ -21,6 +21,8 @@ pub const PROTO_CAPS_NO_SPEAKER_ECHO: u32 = 0x0002;
 pub const PROTO_CAPS_V060: u32 = 0x0004;
 /// Advertises `v0.7.0+` native Windows OLE `SHDoDragDrop` cross-screen folder carry.
 pub const PROTO_CAPS_V070: u32 = 0x0008;
+/// Advertises `v0.9.0+` native Windows 11 on-demand shared webcam (`WinGlide Camera`).
+pub const PROTO_CAPS_V090_WEBCAM: u32 = 0x0010;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -28,6 +30,7 @@ const BIN_MOUSE_BTN: u8 = 0xB3;
 const BIN_MOUSE_WHEEL: u8 = 0xB4;
 const BIN_AUDIO_PCM: u8 = 0xB5;
 const BIN_BEAM_CHUNK: u8 = 0xB6;
+const BIN_VIDEO_JPEG: u8 = 0xB7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -248,6 +251,27 @@ pub enum WireMsg {
         sample_rate: u16,
         samples: Vec<i16>,
     },
+    /// On-demand webcam activation signal sent by the receiver when an app opens/closes "WinGlide Camera".
+    CameraDemand {
+        active: bool,
+        width: u16,
+        height: u16,
+        fps: u8,
+    },
+    /// Remote camera mode sync: `enable` asks the peer to share its webcam on demand;
+    /// `receive_from_sender` tells the peer we are offering our webcam so it can expose WinGlide Camera.
+    RequestRemoteCam {
+        enable: bool,
+        #[serde(default)]
+        receive_from_sender: bool,
+    },
+    /// Compact binary JPEG video frame (zero JSON/base64 overhead).
+    CameraFrame {
+        seq: u32,
+        width: u16,
+        height: u16,
+        jpeg: Vec<u8>,
+    },
     Clipboard {
         hash: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +432,20 @@ pub fn encode_wire_payload(msg: &WireMsg, out: &mut Vec<u8>) -> Result<(), Strin
             out.extend_from_slice(data);
             Ok(())
         }
+        WireMsg::CameraFrame {
+            seq,
+            width,
+            height,
+            jpeg,
+        } => {
+            out.reserve(9 + jpeg.len());
+            out.push(BIN_VIDEO_JPEG);
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.extend_from_slice(jpeg);
+            Ok(())
+        }
         _ => serde_json::to_writer(out, msg).map_err(|e| format!("Serialize error: {e}")),
     }
 }
@@ -473,6 +511,12 @@ pub fn decode_wire_payload(plain: &[u8]) -> Result<WireMsg, String> {
                 data,
             })
         }
+        BIN_VIDEO_JPEG if plain.len() >= 9 => Ok(WireMsg::CameraFrame {
+            seq: u32::from_le_bytes(plain[1..5].try_into().unwrap()),
+            width: u16::from_le_bytes(plain[5..7].try_into().unwrap()),
+            height: u16::from_le_bytes(plain[7..9].try_into().unwrap()),
+            jpeg: plain[9..].to_vec(),
+        }),
         _ => serde_json::from_slice(plain).map_err(|e| format!("Malformed wire JSON: {e}")),
     }
 }
@@ -596,6 +640,32 @@ mod tests {
             } => {
                 assert_eq!(sample_rate, 24_000);
                 assert_eq!(samples, vec![-3200, 0, 8192]);
+            }
+            other => panic!("Unexpected {other:?}"),
+        }
+
+        let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4, 0xFF, 0xD9];
+        encode_wire_payload(
+            &WireMsg::CameraFrame {
+                seq: 42,
+                width: 1280,
+                height: 720,
+                jpeg: fake_jpeg.clone(),
+            },
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf[0], BIN_VIDEO_JPEG);
+        assert_eq!(buf.len(), 9 + fake_jpeg.len());
+        match decode_wire_payload(&buf).unwrap() {
+            WireMsg::CameraFrame {
+                seq,
+                width,
+                height,
+                jpeg,
+            } => {
+                assert_eq!((seq, width, height), (42, 1280, 720));
+                assert_eq!(jpeg, fake_jpeg);
             }
             other => panic!("Unexpected {other:?}"),
         }

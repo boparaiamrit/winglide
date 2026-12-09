@@ -32,6 +32,25 @@ impl TriggerStyle {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum CamShareMode {
+    #[default]
+    Off,
+    /// Shares this laptop's physical webcam ON-DEMAND (LED only turns on when an app opens
+    /// "WinGlide Camera" on the paired laptop).
+    OnDemand,
+}
+
+impl CamShareMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::OnDemand => "on_demand",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum MicShareMode {
     #[default]
     Off,
@@ -295,6 +314,14 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_default_remote_mic: bool,
     #[serde(default)]
+    pub cam_share_mode: CamShareMode,
+    #[serde(default = "default_mic_source")]
+    pub cam_input_source: String,
+    #[serde(default = "default_true")]
+    pub allow_remote_cam: bool,
+    #[serde(default)]
+    pub cam_receive_from_peer: Option<String>,
+    #[serde(default)]
     pub beam_dest: BeamDest,
     #[serde(default = "default_true")]
     pub edge_folder_drag: bool,
@@ -344,6 +371,10 @@ impl Default for AppConfig {
             allow_remote_mic: true,
             mic_output_target: "auto".into(),
             auto_default_remote_mic: true,
+            cam_share_mode: CamShareMode::Off,
+            cam_input_source: "default".into(),
+            allow_remote_cam: true,
+            cam_receive_from_peer: None,
             beam_dest: BeamDest::Desktop,
             edge_folder_drag: true,
             sync_clipboard_files: false,

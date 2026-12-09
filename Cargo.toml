@@ -1,8 +1,11 @@
+[workspace]
+members = ["vcam"]
+
 [package]
 name = "winglide"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
-description = "Control up to 3 Windows laptops from one keyboard, mouse & Control Panel named shared mic â€” with seamless folder drag-and-drop, BLE proximity & Wi-Fi Direct UDP fast-lane in pure Rust + GPUI."
+description = "Control up to 3 Windows laptops from one keyboard, mouse, shared mic & virtual webcam — with seamless folder drag-and-drop, USB-C / Ethernet / Wi-Fi Direct UDP fast-lane in pure Rust + GPUI."
 license = "MIT"
 authors = ["Amritpal Singh <boparaiamrit@gmail.com>"]
 repository = "https://github.com/boparaiamrit/winglide"
@@ -26,6 +29,7 @@ sha2 = "0.10"
 rand = "0.8"
 base64 = "0.22"
 reqwest = { version = "0.13", features = ["blocking"] }
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
@@ -41,9 +45,15 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
     "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",

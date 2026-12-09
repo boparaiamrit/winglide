@@ -5,8 +5,9 @@
 //! 4. System & Logs (1-Click Reload, Sync App to Other Laptop, Startup, Theme & Live Logs)
 
 use crate::audio_bridge::{open_sound_control_panel_recording, provision_named_control_panel_mic};
+use crate::cam_bridge::{open_windows_camera_app, run_vcam_register_elevated};
 use crate::config::{
-    self, BeamDest, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle,
+    self, BeamDest, CamShareMode, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle,
     firewall_powershell_command, reveal_in_explorer, trigger_vk_label,
 };
 use crate::direct_radio::BleNearbySighting;
@@ -184,6 +185,12 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
             .when(st.snap.mic_rx_active, |d| {
                 d.child(pill(&pp, Tone::Info, "Using Remote Mic", true))
             })
+            .when(st.snap.cam_tx_active, |d| {
+                d.child(pill(&pp, Tone::Ok, "Sharing Camera", true))
+            })
+            .when(st.snap.cam_rx_active, |d| {
+                d.child(pill(&pp, Tone::Info, "Remote Camera Live", true))
+            })
             .when_some(st.snap.active_beam.as_ref(), |d, bm| {
                 let pct = if bm.total_bytes > 0 {
                     ((bm.done_bytes as f64 / bm.total_bytes as f64) * 100.0).round() as u32
@@ -260,7 +267,7 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
         "view" => vec![
             item("Overview", Some("Ctrl+1"), false, Rc::new(|_, cx| go(cx, Page::Overview))),
             item("Pair Laptop", Some("Ctrl+2"), false, Rc::new(|_, cx| go(cx, Page::Pair))),
-            item("Mouse & Mic", Some("Ctrl+3"), false, Rc::new(|_, cx| go(cx, Page::Crossing))),
+            item("Mouse, Mic & Cam", Some("Ctrl+3"), false, Rc::new(|_, cx| go(cx, Page::Crossing))),
             item("System & Logs", Some("Ctrl+4"), false, Rc::new(|_, cx| go(cx, Page::System))),
             item("Theme: System", None, theme == "system", Rc::new(|_, cx| set_theme(cx, "system".into()))),
             item("Theme: Dark", None, theme == "dark", Rc::new(|_, cx| set_theme(cx, "dark".into()))),
@@ -408,7 +415,7 @@ fn icon_rail(p: &Pal, cx: &App) -> Div {
         .border_color(p.rail_line)
         .child(item("overview", "house", "Overview", Page::Overview, false))
         .child(item("pair", "plus", "Pair Laptop", Page::Pair, nearby_pairable))
-        .child(item("crossing", "sliders-horizontal", "Mouse & Mic", Page::Crossing, false))
+        .child(item("crossing", "sliders-horizontal", "Mouse, Mic & Cam", Page::Crossing, false))
         .child(item("system", "shield-check", "System & Logs", Page::System, false))
         .child(div().flex_1())
         .child(
@@ -897,6 +904,478 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
 }
 
 // =========================================================================
+// Shared Native Windows 11 Webcam Card (720p30 On-Demand Virtual Camera)
+// =========================================================================
+
+fn shared_camera_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
+    let peer_entry = snap
+        .config
+        .peers
+        .iter()
+        .find(|pr| {
+            snap.peer_status
+                .get(&pr.id)
+                .is_some_and(|s| s.connected_out || s.connected_in)
+        })
+        .or_else(|| snap.config.peers.first());
+
+    let peer_name = peer_entry
+        .map(|pr| pr.display_name().to_string())
+        .unwrap_or_else(|| "Other Laptop".into());
+    let peer_id = peer_entry.map(|pr| pr.id.clone()).unwrap_or_default();
+    let short_peer: String = peer_name.chars().take(16).collect();
+
+    let current_choice = if snap.config.cam_share_mode == CamShareMode::OnDemand {
+        "send_mine"
+    } else if snap.config.cam_receive_from_peer.is_some() || snap.cam_vcam_active {
+        "use_remote"
+    } else {
+        "off"
+    };
+
+    let is_off = current_choice == "off";
+    let is_send = current_choice == "send_mine";
+    let is_recv = current_choice == "use_remote";
+    let vcam_reg = snap.camera_inventory.vcam_registered;
+    let cam_count = snap.camera_inventory.devices.len();
+    let fps_val = (snap.cam_tx_fps_x10 as f32 / 10.0).round() as u32;
+
+    let badge_el: Option<Div> = if snap.cam_tx_active {
+        let lbl = if fps_val > 0 {
+            format!("Live · 720p · {fps_val} fps")
+        } else {
+            "Live · 720p · LED On".to_string()
+        };
+        Some(pill(p, Tone::Ok, lbl, true))
+    } else if snap.cam_rx_active {
+        Some(pill(p, Tone::Ok, "Receiving · 720p", true))
+    } else if snap.cam_vcam_active {
+        Some(pill(p, Tone::Ok, "Virtual Camera Ready", true))
+    } else if is_send {
+        Some(pill(p, Tone::Info, "On-Demand · LED Off", false))
+    } else if vcam_reg {
+        Some(pill(p, Tone::Neutral, "Driver Ready", false))
+    } else {
+        None
+    };
+
+    let status_el: AnyElement = if !snap.cam_error.is_empty() {
+        div()
+            .text_size(px(12.5))
+            .text_color(p.amber)
+            .child(snap.cam_error.clone())
+            .into_any_element()
+    } else {
+        match current_choice {
+            "send_mine" => {
+                let src_name = if !snap.cam_tx_device.is_empty() {
+                    snap.cam_tx_device.as_str()
+                } else if snap.config.cam_input_source != "default" {
+                    snap.config.cam_input_source.as_str()
+                } else {
+                    snap.camera_inventory
+                        .devices
+                        .first()
+                        .map(|d| d.friendly_name.as_str())
+                        .unwrap_or("This Laptop's Camera")
+                };
+                if snap.cam_tx_active {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(12.5))
+                        .text_color(p.text3)
+                        .child(format!("Streaming '{src_name}' at 720p30"))
+                        .child(icon("arrow-right", 12.5, p.accent_text))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text2)
+                                .child(peer_name.clone()),
+                        )
+                        .into_any_element()
+                } else {
+                    muted(
+                        p,
+                        format!(
+                            "Standby (LED off) — '{src_name}' wakes automatically when an app on {peer_name} opens WinGlide Camera"
+                        ),
+                    )
+                    .into_any_element()
+                }
+            }
+            "use_remote" => {
+                let txt = if !vcam_reg {
+                    format!(
+                        "Click 'Enable Virtual Camera' once so Zoom, Teams, Meet & Camera can see {peer_name}'s webcam"
+                    )
+                } else if snap.cam_rx_active {
+                    format!(
+                        "Live 720p stream from {peer_name} inside \"{}\"",
+                        if snap.cam_vcam_name.is_empty() {
+                            "WinGlide Camera"
+                        } else {
+                            snap.cam_vcam_name.as_str()
+                        }
+                    )
+                } else if snap.cam_vcam_active {
+                    format!(
+                        "\"{}\" is ready — pick it in Zoom, Teams, Meet, Chrome or Windows Camera (sender LED turns on only while open)",
+                        snap.cam_vcam_name
+                    )
+                } else {
+                    format!("Starting native Windows 11 virtual camera for {peer_name}…")
+                };
+                muted(p, txt).into_any_element()
+            }
+            _ => {
+                let extra = if cam_count == 0 {
+                    "No local camera detected — you can still use the other laptop's camera"
+                        .to_string()
+                } else {
+                    format!(
+                        "Off — share a camera at 720p30 on demand (LED stays off until an app opens it · {cam_count} local camera{} found)",
+                        if cam_count == 1 { "" } else { "s" }
+                    )
+                };
+                muted(p, extra).into_any_element()
+            }
+        }
+    };
+
+    let (strip_dot, strip_ic, strip_text, strip_right) = if snap.cam_tx_active {
+        let dev = if snap.cam_tx_device.is_empty() {
+            "Physical Webcam".to_string()
+        } else {
+            snap.cam_tx_device.clone()
+        };
+        (
+            p.green,
+            "webcam",
+            format!("Camera LED On · Sending {dev}"),
+            format!("720p · {} fps", fps_val.max(1)),
+        )
+    } else if snap.cam_rx_active {
+        (
+            p.green,
+            "video",
+            format!(
+                "Receiving live video in \"{}\"",
+                if snap.cam_vcam_name.is_empty() {
+                    "WinGlide Camera"
+                } else {
+                    snap.cam_vcam_name.as_str()
+                }
+            ),
+            "720p · Live".to_string(),
+        )
+    } else if snap.cam_vcam_active {
+        (
+            p.accent_text,
+            "video",
+            format!("Virtual camera exposed: \"{}\"", snap.cam_vcam_name),
+            "Standby · Idle".to_string(),
+        )
+    } else if is_send {
+        let dev = if snap.config.cam_input_source != "default" {
+            snap.config.cam_input_source.clone()
+        } else {
+            snap.camera_inventory
+                .devices
+                .first()
+                .map(|d| d.friendly_name.clone())
+                .unwrap_or_else(|| "Default Webcam".into())
+        };
+        (
+            p.accent_text,
+            "webcam",
+            format!("Ready on demand · {dev}"),
+            "LED Off".to_string(),
+        )
+    } else {
+        (
+            p.text3,
+            "webcam-off",
+            if vcam_reg {
+                "Native Windows 11 virtual camera driver registered".to_string()
+            } else {
+                "One-time setup required on the laptop that receives the shared camera".to_string()
+            },
+            "720p · 30 fps".to_string(),
+        )
+    };
+
+    let pid_off = peer_id.clone();
+    let pid_send = peer_id.clone();
+    let pnm_send = peer_name.clone();
+    let pid_recv = peer_id.clone();
+    let pnm_recv = peer_name.clone();
+    let pp = *p;
+
+    cardbox(p)
+        .p(px(18.))
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(h2(p, "Shared Webcam"))
+                                .when_some(badge_el, |d, b| d.child(b)),
+                        )
+                        .child(status_el),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(!vcam_reg, |d| {
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-reg-vcam")),
+                                    p,
+                                    Kind::Secondary,
+                                    true,
+                                    Some("shield-check"),
+                                    Some("Enable Virtual Camera"),
+                                )
+                                .on_click(|_, _, cx| match run_vcam_register_elevated() {
+                                    Ok(()) => {
+                                        send_cmd(cx, MeshCommand::RefreshCameraInventory);
+                                        notify(
+                                            cx,
+                                            Tone::Ok,
+                                            "Approve the Windows prompt to register WinGlide Camera, then click Refresh",
+                                        );
+                                    }
+                                    Err(e) => notify(cx, Tone::Err, e),
+                                }),
+                            )
+                            .child(
+                                button(
+                                    sid(format!("{id_prefix}-refresh-cam")),
+                                    p,
+                                    Kind::Ghost,
+                                    true,
+                                    Some("refresh-cw"),
+                                    Some("Refresh"),
+                                )
+                                .on_click(|_, _, cx| {
+                                    send_cmd(cx, MeshCommand::RefreshCameraInventory);
+                                    notify(cx, Tone::Info, "Refreshed webcam devices & virtual camera status");
+                                }),
+                            )
+                        })
+                        .when(vcam_reg, |d| {
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-open-cam-app")),
+                                    p,
+                                    Kind::Ghost,
+                                    true,
+                                    Some("external-link"),
+                                    Some("Camera App"),
+                                )
+                                .on_click(|_, _, _| open_windows_camera_app()),
+                            )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .p(px(3.))
+                .rounded(px(9.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-cam-off")))
+                        .cursor_pointer()
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_off { pp.text } else { pp.text2 })
+                        .when(is_off, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "webcam-off",
+                            13.5,
+                            if is_off { pp.text } else { pp.text3 },
+                        ))
+                        .child("Off")
+                        .on_click(move |_, _, cx| {
+                            send_cmd(
+                                cx,
+                                MeshCommand::OfferLocalCam {
+                                    peer_id: pid_off.clone(),
+                                    enable: false,
+                                },
+                            );
+                            notify(cx, Tone::Neutral, "Webcam sharing turned off");
+                        }),
+                )
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-cam-send")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_send { pp.text } else { pp.text2 })
+                        .when(is_send, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "webcam",
+                            13.5,
+                            if is_send { pp.green } else { pp.text3 },
+                        ))
+                        .child("Send My Camera")
+                        .child(icon(
+                            "arrow-right",
+                            13.,
+                            if is_send { pp.accent_text } else { pp.text3 },
+                        ))
+                        .child(div().truncate().child(short_peer.clone()))
+                        .on_click(move |_, _, cx| {
+                            send_cmd(
+                                cx,
+                                MeshCommand::OfferLocalCam {
+                                    peer_id: pid_send.clone(),
+                                    enable: true,
+                                },
+                            );
+                            notify(
+                                cx,
+                                Tone::Ok,
+                                format!(
+                                    "Sharing this laptop's camera to {pnm_send} on demand (LED stays off until opened)"
+                                ),
+                            );
+                        }),
+                )
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-cam-recv")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_recv { pp.text } else { pp.text2 })
+                        .when(is_recv, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "video",
+                            13.5,
+                            if is_recv { pp.accent_text } else { pp.text3 },
+                        ))
+                        .child(div().truncate().child(format!("Use {short_peer}'s Camera")))
+                        .on_click(move |_, _, cx| {
+                            if !pid_recv.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::RequestRemoteCam {
+                                        peer_id: pid_recv.clone(),
+                                        enable: true,
+                                    },
+                                );
+                                notify(
+                                    cx,
+                                    Tone::Ok,
+                                    format!("Exposing \"WinGlide Camera ({pnm_recv})\" on this laptop"),
+                                );
+                            }
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .px(px(11.))
+                .py(px(8.))
+                .rounded(px(9.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.))
+                .child(dot(strip_dot))
+                .child(icon(strip_ic, 14., strip_dot))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(12.))
+                        .text_color(p.text2)
+                        .truncate()
+                        .child(strip_text),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(MONO)
+                        .text_size(px(11.5))
+                        .text_color(p.text3)
+                        .child(strip_right),
+                ),
+        )
+}
+
+// =========================================================================
 // Page 1: Overview (Simple, Scannable, Zero Clutter)
 // =========================================================================
 
@@ -963,7 +1442,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
                 .child(h1(p, "My Desk"))
                 .child(sub(
                     p,
-                    "Move your mouse, keyboard, microphone, and folders seamlessly across laptops.",
+                    "Move your mouse, keyboard, mic, webcam, and folders seamlessly across laptops.",
                 )),
         )
         .child(
@@ -1033,6 +1512,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
 
     let desk_map = crate::canvas::spatial_layout_card(p, &snap, cx);
     let mic_quick = shared_mic_card(p, &snap, "ov");
+    let cam_quick = shared_camera_card(p, &snap, "ov");
     let drop_hub = folder_drop_hub_card(p, &snap);
     let peers_section = paired_laptops_section(p, &snap);
 
@@ -1044,6 +1524,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
         .child(status_banner)
         .child(desk_map)
         .child(mic_quick)
+        .child(cam_quick)
         .child(drop_hub)
         .child(peers_section)
         .into_any_element()
@@ -1991,6 +2472,22 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
+    let mut src_cam_owned: Vec<(String, String)> = vec![("default".into(), "Default Camera".into())];
+    for dev in snap.camera_inventory.devices.iter().take(3) {
+        let label: String = dev.friendly_name.chars().take(18).collect();
+        src_cam_owned.push((dev.friendly_name.clone(), label));
+    }
+    if cfg.cam_input_source != "default"
+        && !src_cam_owned.iter().any(|(k, _)| k == &cfg.cam_input_source)
+    {
+        let label: String = cfg.cam_input_source.chars().take(20).collect();
+        src_cam_owned.push((cfg.cam_input_source.clone(), label));
+    }
+    let src_cam_refs: Vec<(&str, &str)> = src_cam_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
     div()
         .flex()
         .flex_col()
@@ -2000,10 +2497,14 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(h1(p, "Mouse & Microphone"))
-                .child(sub(p, "Simple controls for cursor speed, screen edges, and shared microphone.")),
+                .child(h1(p, "Mouse, Mic & Camera"))
+                .child(sub(
+                    p,
+                    "Simple controls for cursor speed, screen edges, shared microphone, and shared webcam.",
+                )),
         )
         .child(shared_mic_card(p, &snap, "pg"))
+        .child(shared_camera_card(p, &snap, "pg"))
         .child(
             cardbox(p).child(rows(
                 p,
@@ -2019,6 +2520,21 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                             &cfg.mic_input_source,
                             Rc::new(|v, cx| {
                                 update_cfg(cx, move |c| c.mic_input_source = v.clone());
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "My Webcam Device",
+                        Some("Which physical camera on this laptop wakes at 720p30 when 'Send My Camera' is on"),
+                        seg(
+                            "cam-src-select",
+                            p,
+                            &src_cam_refs,
+                            &cfg.cam_input_source,
+                            Rc::new(|v, cx| {
+                                update_cfg(cx, move |c| c.cam_input_source = v.clone());
                             }),
                         ),
                     )
@@ -2357,7 +2873,7 @@ fn transport_options_list(p: &Pal, snap: &MeshSnapshot) -> AnyElement {
                         notify(
                             cx,
                             Tone::Ok,
-                            format!("All activities (mouse, keys, files & mic) -> {}", pref.label()),
+                            format!("All activities (mouse, keys, files, mic & camera) set to {}", pref.label()),
                         );
                     }),
                 )
@@ -2374,7 +2890,7 @@ fn transport_options_list(p: &Pal, snap: &MeshSnapshot) -> AnyElement {
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pp.text3)
-                .child("CHOOSE CONNECTION FOR ALL ACTIVITIES (MOUSE, KEYS, MIC & FILES)"),
+                .child("CHOOSE CONNECTION FOR ALL ACTIVITIES (MOUSE, KEYS, MIC, CAM & FILES)"),
         )
         .child(rows(p, items))
         .into_any_element()

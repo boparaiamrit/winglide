@@ -22,13 +22,14 @@ jobs:
       - name: Unit & 3-laptop multi-monitor mesh tests
         env:
           CARGO_PROFILE_RELEASE_PANIC: unwind
-        run: cargo test --release -- --nocapture
+        run: cargo test --release --workspace -- --nocapture
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binary & virtual camera DLL
+        run: cargo build --release --workspace
 
       - name: Smoke test (Windows)
         shell: pwsh
         run: |
+          if (-not (Test-Path .\target\release\winglide_vcam.dll)) { 'winglide_vcam.dll missing'; exit 1 }
           $p = Start-Process .\target\release\winglide.exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }

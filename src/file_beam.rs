@@ -1659,6 +1659,15 @@ pub fn apply_staged_self_update(staged_exe: &Path) -> Result<(), String> {
         return Err(format!("Failed to write updated binary: {e}"));
     }
     let _ = fs::remove_file(staged_exe);
+    // Also copy sibling `winglide_vcam.dll` if bundled in the same peer update beam.
+    if let Some(stage_dir) = staged_exe.parent() {
+        let staged_dll = stage_dir.join("winglide_vcam.dll");
+        if staged_dll.is_file() {
+            let dst_dll = cur.with_file_name("winglide_vcam.dll");
+            let _ = fs::copy(&staged_dll, &dst_dll);
+            let _ = fs::remove_file(&staged_dll);
+        }
+    }
     Ok(())
 }
 

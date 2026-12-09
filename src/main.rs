@@ -5,6 +5,7 @@
 
 mod app_views;
 mod audio_bridge;
+mod cam_bridge;
 mod canvas;
 mod clipboard_sync;
 mod config;
@@ -536,7 +537,9 @@ fn start_ui_loop(cx: &mut App) {
                     let busy = s.driving_peer.is_some()
                         || s.driven_by_peer.is_some()
                         || s.active_beam.is_some()
-                        || s.live_drag_ghost.is_some();
+                        || s.live_drag_ghost.is_some()
+                        || s.cam_tx_active
+                        || s.cam_rx_active;
                     let auto = s.config.auto_update;
                     let autostart = app(cx).autostart;
                     if let Some(v) = updater::maybe_install(busy, auto, autostart) {
@@ -617,6 +620,49 @@ fn main() {
         .unwrap_or(INSTANCE_PORT);
     if args.iter().any(|a| a == "--diag") {
         run_cli_diagnostics(ipc_port);
+        return;
+    }
+    if args.iter().any(|a| a == "--cam-probe" || a == "--cam-probe=capture") {
+        let capture = args.iter().any(|a| a == "--cam-probe=capture");
+        let inv = cam_bridge::enumerate_cameras();
+        println!(
+            "Cameras: {} | vcam_registered={} | vcam_dll_available={}",
+            inv.devices.len(),
+            inv.vcam_registered,
+            inv.vcam_dll_available
+        );
+        for (i, d) in inv.devices.iter().enumerate() {
+            println!("  [{i}] {} ({})", d.friendly_name, d.symbolic_link);
+        }
+        if capture {
+            let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let c2 = Arc::clone(&count);
+            let last_info = Arc::new(Mutex::new(String::new()));
+            let li2 = Arc::clone(&last_info);
+            match cam_bridge::CamCaptureStream::start("default", move |seq, w, h, jpeg| {
+                let mut nv12 = vec![0u8; cam_bridge::NV12_BYTES];
+                let ok = cam_bridge::decode_jpeg_to_nv12(&jpeg, &mut nv12);
+                c2.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut g) = li2.lock() {
+                    *g = format!("seq={seq} {w}x{h} jpeg={}B nv12_ok={ok}", jpeg.len());
+                }
+            }) {
+                Ok(stream) => {
+                    println!("Opened '{}' — capturing briefly…", stream.device_name);
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_secs(3)
+                        && count.load(Ordering::Relaxed) < 5
+                    {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    let got = count.load(Ordering::Relaxed);
+                    let info = last_info.lock().map(|g| g.clone()).unwrap_or_default();
+                    drop(stream);
+                    println!("Captured {got} frame(s) and closed camera cleanly: {info}");
+                }
+                Err(e) => eprintln!("Capture failed: {e}"),
+            }
+        }
         return;
     }
     if args.iter().any(|a| a == "--reload") {
@@ -774,6 +820,20 @@ fn main() {
                         mode,
                     });
                     let _ = conn.write_all(b"ok: requested remote mic\n");
+                } else if let Some(arg) = trimmed.strip_prefix("pull-cam ") {
+                    let enable = matches!(arg.trim(), "on" | "1" | "true" | "enable");
+                    let _ = cmd_ipc.send(MeshCommand::RequestRemoteCam {
+                        peer_id: String::new(),
+                        enable,
+                    });
+                    let _ = conn.write_all(b"ok: updated remote camera request\n");
+                } else if let Some(arg) = trimmed.strip_prefix("offer-cam ") {
+                    let enable = matches!(arg.trim(), "on" | "1" | "true" | "enable");
+                    let _ = cmd_ipc.send(MeshCommand::OfferLocalCam {
+                        peer_id: String::new(),
+                        enable,
+                    });
+                    let _ = conn.write_all(b"ok: updated local camera offer\n");
                 } else if let Some(target) = trimmed.strip_prefix("go ") {
                     if let Ok(mut g) = NAV_REQUEST.lock() {
                         *g = Some(target.to_string());
@@ -888,6 +948,7 @@ fn build_demo_config() -> AppConfig {
         listen_port: 0,
         theme: "dark".into(),
         mic_share_mode: crate::config::MicShareMode::FollowCursor,
+        cam_share_mode: crate::config::CamShareMode::OnDemand,
         peers: vec![
             PeerEntry {
                 id: "peer-left-demo-0001".into(),
@@ -1083,6 +1144,23 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     s.mic_tx_active = true;
     s.mic_tx_device = "Microphone Array (Realtek Audio)".into();
     s.mic_tx_level = 64;
+    s.camera_inventory = crate::cam_bridge::CameraInventory {
+        devices: vec![
+            crate::cam_bridge::CameraDevice {
+                friendly_name: "Studio FHD Webcam".into(),
+                symbolic_link: "demo-cam-0".into(),
+            },
+            crate::cam_bridge::CameraDevice {
+                friendly_name: "Integrated HD Camera".into(),
+                symbolic_link: "demo-cam-1".into(),
+            },
+        ],
+        vcam_registered: true,
+        vcam_dll_available: true,
+    };
+    s.cam_tx_active = false;
+    s.cam_tx_device = "Studio FHD Webcam".into();
+    s.cam_tx_fps_x10 = 0;
     s.logs.push_back("[14:20:01] BLE Proximity Radar + Wi-Fi Direct GO (DIRECT-WG-8A4F) online".into());
     s.logs.push_back("[14:20:02] Fast-lane upgraded -> Wi-Fi Direct P2P (0.31 ms to Surface-Laptop-Left)".into());
     s.logs.push_back("[14:20:03] Control Panel default mic ready: WinGlide Mic (Surface-Laptop-Left)".into());
@@ -1155,6 +1233,37 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         s.audio_inventory.virtual_mic_capture_name,
         s.audio_inventory.virtual_mic_is_default,
         s.audio_inventory.detected_virtual_cable
+    ));
+    let cam_names: Vec<&str> = s
+        .camera_inventory
+        .devices
+        .iter()
+        .map(|d| d.friendly_name.as_str())
+        .collect();
+    out.push_str(&format!(
+        "Camera Config: share_mode={} | source={} | allow_remote={} | receive_from={:?}\n",
+        s.config.cam_share_mode.as_str(),
+        s.config.cam_input_source,
+        s.config.allow_remote_cam,
+        s.config.cam_receive_from_peer
+    ));
+    out.push_str(&format!(
+        "Camera Live: TX={} ({}, {:.1} fps) | VCam={} ('{}') | Demand={} | RX={} | DriverReg={} | DllFound={} | Devices={:?}{}\n",
+        s.cam_tx_active,
+        s.cam_tx_device,
+        s.cam_tx_fps_x10 as f32 / 10.0,
+        s.cam_vcam_active,
+        s.cam_vcam_name,
+        s.cam_rx_in_demand,
+        s.cam_rx_active,
+        s.camera_inventory.vcam_registered,
+        s.camera_inventory.vcam_dll_available,
+        cam_names,
+        if s.cam_error.is_empty() {
+            String::new()
+        } else {
+            format!(" | Error='{}'", s.cam_error)
+        }
     ));
     out.push_str(&format!(
         "\n--- Network Paths (mode: {} | priority: USB-C > LAN > Wi-Fi Direct > Wi-Fi > BLE discovery) ---\n",
