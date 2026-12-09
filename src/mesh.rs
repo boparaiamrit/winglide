@@ -235,6 +235,11 @@ pub enum MeshCommand {
         peer_id: String,
         enable: bool,
     },
+    SetPeerDevice {
+        peer_id: String,
+        kind: String,
+        device: String,
+    },
     SetBeamDestOverride(Option<PathBuf>),
     RefreshAudioInventory,
     RefreshCameraInventory,
@@ -2706,6 +2711,42 @@ fn run_coordinator_loop(
                     }
                     dirty = true;
                 }
+                MeshCommand::SetPeerDevice {
+                    peer_id,
+                    kind,
+                    device,
+                } => {
+                    let mut st = shared.lock().unwrap();
+                    let resolved_pid = if peer_id.is_empty() {
+                        pick_shortcut_peer(&st)
+                            .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                    } else {
+                        peer_id
+                    };
+                    let peer_link = st
+                        .out_links
+                        .get(&resolved_pid)
+                        .map(|l| l.tx.clone())
+                        .or_else(|| st.in_links.get(&resolved_pid).map(|l| l.tx.clone()));
+                    if let Some(tx) = peer_link {
+                        let _ = tx.send(WireMsg::SetRemoteDevice {
+                            kind: kind.clone(),
+                            device: device.clone(),
+                        });
+                        // Optimistically reflect selection locally until next PeerDiag arrives.
+                        if let Some(diag) = peer_diags.get_mut(&resolved_pid) {
+                            match kind.as_str() {
+                                "speaker" => diag.speaker_output_target = device.clone(),
+                                "mic" => diag.mic_input_source = device.clone(),
+                                "cam" => diag.cam_input_source = device.clone(),
+                                _ => {}
+                            }
+                        }
+                        st.log(format!("Switched remote {kind} device -> {device}"));
+                        dirty = true;
+                    }
+                }
                 MeshCommand::SetWindowsDefaultMic(ep_id) => {
                     prefer_virtual_default_mic = true;
                     let tx_inv = ev_tx.clone();
@@ -2879,10 +2920,12 @@ fn run_coordinator_loop(
             match ev {
                 InternalEvent::AudioInventoryReady(inv) => {
                     audio_inventory = inv;
+                    last_diag_broadcast = Instant::now() - Duration::from_secs(10);
                     dirty = true;
                 }
                 InternalEvent::CameraInventoryReady(inv) => {
                     camera_inventory = inv;
+                    last_diag_broadcast = Instant::now() - Duration::from_secs(10);
                     dirty = true;
                 }
                 InternalEvent::CameraTxFrameReady => {
@@ -4100,6 +4143,27 @@ fn run_coordinator_loop(
                                 let _ = st.config.save_to(&st.settings_path);
                                 dirty = true;
                             }
+                            WireMsg::SetRemoteDevice { kind, device } => {
+                                match kind.as_str() {
+                                    "speaker" => {
+                                        st.config.speaker_output_target = device.clone();
+                                        speaker_rx_last_attempt = None;
+                                        st.log(format!("Remote laptop selected output speaker: {device}"));
+                                    }
+                                    "mic" => {
+                                        st.config.mic_input_source = device.clone();
+                                        st.log(format!("Remote laptop selected microphone: {device}"));
+                                    }
+                                    "cam" => {
+                                        st.config.cam_input_source = device.clone();
+                                        st.log(format!("Remote laptop selected webcam: {device}"));
+                                    }
+                                    _ => {}
+                                }
+                                let _ = st.config.save_to(&st.settings_path);
+                                last_diag_broadcast = Instant::now() - Duration::from_secs(10);
+                                dirty = true;
+                            }
                             WireMsg::PeerDiag { report } => {
                                 record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                 dirty = true;
@@ -4352,6 +4416,27 @@ fn run_coordinator_loop(
                                         st.log("Remote laptop turned off shared speaker");
                                     }
                                     let _ = st.config.save_to(&st.settings_path);
+                                    dirty = true;
+                                }
+                                WireMsg::SetRemoteDevice { kind, device } => {
+                                    match kind.as_str() {
+                                        "speaker" => {
+                                            st.config.speaker_output_target = device.clone();
+                                            speaker_rx_last_attempt = None;
+                                            st.log(format!("Remote laptop selected output speaker: {device}"));
+                                        }
+                                        "mic" => {
+                                            st.config.mic_input_source = device.clone();
+                                            st.log(format!("Remote laptop selected microphone: {device}"));
+                                        }
+                                        "cam" => {
+                                            st.config.cam_input_source = device.clone();
+                                            st.log(format!("Remote laptop selected webcam: {device}"));
+                                        }
+                                        _ => {}
+                                    }
+                                    let _ = st.config.save_to(&st.settings_path);
+                                    last_diag_broadcast = Instant::now() - Duration::from_secs(10);
                                     dirty = true;
                                 }
                                 WireMsg::PeerDiag { report } => {
@@ -5588,8 +5673,8 @@ fn run_coordinator_loop(
             }
         }
 
-        // Periodic Dual-Computer Live Log & Mic State Sync (every 3.5 s across connected v0.5+ peers)
-        if last_diag_broadcast.elapsed() >= Duration::from_millis(3500) {
+        // Periodic Dual-Computer Live Log, Mic, Speaker & Webcam Inventory Sync (every 2.0 s)
+        if last_diag_broadcast.elapsed() >= Duration::from_millis(2000) {
             last_diag_broadcast = Instant::now();
             let st = shared.lock().unwrap();
             let mut targets: BTreeMap<String, Sender<WireMsg>> = BTreeMap::new();
@@ -5604,6 +5689,17 @@ fn run_coordinator_loop(
                 }
             }
             if !targets.is_empty() {
+                let phys_mics: Vec<String> = audio_inventory
+                    .input_devices
+                    .iter()
+                    .filter(|n| !audio_bridge::is_virtual_cable_name(n))
+                    .cloned()
+                    .collect();
+                let cams: Vec<String> = camera_inventory
+                    .devices
+                    .iter()
+                    .map(|d| d.friendly_name.clone())
+                    .collect();
                 let report = PeerDiagReport {
                     version: env!("CARGO_PKG_VERSION").to_string(),
                     machine_name: st.config.machine_name.clone(),
@@ -5621,6 +5717,17 @@ fn run_coordinator_loop(
                     default_mic_name: audio_inventory.default_mic_name.clone(),
                     virtual_mic_name: audio_inventory.virtual_mic_capture_name.clone(),
                     virtual_mic_is_default: audio_inventory.virtual_mic_is_default,
+                    physical_mics: phys_mics,
+                    mic_input_source: st.config.mic_input_source.clone(),
+                    physical_speakers: audio_inventory.physical_speakers.clone(),
+                    default_speaker_name: audio_inventory.default_speaker_name.clone(),
+                    speaker_output_target: st.config.speaker_output_target.clone(),
+                    speaker_rx_sink: speaker_rx
+                        .as_ref()
+                        .map(|(s, _, _)| s.sink_name.clone())
+                        .unwrap_or_default(),
+                    cameras: cams,
+                    cam_input_source: st.config.cam_input_source.clone(),
                     logs: st.logs.iter().rev().take(24).rev().cloned().collect(),
                 };
                 for (_, tx) in targets {

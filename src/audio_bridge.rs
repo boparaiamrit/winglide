@@ -209,15 +209,25 @@ impl MicCaptureStream {
             })
         };
         let device: Device = if !preferred_device.is_empty() && preferred_device != "default" {
-            host.input_devices()
-                .ok()
-                .and_then(|mut it| {
-                    it.find(|d| {
+            let want_l = preferred_device.to_ascii_lowercase();
+            let all_in: Vec<Device> = host
+                .input_devices()
+                .map(|it| {
+                    it.filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            all_in
+                .iter()
+                .find(|d| d.name().ok().is_some_and(|n| n.eq_ignore_ascii_case(preferred_device)))
+                .or_else(|| {
+                    all_in.iter().find(|d| {
                         d.name()
                             .ok()
-                            .is_some_and(|n| n == preferred_device && !is_virtual_cable_name(&n))
+                            .is_some_and(|n| n.to_ascii_lowercase().contains(&want_l) || want_l.contains(&n.to_ascii_lowercase()))
                     })
                 })
+                .cloned()
                 .or_else(pick_physical_input)
         } else {
             host.default_input_device()
@@ -1204,13 +1214,24 @@ impl SpeakerPlayoutStream {
             .unwrap_or_default();
 
         let device: Device = if !preferred_speaker.is_empty() && preferred_speaker != "default" {
+            let want_l = preferred_speaker.to_ascii_lowercase();
             all_physical
-                .into_iter()
-                .find(|d| d.name().ok().as_deref() == Some(preferred_speaker))
+                .iter()
+                .find(|d| d.name().ok().is_some_and(|n| n.eq_ignore_ascii_case(preferred_speaker)))
+                .or_else(|| {
+                    all_physical.iter().find(|d| {
+                        d.name().ok().is_some_and(|n| {
+                            let nl = n.to_ascii_lowercase();
+                            nl.contains(&want_l) || want_l.contains(&nl)
+                        })
+                    })
+                })
+                .cloned()
                 .or_else(|| {
                     host.default_output_device()
                         .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
                 })
+                .or_else(|| all_physical.into_iter().next())
         } else {
             host.default_output_device()
                 .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
@@ -1422,6 +1443,15 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
     }
 
     for ep in &endpoints {
+        if !ep.is_virtual_cable
+            && !ep.name.is_empty()
+            && !inv
+                .input_devices
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&ep.name))
+        {
+            inv.input_devices.push(ep.name.clone());
+        }
         if ep.is_default {
             inv.default_mic_id = Some(ep.id.clone());
             inv.default_mic_name = ep.name.clone();
@@ -1432,10 +1462,47 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
             inv.virtual_mic_is_default = ep.is_default;
         }
     }
+    // Also union ALL active Windows Core Audio Render endpoints (Bluetooth A2DP/HFP, USB DAC,
+    // HDMI monitors, speakers) so `cpal` never silently hides a Bluetooth speaker like Poly Sync!
+    let render_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        &render_roles[0],
+    );
+    for ep in &render_eps {
+        if !ep.is_virtual_cable && !ep.name.is_empty() {
+            if !inv
+                .physical_speakers
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(&ep.name))
+            {
+                inv.physical_speakers.push(ep.name.clone());
+            }
+            if ep.is_default {
+                inv.default_speaker_name = ep.name.clone();
+            }
+        }
+    }
+    inv.input_devices.sort_by_key(|n| {
+        let l = n.to_ascii_lowercase();
+        (l.contains("hands-free") || l.contains("hf audio"), l)
+    });
+    inv.input_devices.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    inv.physical_speakers.sort_by_key(|n| {
+        let l = n.to_ascii_lowercase();
+        (l.contains("hands-free") || l.contains("hf audio"), l)
+    });
+    inv.physical_speakers
+        .dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     if inv.default_mic_name.is_empty()
         && let Some(first) = inv.input_devices.first()
     {
         inv.default_mic_name = first.clone();
+    }
+    if inv.default_speaker_name.is_empty()
+        && let Some(first) = inv.physical_speakers.first()
+    {
+        inv.default_speaker_name = first.clone();
     }
     inv.capture_endpoints = endpoints;
 }

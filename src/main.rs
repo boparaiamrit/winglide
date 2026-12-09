@@ -1257,6 +1257,14 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             default_mic_name: "WinGlide Mic (Zephyrus-Center)".into(),
             virtual_mic_name: Some("WinGlide Mic (Zephyrus-Center)".into()),
             virtual_mic_is_default: true,
+            physical_mics: vec!["Surface Studio Array".into()],
+            mic_input_source: "default".into(),
+            physical_speakers: vec!["Speakers (Surface Audio)".into()],
+            default_speaker_name: "Speakers (Surface Audio)".into(),
+            speaker_output_target: "default".into(),
+            speaker_rx_sink: String::new(),
+            cameras: vec!["Surface Studio Front Camera".into()],
+            cam_input_source: "default".into(),
             logs: vec![
                 "[14:20:02] Connected to Zephyrus-Center (v0.5+ LiveDrag & MicDiag)".into(),
                 "[14:20:03] Control Panel Default Mic active: WinGlide Mic (Zephyrus-Center)".into(),
@@ -1430,7 +1438,7 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         }
         if let Some(d) = s.peer_diags.get(&p.id) {
             out.push_str(&format!(
-                "    [Remote Diag v{}] mic_mode={} tx={}({}) rx={}({}) default_mic='{}' virtual_mic={:?}(def={})\n",
+                "    [Remote Diag v{}] mic_mode={} tx={}({}) rx={}({}) default_mic='{}' virtual_mic={:?}(def={}) speakers={:?} mics={:?}\n",
                 d.version,
                 d.mic_share_mode,
                 d.mic_tx_active,
@@ -1439,7 +1447,9 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
                 d.mic_rx_sink,
                 d.default_mic_name,
                 d.virtual_mic_name,
-                d.virtual_mic_is_default
+                d.virtual_mic_is_default,
+                d.physical_speakers,
+                d.physical_mics
             ));
             for l in d.logs.iter().rev().take(8).rev() {
                 out.push_str(&format!("      remote-log: {l}\n"));

@@ -143,6 +143,22 @@ pub struct PeerDiagReport {
     pub default_mic_name: String,
     pub virtual_mic_name: Option<String>,
     pub virtual_mic_is_default: bool,
+    #[serde(default)]
+    pub physical_mics: Vec<String>,
+    #[serde(default)]
+    pub mic_input_source: String,
+    #[serde(default)]
+    pub physical_speakers: Vec<String>,
+    #[serde(default)]
+    pub default_speaker_name: String,
+    #[serde(default)]
+    pub speaker_output_target: String,
+    #[serde(default)]
+    pub speaker_rx_sink: String,
+    #[serde(default)]
+    pub cameras: Vec<String>,
+    #[serde(default)]
+    pub cam_input_source: String,
     pub logs: Vec<String>,
 }
 
@@ -281,6 +297,11 @@ pub enum WireMsg {
         ask_peer_to_stream: bool,
         #[serde(default)]
         stream_to_peer: bool,
+    },
+    /// Remotely switch which speaker (`"speaker"`), mic (`"mic"`), or webcam (`"cam"`) the peer uses.
+    SetRemoteDevice {
+        kind: String,
+        device: String,
     },
     /// Compact 48 kHz stereo PCM system-audio frame (5 ms = 960 B -> fits in 1 UDP datagram!).
     SpeakerFrame {
