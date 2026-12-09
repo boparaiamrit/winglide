@@ -519,10 +519,187 @@ fn main_panel(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
 }
 
 // =========================================================================
+// Full-Name Hardware Device Picker Dropdown (Mic, Speaker, Webcam)
+// =========================================================================
+
+struct DeviceChoice {
+    value: String,
+    label: String,
+    badge: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_picker_row(
+    p: &Pal,
+    menu_key: &str,
+    open_menu: Option<&str>,
+    ic: &'static str,
+    field_label: &'static str,
+    selected_value: &str,
+    selected_display: String,
+    choices: Vec<DeviceChoice>,
+    on_pick: Rc<dyn Fn(String, &mut App)>,
+    on_refresh: Rc<dyn Fn(&mut App)>,
+) -> Div {
+    let pp = *p;
+    let is_open = open_menu == Some(menu_key);
+    let key_toggle = menu_key.to_string();
+    let key_out = menu_key.to_string();
+    let id_trig = format!("dev-pick-{menu_key}");
+    let id_ref = format!("dev-ref-{menu_key}");
+
+    let mut trigger_wrap = div().flex_1().min_w(px(220.)).flex().flex_col().child(
+        div()
+            .id(sid(id_trig))
+            .cursor_pointer()
+            .w_full()
+            .h(px(34.))
+            .px(px(11.))
+            .rounded(px(8.))
+            .bg(p.surface2)
+            .border_1()
+            .border_color(if is_open { p.accent } else { p.line2 })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .hover(move |s| s.border_color(pp.accent))
+            .child(icon(ic, 13.5, if is_open { p.accent_text } else { p.text3 }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text)
+                    .truncate()
+                    .child(selected_display),
+            )
+            .child(icon(
+                "chevrons-up-down",
+                13.5,
+                if is_open { p.accent_text } else { p.text3 },
+            ))
+            .on_click(move |_, _, cx| {
+                let s = cx.global_mut::<AppState>();
+                s.menu_open = None;
+                s.device_menu_open = if s.device_menu_open.as_deref() == Some(key_toggle.as_str()) {
+                    None
+                } else {
+                    Some(key_toggle.clone())
+                };
+                cx.refresh_windows();
+            }),
+    );
+
+    if is_open {
+        let sel_owned = selected_value.to_string();
+        let menu_prefix = menu_key.to_string();
+        let dropdown_panel = div()
+            .occlude()
+            .mt(px(38.))
+            .min_w(px(360.))
+            .max_w(px(560.))
+            .p(px(5.))
+            .rounded(px(10.))
+            .bg(pp.surface2)
+            .border_1()
+            .border_color(pp.line2)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .on_mouse_down_out(move |_, _, cx| {
+                let s = cx.global_mut::<AppState>();
+                if s.device_menu_open.as_deref() == Some(key_out.as_str()) {
+                    s.device_menu_open = None;
+                    cx.refresh_windows();
+                }
+            })
+            .children(choices.into_iter().enumerate().map(move |(i, ch)| {
+                let active = ch.value == sel_owned;
+                let val_click = ch.value.clone();
+                let cb = Rc::clone(&on_pick);
+                div()
+                    .id(sid(format!("dev-opt-{menu_prefix}-{i}")))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.))
+                    .min_h(px(32.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .when(active, |d| d.bg(pp.surface3))
+                    .hover(move |s| s.bg(pp.surface3))
+                    .child(icon(ic, 13.5, if active { pp.green } else { pp.text3 }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_size(px(12.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { pp.text } else { pp.text2 })
+                            .child(ch.label),
+                    )
+                    .when_some(ch.badge, |d, b| d.child(chip(&pp, b)))
+                    .when(active, |d| d.child(icon("check", 14., pp.green)))
+                    .on_click(move |_, _, cx| {
+                        cx.global_mut::<AppState>().device_menu_open = None;
+                        cb(val_click.clone(), cx);
+                        cx.refresh_windows();
+                    })
+            }));
+        trigger_wrap = trigger_wrap.child(
+            deferred(anchored().snap_to_window().child(dropdown_panel)).with_priority(3),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .w(px(116.))
+                .flex_none()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text2)
+                .child(field_label),
+        )
+        .child(trigger_wrap)
+        .child(
+            div()
+                .id(sid(id_ref))
+                .cursor_pointer()
+                .size(px(34.))
+                .flex_none()
+                .rounded(px(8.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line2)
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |s| s.bg(pp.surface3).border_color(pp.accent))
+                .child(icon("refresh-cw", 13.5, p.text2))
+                .on_click(move |_, _, cx| on_refresh(cx)),
+        )
+}
+
+// =========================================================================
 // Shared Clean Microphone Card (Plain English + Smooth Full-Width Meter Bar)
 // =========================================================================
 
-fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
+fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Option<&str>) -> Div {
     let peer_entry = snap
         .config
         .peers
@@ -623,6 +800,72 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
     let is_off = current_choice == "off";
     let is_send = current_choice == "send_mine";
     let is_recv = current_choice == "use_remote";
+
+    let phys_mics: Vec<&String> = snap
+        .audio_inventory
+        .input_devices
+        .iter()
+        .filter(|n| !crate::audio_bridge::is_virtual_cable_name(n))
+        .collect();
+    let default_phys_mic = if !snap.audio_inventory.default_mic_name.is_empty()
+        && !crate::audio_bridge::is_virtual_cable_name(&snap.audio_inventory.default_mic_name)
+    {
+        snap.audio_inventory.default_mic_name.as_str()
+    } else {
+        phys_mics.first().map(|s| s.as_str()).unwrap_or("System Default")
+    };
+    let mut mic_choices: Vec<DeviceChoice> = vec![DeviceChoice {
+        value: "default".into(),
+        label: format!("Windows Default ({default_phys_mic})"),
+        badge: Some("Auto".into()),
+    }];
+    for dev in &phys_mics {
+        let is_win_def = dev.as_str() == default_phys_mic;
+        mic_choices.push(DeviceChoice {
+            value: (*dev).clone(),
+            label: (*dev).clone(),
+            badge: if is_win_def { Some("Default".into()) } else { None },
+        });
+    }
+    if snap.config.mic_input_source != "default"
+        && !mic_choices
+            .iter()
+            .any(|c| c.value == snap.config.mic_input_source)
+    {
+        mic_choices.push(DeviceChoice {
+            value: snap.config.mic_input_source.clone(),
+            label: snap.config.mic_input_source.clone(),
+            badge: Some("Unplugged".into()),
+        });
+    }
+    let mic_selected_display = if snap.config.mic_input_source == "default" {
+        format!("Windows Default · {default_phys_mic}")
+    } else {
+        snap.config.mic_input_source.clone()
+    };
+    let mic_picker = device_picker_row(
+        p,
+        &format!("{id_prefix}-mic-dev"),
+        open_menu,
+        "mic",
+        "Mic to Share",
+        &snap.config.mic_input_source,
+        mic_selected_display,
+        mic_choices,
+        Rc::new(|val, cx| {
+            let lbl = if val == "default" {
+                "Windows Default Microphone".to_string()
+            } else {
+                val.clone()
+            };
+            update_cfg(cx, move |c| c.mic_input_source = val.clone());
+            notify(cx, Tone::Ok, format!("Shared mic set to {lbl}"));
+        }),
+        Rc::new(|cx| {
+            send_cmd(cx, MeshCommand::RefreshAudioInventory);
+            notify(cx, Tone::Info, "Refreshed microphones & speakers");
+        }),
+    );
 
     cardbox(p)
         .p(px(18.))
@@ -869,6 +1112,7 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                         }),
                 ),
         )
+        .child(mic_picker)
         .child(
             // Smooth full-width live microphone level bar
             div()
@@ -916,7 +1160,12 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
 // Shared Native Windows 11 Webcam Card (720p30 On-Demand Virtual Camera)
 // =========================================================================
 
-fn shared_camera_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
+fn shared_camera_card(
+    p: &Pal,
+    snap: &MeshSnapshot,
+    id_prefix: &str,
+    open_menu: Option<&str>,
+) -> Div {
     let peer_entry = snap
         .config
         .peers
@@ -1123,6 +1372,64 @@ fn shared_camera_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
     let pid_recv = peer_id.clone();
     let pnm_recv = peer_name.clone();
     let pp = *p;
+
+    let first_cam = snap
+        .camera_inventory
+        .devices
+        .first()
+        .map(|d| d.friendly_name.as_str())
+        .unwrap_or("No camera detected");
+    let mut cam_choices: Vec<DeviceChoice> = vec![DeviceChoice {
+        value: "default".into(),
+        label: format!("Default Camera ({first_cam})"),
+        badge: Some("Auto".into()),
+    }];
+    for (idx, dev) in snap.camera_inventory.devices.iter().enumerate() {
+        cam_choices.push(DeviceChoice {
+            value: dev.friendly_name.clone(),
+            label: dev.friendly_name.clone(),
+            badge: if idx == 0 { Some("Primary".into()) } else { None },
+        });
+    }
+    if snap.config.cam_input_source != "default"
+        && !cam_choices
+            .iter()
+            .any(|c| c.value == snap.config.cam_input_source)
+    {
+        cam_choices.push(DeviceChoice {
+            value: snap.config.cam_input_source.clone(),
+            label: snap.config.cam_input_source.clone(),
+            badge: Some("Unplugged".into()),
+        });
+    }
+    let cam_selected_display = if snap.config.cam_input_source == "default" {
+        format!("Default Camera · {first_cam}")
+    } else {
+        snap.config.cam_input_source.clone()
+    };
+    let cam_picker = device_picker_row(
+        p,
+        &format!("{id_prefix}-cam-dev"),
+        open_menu,
+        "webcam",
+        "Camera to Share",
+        &snap.config.cam_input_source,
+        cam_selected_display,
+        cam_choices,
+        Rc::new(|val, cx| {
+            let lbl = if val == "default" {
+                "Default Camera".to_string()
+            } else {
+                val.clone()
+            };
+            update_cfg(cx, move |c| c.cam_input_source = val.clone());
+            notify(cx, Tone::Ok, format!("Shared webcam set to {lbl}"));
+        }),
+        Rc::new(|cx| {
+            send_cmd(cx, MeshCommand::RefreshCameraInventory);
+            notify(cx, Tone::Info, "Refreshed webcam devices");
+        }),
+    );
 
     cardbox(p)
         .p(px(18.))
@@ -1350,6 +1657,7 @@ fn shared_camera_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                         }),
                 ),
         )
+        .child(cam_picker)
         .child(
             div()
                 .px(px(11.))
@@ -1388,7 +1696,12 @@ fn shared_camera_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
 // Shared Attached Speaker Card (48 kHz Stereo WASAPI Process Loopback)
 // =========================================================================
 
-fn shared_speaker_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
+fn shared_speaker_card(
+    p: &Pal,
+    snap: &MeshSnapshot,
+    id_prefix: &str,
+    open_menu: Option<&str>,
+) -> Div {
     let peer_entry = snap
         .config
         .peers
@@ -1526,6 +1839,68 @@ fn shared_speaker_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
     let pnm_use = peer_name.clone();
     let cur_gain = snap.config.speaker_rx_gain_pct.to_string();
     let pp = *p;
+
+    let def_spk = if !snap.audio_inventory.default_speaker_name.is_empty() {
+        snap.audio_inventory.default_speaker_name.as_str()
+    } else {
+        snap.audio_inventory
+            .physical_speakers
+            .first()
+            .map(|s| s.as_str())
+            .unwrap_or("System Default")
+    };
+    let mut spk_choices: Vec<DeviceChoice> = vec![DeviceChoice {
+        value: "default".into(),
+        label: format!("Windows Default ({def_spk})"),
+        badge: Some("Auto".into()),
+    }];
+    for dev in &snap.audio_inventory.physical_speakers {
+        let is_win_def = dev.as_str() == def_spk;
+        spk_choices.push(DeviceChoice {
+            value: dev.clone(),
+            label: dev.clone(),
+            badge: if is_win_def { Some("Default".into()) } else { None },
+        });
+    }
+    if snap.config.speaker_output_target != "default"
+        && !spk_choices
+            .iter()
+            .any(|c| c.value == snap.config.speaker_output_target)
+    {
+        spk_choices.push(DeviceChoice {
+            value: snap.config.speaker_output_target.clone(),
+            label: snap.config.speaker_output_target.clone(),
+            badge: Some("Unplugged".into()),
+        });
+    }
+    let spk_selected_display = if snap.config.speaker_output_target == "default" {
+        format!("Windows Default · {def_spk}")
+    } else {
+        snap.config.speaker_output_target.clone()
+    };
+    let spk_picker = device_picker_row(
+        p,
+        &format!("{id_prefix}-spk-dev"),
+        open_menu,
+        "speaker",
+        "Output Speaker",
+        &snap.config.speaker_output_target,
+        spk_selected_display,
+        spk_choices,
+        Rc::new(|val, cx| {
+            let lbl = if val == "default" {
+                "Windows Default Speaker".to_string()
+            } else {
+                val.clone()
+            };
+            update_cfg(cx, move |c| c.speaker_output_target = val.clone());
+            notify(cx, Tone::Ok, format!("Output speaker switched to {lbl}"));
+        }),
+        Rc::new(|cx| {
+            send_cmd(cx, MeshCommand::RefreshAudioInventory);
+            notify(cx, Tone::Info, "Refreshed attached speakers");
+        }),
+    );
 
     cardbox(p)
         .p(px(18.))
@@ -1720,6 +2095,7 @@ fn shared_speaker_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
                         }),
                 ),
         )
+        .child(spk_picker)
         .child(
             div()
                 .p(px(10.))
@@ -1897,10 +2273,11 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
         &hero_sub,
     );
 
+    let open_menu = app(cx).device_menu_open.clone();
     let desk_map = crate::canvas::spatial_layout_card(p, &snap, cx);
-    let mic_quick = shared_mic_card(p, &snap, "ov");
-    let spk_quick = shared_speaker_card(p, &snap, "ov");
-    let cam_quick = shared_camera_card(p, &snap, "ov");
+    let mic_quick = shared_mic_card(p, &snap, "ov", open_menu.as_deref());
+    let spk_quick = shared_speaker_card(p, &snap, "ov", open_menu.as_deref());
+    let cam_quick = shared_camera_card(p, &snap, "ov", open_menu.as_deref());
     let drop_hub = folder_drop_hub_card(p, &snap);
     let peers_section = paired_laptops_section(p, &snap);
 
@@ -2838,65 +3215,9 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let cb_on = cfg.clipboard_sync;
     let glow_on = cfg.edge_glow;
     let dpi_on = cfg.dpi_aware_pointer;
-
-    let mut src_mic_owned: Vec<(String, String)> = vec![("default".into(), "Default Mic".into())];
-    for dev in snap
-        .audio_inventory
-        .input_devices
-        .iter()
-        .filter(|n| !crate::audio_bridge::is_virtual_cable_name(n))
-        .take(2)
-    {
-        let label: String = dev.chars().take(20).collect();
-        src_mic_owned.push((dev.clone(), label));
-    }
-    if cfg.mic_input_source != "default"
-        && !src_mic_owned.iter().any(|(k, _)| k == &cfg.mic_input_source)
-    {
-        let label: String = cfg.mic_input_source.chars().take(20).collect();
-        src_mic_owned.push((cfg.mic_input_source.clone(), label));
-    }
-    let src_mic_refs: Vec<(&str, &str)> = src_mic_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    let mut src_cam_owned: Vec<(String, String)> = vec![("default".into(), "Default Camera".into())];
-    for dev in snap.camera_inventory.devices.iter().take(3) {
-        let label: String = dev.friendly_name.chars().take(18).collect();
-        src_cam_owned.push((dev.friendly_name.clone(), label));
-    }
-    if cfg.cam_input_source != "default"
-        && !src_cam_owned.iter().any(|(k, _)| k == &cfg.cam_input_source)
-    {
-        let label: String = cfg.cam_input_source.chars().take(20).collect();
-        src_cam_owned.push((cfg.cam_input_source.clone(), label));
-    }
-    let src_cam_refs: Vec<(&str, &str)> = src_cam_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    let mut dst_spk_owned: Vec<(String, String)> =
-        vec![("default".into(), "Default Speaker".into())];
-    for dev in snap.audio_inventory.physical_speakers.iter().take(3) {
-        let label: String = dev.chars().take(18).collect();
-        dst_spk_owned.push((dev.clone(), label));
-    }
-    if cfg.speaker_output_target != "default"
-        && !dst_spk_owned
-            .iter()
-            .any(|(k, _)| k == &cfg.speaker_output_target)
-    {
-        let label: String = cfg.speaker_output_target.chars().take(18).collect();
-        dst_spk_owned.push((cfg.speaker_output_target.clone(), label));
-    }
-    let dst_spk_refs: Vec<(&str, &str)> = dst_spk_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
     let spk_mute_on = cfg.speaker_mute_local;
     let spk_gain_str = cfg.speaker_rx_gain_pct.to_string();
+    let open_menu = app(cx).device_menu_open.clone();
 
     div()
         .flex()
@@ -2913,43 +3234,13 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                     "Simple controls for cursor speed, screen edges, shared microphone, shared speaker, and shared webcam.",
                 )),
         )
-        .child(shared_mic_card(p, &snap, "pg"))
-        .child(shared_speaker_card(p, &snap, "pg"))
-        .child(shared_camera_card(p, &snap, "pg"))
+        .child(shared_mic_card(p, &snap, "pg", open_menu.as_deref()))
+        .child(shared_speaker_card(p, &snap, "pg", open_menu.as_deref()))
+        .child(shared_camera_card(p, &snap, "pg", open_menu.as_deref()))
         .child(
             cardbox(p).child(rows(
                 p,
                 vec![
-                    field(
-                        p,
-                        "My Microphone Device",
-                        Some("Which physical mic on this laptop is sent when 'Send My Mic' is on"),
-                        seg(
-                            "mic-src-select",
-                            p,
-                            &src_mic_refs,
-                            &cfg.mic_input_source,
-                            Rc::new(|v, cx| {
-                                update_cfg(cx, move |c| c.mic_input_source = v.clone());
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "My Attached Speaker Device",
-                        Some("Which physical speaker plays incoming audio when 'Play <Peer> Here' is on"),
-                        seg(
-                            "spk-dst-select",
-                            p,
-                            &dst_spk_refs,
-                            &cfg.speaker_output_target,
-                            Rc::new(|v, cx| {
-                                update_cfg(cx, move |c| c.speaker_output_target = v.clone());
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
                     field(
                         p,
                         "Mute Local Speaker While Streaming",
@@ -2971,21 +3262,6 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                             Rc::new(|v, cx| {
                                 let g = v.parse::<u16>().unwrap_or(100);
                                 update_cfg(cx, move |c| c.speaker_rx_gain_pct = g);
-                            }),
-                        ),
-                    )
-                    .into_any_element(),
-                    field(
-                        p,
-                        "My Webcam Device",
-                        Some("Which physical camera on this laptop wakes at 720p30 when 'Send My Camera' is on"),
-                        seg(
-                            "cam-src-select",
-                            p,
-                            &src_cam_refs,
-                            &cfg.cam_input_source,
-                            Rc::new(|v, cx| {
-                                update_cfg(cx, move |c| c.cam_input_source = v.clone());
                             }),
                         ),
                     )

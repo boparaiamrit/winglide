@@ -3,7 +3,7 @@ members = ["vcam"]
 
 [package]
 name = "winglide"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 description = "Control up to 3 Windows laptops from one keyboard, mouse, shared mic, shared speaker & virtual webcam — with seamless folder drag-and-drop, USB-C / Ethernet / Wi-Fi Direct UDP fast-lane in pure Rust + GPUI."
 license = "MIT"

@@ -61,6 +61,7 @@ pub struct AppState {
     pub fwd: Vec<Page>,
     pub scroll: ScrollHandle,
     pub menu_open: Option<String>,
+    pub device_menu_open: Option<String>,
     pub autostart: bool,
     pub dark_applied: Option<bool>,
     pub join_host: String,
@@ -142,6 +143,7 @@ pub fn go(cx: &mut App, target: Page) {
         s.page = target;
     }
     s.menu_open = None;
+    s.device_menu_open = None;
     cx.refresh_windows();
 }
 
@@ -152,6 +154,7 @@ pub fn go_back(cx: &mut App) {
         s.fwd.push(cur);
         s.page = prev;
         s.menu_open = None;
+        s.device_menu_open = None;
         cx.refresh_windows();
     }
 }
@@ -163,6 +166,7 @@ pub fn go_forward(cx: &mut App) {
         s.back.push(cur);
         s.page = next;
         s.menu_open = None;
+        s.device_menu_open = None;
         cx.refresh_windows();
     }
 }
@@ -263,6 +267,7 @@ fn bind_shortcuts(cx: &mut App) {
     cx.on_action(|_: &Dismiss, cx| {
         let s = cx.global_mut::<AppState>();
         s.menu_open = None;
+        s.device_menu_open = None;
         cx.refresh_windows();
     });
     cx.on_action(|_: &QuitApp, cx| {
@@ -942,6 +947,7 @@ fn main() {
             fwd: Vec::new(),
             scroll: ScrollHandle::new(),
             menu_open: None,
+            device_menu_open: None,
             autostart,
             dark_applied: None,
             join_host: String::new(),
@@ -1175,19 +1181,20 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     s.logs.clear();
     s.audio_inventory = crate::audio_bridge::AudioInventory {
         input_devices: vec![
+            "Microphone (PD200X Podcast Microphone)".into(),
             "Microphone Array (Realtek Audio)".into(),
             "Headset Mic (Studio USB)".into(),
         ],
         output_devices: vec![
             "CABLE Input (VB-Audio Virtual Cable)".into(),
+            "Speakers (Poly Sync 20-M)".into(),
             "Speakers (Realtek Audio)".into(),
-            "Speakers (Studio Desk DAC)".into(),
         ],
         physical_speakers: vec![
-            "Speakers (Studio Desk DAC)".into(),
+            "Speakers (Poly Sync 20-M)".into(),
             "Speakers (Realtek Audio)".into(),
         ],
-        default_speaker_name: "Speakers (Studio Desk DAC)".into(),
+        default_speaker_name: "Speakers (Poly Sync 20-M)".into(),
         detected_virtual_cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
         capture_endpoints: Vec::new(),
         default_mic_id: Some("{0.0.1.00000000}.{demo-mic}".into()),
@@ -1229,7 +1236,7 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     s.cam_tx_device = "Studio FHD Webcam".into();
     s.cam_tx_fps_x10 = 0;
     s.speaker_rx_active = true;
-    s.speaker_rx_sink = "Speakers (Studio Desk DAC)".into();
+    s.speaker_rx_sink = "Speakers (Poly Sync 20-M)".into();
     s.speaker_rx_level = 42;
     s.config.speaker_receive_from_peer = Some("peer-left-demo-0001".into());
     s.logs.push_back("[14:20:01] BLE Proximity Radar + Wi-Fi Direct GO (DIRECT-WG-8A4F) online".into());

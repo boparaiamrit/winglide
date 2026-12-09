@@ -66,7 +66,7 @@ pub fn probe_audio_inventory() -> AudioInventory {
 
 pub fn probe_audio_inventory_for_peer(peer_name: Option<&str>) -> AudioInventory {
     let host = cpal::default_host();
-    let input_devices: Vec<String> = host
+    let mut input_devices: Vec<String> = host
         .input_devices()
         .map(|it| it.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default();
@@ -86,11 +86,22 @@ pub fn probe_audio_inventory_for_peer(peer_name: Option<&str>) -> AudioInventory
         .or_else(|| output_devices.iter().find(|name| is_virtual_cable_name(name)))
         .cloned();
 
-    let physical_speakers: Vec<String> = output_devices
+    let mut physical_speakers: Vec<String> = output_devices
         .iter()
         .filter(|name| !is_virtual_cable_name(name))
         .cloned()
         .collect();
+    // Deduplicate & place crisp stereo USB/DAC/speakers ahead of Bluetooth Hands-Free HFP.
+    input_devices.sort_by_key(|n| {
+        let l = n.to_ascii_lowercase();
+        (l.contains("hands-free") || l.contains("hf audio"), l)
+    });
+    input_devices.dedup();
+    physical_speakers.sort_by_key(|n| {
+        let l = n.to_ascii_lowercase();
+        (l.contains("hands-free") || l.contains("hf audio"), l)
+    });
+    physical_speakers.dedup();
     let default_speaker_name = host
         .default_output_device()
         .and_then(|d| d.name().ok())

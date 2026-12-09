@@ -1747,7 +1747,7 @@ fn run_coordinator_loop(
                         prev = Some(inv.clone());
                         let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
                     }
-                    thread::sleep(Duration::from_secs(4));
+                    thread::sleep(Duration::from_millis(2500));
                 }
             })
             .ok();
@@ -5220,7 +5220,17 @@ fn run_coordinator_loop(
             )
         };
 
-        if want_mic_tx && (mic_tx.is_none() || active_mic_source != desired_mic_src) {
+        let mic_default_changed = desired_mic_src == "default"
+            && !audio_inventory.default_mic_name.is_empty()
+            && !audio_bridge::is_virtual_cable_name(&audio_inventory.default_mic_name)
+            && mic_tx.as_ref().is_some_and(|m| {
+                m.device_name != audio_inventory.default_mic_name
+                    && audio_inventory
+                        .input_devices
+                        .iter()
+                        .any(|d| d == &audio_inventory.default_mic_name)
+            });
+        if want_mic_tx && (mic_tx.is_none() || active_mic_source != desired_mic_src || mic_default_changed) {
             mic_tx = None;
             let tx_mic = ev_tx.clone();
             match MicCaptureStream::start(&desired_mic_src, move |samples| {
@@ -5539,7 +5549,10 @@ fn run_coordinator_loop(
             if spk_rx_peer.is_some() {
                 if let Some((ref playout, ref cur_target, _)) = speaker_rx {
                     playout.set_gain_pct(spk_gain);
-                    if cur_target != &spk_target {
+                    let default_changed = spk_target == "default"
+                        && !audio_inventory.default_speaker_name.is_empty()
+                        && playout.sink_name != audio_inventory.default_speaker_name;
+                    if cur_target != &spk_target || default_changed {
                         speaker_rx = None;
                         speaker_rx_last_attempt = None;
                     }
