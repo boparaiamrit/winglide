@@ -295,17 +295,25 @@ impl UdpPeerSession {
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&okm));
         let sh = machine_short_id(my_id);
         let peer_sh = machine_short_id(peer_id);
+        let epoch_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1);
         Some(Self {
             key_id,
             cipher,
             tx_prefix: sh,
             expected_peer_short: peer_sh,
-            tx_seq: 1,
+            tx_seq: (epoch_secs << 24) | 1,
             rx_window: ReplayWindow::default(),
             candidates: Vec::new(),
             active_fast_path: None,
             pref: TransportPreference::Auto,
         })
+    }
+
+    pub fn reset_rx_window(&mut self) {
+        self.rx_window = ReplayWindow::default();
     }
 
     pub fn set_preference(&mut self, pref: TransportPreference) {
@@ -331,7 +339,7 @@ impl UdpPeerSession {
             !(sa.port() == local_fast_port
                 && local_own_ips.iter().any(|own| own == &sa.ip().to_string()))
         });
-        let mut add = |ip_str: &str, kind: DirectPathKind| {
+        let mut upsert = |ip_str: &str, kind: DirectPathKind, authoritative: bool| {
             if udp_port == local_fast_port && local_own_ips.iter().any(|own| own == ip_str) {
                 return;
             }
@@ -339,16 +347,22 @@ impl UdpPeerSession {
                 && !ip.is_unspecified()
             {
                 let sa = SocketAddr::from((ip, udp_port));
-                if !self.candidates.iter().any(|(existing, _, _, _)| *existing == sa) {
+                if let Some(existing) = self.candidates.iter_mut().find(|(e, _, _, _)| *e == sa) {
+                    // Authoritative DirectLinkOffer tags MUST upgrade stale fallback tags
+                    // (e.g. an Ethernet IP initially added as `UdpLanVo` -> `DirectWired`).
+                    if authoritative {
+                        existing.1 = kind;
+                    }
+                } else {
                     self.candidates.push((sa, kind, None, None));
                 }
             }
         };
         for (ip, tag) in list {
-            add(ip, DirectPathKind::from_tag(tag));
+            upsert(ip, DirectPathKind::from_tag(tag), true);
         }
         if !fallback_host.is_empty() {
-            add(fallback_host, DirectPathKind::UdpLanVo);
+            upsert(fallback_host, DirectPathKind::UdpLanVo, false);
         }
         self.recompute_best_path();
     }
@@ -410,7 +424,11 @@ impl UdpPeerSession {
     pub fn record_pong(&mut self, from: SocketAddr, kind: DirectPathKind, rtt_us: u64) {
         let now = Instant::now();
         if let Some(entry) = self.candidates.iter_mut().find(|(sa, _, _, _)| *sa == from) {
-            entry.1 = kind;
+            // Preserve the authoritative candidate kind from `DirectLinkOffer` so an in-flight
+            // pong carrying an older echoed tag never downgrades Ethernet/USB-C back to Wi-Fi.
+            if entry.1 == DirectPathKind::TcpLan {
+                entry.1 = kind;
+            }
             entry.2 = Some(rtt_us);
             entry.3 = Some(now);
         } else {
@@ -1523,5 +1541,60 @@ mod tests {
                 Ipv4Addr::new(192, 168, 0, 255)
             ]
         );
+    }
+
+    #[test]
+    fn authoritative_offer_upgrades_stale_wifi_tag_to_ethernet_and_honors_preference() {
+        let tok = crypto::b64_encode(&[9u8; 32]);
+        let mut sess = UdpPeerSession::from_token(&tok, "peer-a", "peer-b").unwrap();
+
+        // 1. Initially added via fallback_host as Wi-Fi (`UdpLanVo`) alongside Wi-Fi Direct.
+        sess.update_candidates(
+            24841,
+            &[("192.168.137.247".into(), "wfd".into())],
+            "192.168.0.164",
+            &["192.168.137.1".into(), "192.168.0.183".into()],
+            24841,
+        );
+        // 2. Peer then sends authoritative DirectLinkOffer tagging 192.168.0.164 as Ethernet (`wired`)
+        //    and 192.168.0.147 as Wi-Fi (`udp_lan`).
+        sess.update_candidates(
+            24841,
+            &[
+                ("192.168.0.164".into(), "wired".into()),
+                ("192.168.137.247".into(), "wfd".into()),
+                ("192.168.0.147".into(), "udp_lan".into()),
+            ],
+            "192.168.0.164",
+            &["192.168.137.1".into(), "192.168.0.183".into()],
+            24841,
+        );
+        // Simulate pongs (even with a stale echoed UdpLanVo tag on 192.168.0.164!).
+        sess.record_pong("192.168.0.164:24841".parse().unwrap(), DirectPathKind::UdpLanVo, 670);
+        sess.record_pong("192.168.137.247:24841".parse().unwrap(), DirectPathKind::WifiDirectP2p, 2100);
+        sess.record_pong("192.168.0.147:24841".parse().unwrap(), DirectPathKind::UdpLanVo, 6400);
+
+        // Under Auto (and Ethernet), Ethernet MUST win over Wi-Fi Direct!
+        let (sa, kind, _) = sess.live_fast_target().expect("best path");
+        assert_eq!(kind, DirectPathKind::DirectWired);
+        assert_eq!(sa.ip().to_string(), "192.168.0.164");
+
+        // User chooses Wi-Fi over default -> Wi-Fi wins immediately!
+        sess.set_preference(TransportPreference::Wifi);
+        let (sa, kind, _) = sess.live_fast_target().expect("wifi path");
+        assert_eq!(kind, DirectPathKind::UdpLanVo);
+        assert_eq!(sa.ip().to_string(), "192.168.0.147");
+
+        // User chooses Wi-Fi Direct -> Wi-Fi Direct wins immediately!
+        sess.set_preference(TransportPreference::WifiDirect);
+        let (sa, kind, _) = sess.live_fast_target().expect("wfd path");
+        assert_eq!(kind, DirectPathKind::WifiDirectP2p);
+        assert_eq!(sa.ip().to_string(), "192.168.137.247");
+
+        // User chooses Ethernet -> Ethernet wins immediately!
+        sess.set_preference(TransportPreference::Ethernet);
+        let (sa, kind, _) = sess.live_fast_target().expect("eth path");
+        assert_eq!(kind, DirectPathKind::DirectWired);
+        assert_eq!(sa.ip().to_string(), "192.168.0.164");
     }
 }

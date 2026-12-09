@@ -2128,6 +2128,26 @@ fn run_coordinator_loop(
                         let pref = st.config.transport_preference;
                         st.last_link_migration.clear();
                         sync_udp_sessions(&st, &mut udp_sessions);
+                        if fast_udp_port > 0 && st.config.auto_direct_link {
+                            let offer = build_direct_offer(
+                                fast_udp_port,
+                                enable_live_io,
+                                &wfd_ips,
+                                &wfd_ssid,
+                            );
+                            for l in st.out_links.values() {
+                                let _ = l.tx.send(offer.clone());
+                            }
+                            for l in st.in_links.values() {
+                                let _ = l.tx.send(offer.clone());
+                            }
+                            if let Some(ref sock) = fast_udp {
+                                let now_us = qpc_origin.elapsed().as_micros() as u64;
+                                for sess in udp_sessions.values_mut() {
+                                    send_session_probes(sock, sess, now_us, &mut fast_pkt_scratch);
+                                }
+                            }
+                        }
                         if enable_live_io
                             && pref == crate::config::TransportPreference::WifiDirect
                         {
@@ -3156,6 +3176,9 @@ fn run_coordinator_loop(
                                 p.name = name.clone();
                                 p.paired_with = paired_ids;
                             }
+                            if let Some(sess) = udp_sessions.get_mut(&peer_id) {
+                                sess.reset_rx_window();
+                            }
                             if st.config.auto_direct_link && fast_udp_port > 0 {
                                 let _ = tx.send(build_direct_offer(
                                     fast_udp_port,
@@ -3536,6 +3559,9 @@ fn run_coordinator_loop(
                             }
                             if saved {
                                 let _ = st.config.save_to(&st.settings_path);
+                            }
+                            if let Some(sess) = udp_sessions.get_mut(&peer_id) {
+                                sess.reset_rx_window();
                             }
                             if st.config.auto_direct_link && fast_udp_port > 0 {
                                 let _ = tx.send(build_direct_offer(
@@ -4993,13 +5019,21 @@ fn sync_udp_sessions(st: &SharedCore, sessions: &mut BTreeMap<String, UdpPeerSes
     }
 }
 
-/// Store the authoritative address list a paired laptop advertised (`DirectLinkOffer`).
+/// Store the authoritative address list a paired laptop advertised (`DirectLinkOffer`),
+/// preserving any active Wi-Fi Direct endpoint discovered locally via WinRT.
 fn remember_peer_paths(st: &mut SharedCore, peer_id: &str, candidates: &[(String, String)]) {
     let mut list: Vec<(String, String)> = candidates
         .iter()
         .filter(|(ip, _)| !ip.is_empty() && ip != "127.0.0.1")
         .cloned()
         .collect();
+    if let Some(prev) = st.peer_paths.get(peer_id) {
+        for (ip, tag) in prev {
+            if tag == "wfd" && !list.iter().any(|(x, _)| x == ip) {
+                list.push((ip.clone(), tag.clone()));
+            }
+        }
+    }
     list.sort_by_key(|(_, t)| DirectPathKind::from_tag(t).priority_rank());
     list.truncate(8);
     if !list.is_empty() {

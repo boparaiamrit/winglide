@@ -2186,6 +2186,200 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
 // Page 4: System & Logs (1-Click Reload, Peer Sync & Clean Logs)
 // =========================================================================
 
+/// Clean interactive list of all available transport options (`Auto`, `USB-C`, `Ethernet`,
+/// `Wi-Fi Direct`, `Wi-Fi`) showing live speed/latency and letting the user override the default
+/// for ALL activities (mouse, keyboard, shared mic, clipboard & folder/file transfers).
+fn transport_options_list(p: &Pal, snap: &MeshSnapshot) -> AnyElement {
+    use crate::config::TransportPreference as Pref;
+    use crate::direct_radio::DirectPathKind;
+    let pp = *p;
+    let current_pref = snap.config.transport_preference;
+
+    let fmt_speed = |mbps: u64| -> Option<String> {
+        if mbps >= 1000 {
+            Some(format!("{:.1} Gbps", mbps as f32 / 1000.0))
+        } else if mbps > 0 {
+            Some(format!("{mbps} Mbps"))
+        } else {
+            None
+        }
+    };
+
+    let best_rtt_for = |kind: DirectPathKind| -> Option<(String, f32)> {
+        snap.peer_status
+            .values()
+            .flat_map(|st| st.live_paths.iter())
+            .filter(|(k, _, _)| *k == kind)
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(_, ip, rtt)| (ip.clone(), *rtt))
+    };
+
+    let local_for = |kind: DirectPathKind| -> Option<&crate::direct_radio::LocalIface> {
+        snap.local_ifaces.iter().find(|i| i.kind() == kind)
+    };
+
+    let is_active_now = |kind: DirectPathKind| -> bool {
+        snap.peer_status
+            .values()
+            .any(|st| st.connected_out && (st.fast_kind == Some(kind) || st.link_kind == kind))
+    };
+
+    let tiers: [(Pref, Option<DirectPathKind>, &str, &str, &str); 5] = [
+        (
+            Pref::Auto,
+            None,
+            "sparkles",
+            "Auto (Default Priority)",
+            "Picks best live path automatically: USB-C > Ethernet > Wi-Fi Direct > Wi-Fi",
+        ),
+        (
+            Pref::UsbC,
+            Some(DirectPathKind::UsbCable),
+            "usb",
+            "USB-C · Thunderbolt / USB4",
+            "No USB4/Thunderbolt P2P cable detected",
+        ),
+        (
+            Pref::Ethernet,
+            Some(DirectPathKind::DirectWired),
+            "ethernet-port",
+            "Ethernet LAN",
+            "No Ethernet cable plugged in",
+        ),
+        (
+            Pref::WifiDirect,
+            Some(DirectPathKind::WifiDirectP2p),
+            "radio-tower",
+            "Wi-Fi Direct P2P",
+            "Waiting for direct laptop-to-laptop radio",
+        ),
+        (
+            Pref::Wifi,
+            Some(DirectPathKind::UdpLanVo),
+            "wifi",
+            "Wi-Fi",
+            "Wi-Fi not connected",
+        ),
+    ];
+
+    let mut items: Vec<AnyElement> = Vec::with_capacity(5);
+    for (pref, kind_opt, ic, title, fallback_desc) in tiers {
+        let selected = current_pref == pref;
+        let (available, active, subtitle) = match kind_opt {
+            None => (true, false, fallback_desc.to_string()),
+            Some(kind) => {
+                let rtt_hit = best_rtt_for(kind);
+                let loc = local_for(kind);
+                let act = is_active_now(kind);
+                let avail = rtt_hit.is_some() || loc.is_some();
+                let desc = if let Some((peer_ip, rtt)) = rtt_hit {
+                    let mut parts = vec![format!("Live · {rtt:.2} ms · peer {peer_ip}")];
+                    if let Some(sp) = loc.and_then(|l| fmt_speed(l.speed_mbps)) {
+                        parts.push(sp);
+                    }
+                    parts.join(" · ")
+                } else if let Some(l) = loc {
+                    let mut parts = vec![format!("Ready on {} ({})", l.name, l.ip)];
+                    if let Some(sp) = fmt_speed(l.speed_mbps) {
+                        parts.push(sp);
+                    }
+                    parts.join(" · ")
+                } else if kind == DirectPathKind::WifiDirectP2p && !snap.wfd_status.is_empty() {
+                    snap.wfd_status.clone()
+                } else {
+                    fallback_desc.to_string()
+                };
+                (avail, act, desc)
+            }
+        };
+
+        let (icon_fg, icon_bg) = if active || selected {
+            (pp.green, pp.green_soft)
+        } else if available {
+            (pp.blue, pp.blue_soft)
+        } else {
+            (pp.text3, pp.surface3)
+        };
+
+        let btn_id = format!("btn-pick-{}", pref.as_key());
+        items.push(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.))
+                .py(px(7.))
+                .child(
+                    div()
+                        .size(px(28.))
+                        .flex_none()
+                        .rounded(px(7.))
+                        .bg(icon_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(ic, 14., icon_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if available { pp.text } else { pp.text2 })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(if active { pp.green } else { pp.text3 })
+                                .truncate()
+                                .child(subtitle),
+                        ),
+                )
+                .when(active, |d| d.child(pill(p, Tone::Ok, "In Use", false)))
+                .child(
+                    button(
+                        btn_id,
+                        p,
+                        if selected { Kind::Primary } else { Kind::Secondary },
+                        true,
+                        if selected { Some("check") } else { None },
+                        Some(if selected { "Selected" } else { "Use for All" }),
+                    )
+                    .on_click(move |_, _, cx| {
+                        update_cfg(cx, move |c| c.transport_preference = pref);
+                        notify(
+                            cx,
+                            Tone::Ok,
+                            format!("All activities (mouse, keys, files & mic) -> {}", pref.label()),
+                        );
+                    }),
+                )
+                .into_any_element(),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pp.text3)
+                .child("CHOOSE CONNECTION FOR ALL ACTIVITIES (MOUSE, KEYS, MIC & FILES)"),
+        )
+        .child(rows(p, items))
+        .into_any_element()
+}
+
 /// Live transport view: priority ladder, local adapters (USB-C / Ethernet / Wi-Fi), per-laptop
 /// live paths, Type-C cable guidance, and a 1-click elevated firewall fix for cable networks.
 fn connection_paths_card(p: &Pal, snap: &MeshSnapshot) -> Div {
@@ -2376,27 +2570,45 @@ fn connection_paths_card(p: &Pal, snap: &MeshSnapshot) -> Div {
                                     .flex()
                                     .flex_row()
                                     .gap(px(6.))
-                                    .child(pill_icon(
-                                        p,
-                                        if st.link_kind.priority_rank() <= 2 { Tone::Ok } else { Tone::Info },
-                                        st.link_kind.icon_name(),
-                                        format!("Keys · Files: {}", st.link_kind.short_label()),
-                                    ))
-                                    .child(pill_icon(
-                                        p,
-                                        if st.fast_kind.is_some_and(|k| k.priority_rank() <= 2) {
-                                            Tone::Ok
-                                        } else {
-                                            Tone::Info
-                                        },
-                                        st.fast_kind.unwrap_or(st.link_kind).icon_name(),
-                                        format!(
-                                            "Mouse · Mic: {}",
-                                            st.fast_kind
-                                                .map(|k| k.short_label())
-                                                .unwrap_or("TCP")
-                                        ),
-                                    )),
+                                    .when(st.fast_kind == Some(st.link_kind), |d| {
+                                        d.child(pill_icon(
+                                            p,
+                                            if st.link_kind.priority_rank() <= 2 {
+                                                Tone::Ok
+                                            } else {
+                                                Tone::Info
+                                            },
+                                            st.link_kind.icon_name(),
+                                            format!("All Activities: {}", st.link_kind.short_label()),
+                                        ))
+                                    })
+                                    .when(st.fast_kind != Some(st.link_kind), |d| {
+                                        d.child(pill_icon(
+                                            p,
+                                            if st.link_kind.priority_rank() <= 2 {
+                                                Tone::Ok
+                                            } else {
+                                                Tone::Info
+                                            },
+                                            st.link_kind.icon_name(),
+                                            format!("Keys · Files: {}", st.link_kind.short_label()),
+                                        ))
+                                        .child(pill_icon(
+                                            p,
+                                            if st.fast_kind.is_some_and(|k| k.priority_rank() <= 2) {
+                                                Tone::Ok
+                                            } else {
+                                                Tone::Info
+                                            },
+                                            st.fast_kind.unwrap_or(st.link_kind).icon_name(),
+                                            format!(
+                                                "Mouse · Mic: {}",
+                                                st.fast_kind
+                                                    .map(|k| k.short_label())
+                                                    .unwrap_or("TCP")
+                                            ),
+                                        ))
+                                    }),
                             )
                         }),
                 )
@@ -2468,77 +2680,8 @@ fn connection_paths_card(p: &Pal, snap: &MeshSnapshot) -> Div {
                 ),
         )
         .child(ladder_row)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .py(px(4.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pp.text)
-                                .child("Preferred Connection"),
-                        )
-                        .child(muted(
-                            p,
-                            "Auto picks USB-C > Ethernet > Wi-Fi Direct > Wi-Fi; picking a tier prefers it first with automatic fallback",
-                        )),
-                )
-                .child(seg(
-                    "seg-transport-pref",
-                    p,
-                    &[
-                        ("auto", "Auto"),
-                        ("usb_c", "USB-C"),
-                        ("ethernet", "Ethernet"),
-                        ("wifi_direct", "Wi-Fi Direct"),
-                        ("wifi", "Wi-Fi"),
-                    ],
-                    snap.config.transport_preference.as_key(),
-                    Rc::new(|v, cx| {
-                        let pref = config::TransportPreference::from_key(&v);
-                        update_cfg(cx, move |c| c.transport_preference = pref);
-                        notify(cx, Tone::Ok, format!("Connection mode: {}", pref.label()));
-                    }),
-                )),
-        )
-        .when(!snap.wfd_status.is_empty(), |d| {
-            let connected = snap.wfd_status.starts_with("Connected");
-            d.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(if connected { pp.green_soft } else { pp.surface3 })
-                    .child(icon(
-                        "radio-tower",
-                        13.,
-                        if connected { pp.green } else { pp.text2 },
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if connected { pp.green } else { pp.text2 })
-                            .child(format!("Wi-Fi Direct P2P: {}", snap.wfd_status)),
-                    ),
-            )
-        })
-        .when(!has_usbc, |d| {
+        .child(transport_options_list(p, snap))
+        .when(!has_usbc && !snap.local_ifaces.iter().any(|i| i.kind() == DirectPathKind::DirectWired), |d| {
             d.child(banner(
                 p,
                 Tone::Info,
