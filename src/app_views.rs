@@ -4,11 +4,14 @@
 //! 3. Mouse & Mic (Pointer Speed, Edge Feel, Shared Microphone & Shortcuts in Plain English)
 //! 4. System & Logs (1-Click Reload, Sync App to Other Laptop, Startup, Theme & Live Logs)
 
-use crate::audio_bridge::{open_sound_control_panel_recording, provision_named_control_panel_mic};
+use crate::audio_bridge::{
+    open_sound_control_panel_playback, open_sound_control_panel_recording,
+    provision_named_control_panel_mic,
+};
 use crate::cam_bridge::{open_windows_camera_app, run_vcam_register_elevated};
 use crate::config::{
-    self, BeamDest, CamShareMode, GlowAccent, MicShareMode, TRIGGER_VK_CHOICES, TriggerStyle,
-    firewall_powershell_command, reveal_in_explorer, trigger_vk_label,
+    self, BeamDest, CamShareMode, GlowAccent, MicShareMode, SpeakerShareMode, TRIGGER_VK_CHOICES,
+    TriggerStyle, firewall_powershell_command, reveal_in_explorer, trigger_vk_label,
 };
 use crate::direct_radio::BleNearbySighting;
 use crate::edge::Side;
@@ -191,6 +194,12 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
             .when(st.snap.cam_rx_active, |d| {
                 d.child(pill(&pp, Tone::Info, "Remote Camera Live", true))
             })
+            .when(st.snap.speaker_rx_active, |d| {
+                d.child(pill(&pp, Tone::Ok, "Sharing Speaker", true))
+            })
+            .when(st.snap.speaker_tx_active, |d| {
+                d.child(pill(&pp, Tone::Info, "Using Remote Speaker", true))
+            })
             .when_some(st.snap.active_beam.as_ref(), |d, bm| {
                 let pct = if bm.total_bytes > 0 {
                     ((bm.done_bytes as f64 / bm.total_bytes as f64) * 100.0).round() as u32
@@ -267,7 +276,7 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
         "view" => vec![
             item("Overview", Some("Ctrl+1"), false, Rc::new(|_, cx| go(cx, Page::Overview))),
             item("Pair Laptop", Some("Ctrl+2"), false, Rc::new(|_, cx| go(cx, Page::Pair))),
-            item("Mouse, Mic & Cam", Some("Ctrl+3"), false, Rc::new(|_, cx| go(cx, Page::Crossing))),
+            item("Mouse, Audio & Cam", Some("Ctrl+3"), false, Rc::new(|_, cx| go(cx, Page::Crossing))),
             item("System & Logs", Some("Ctrl+4"), false, Rc::new(|_, cx| go(cx, Page::System))),
             item("Theme: System", None, theme == "system", Rc::new(|_, cx| set_theme(cx, "system".into()))),
             item("Theme: Dark", None, theme == "dark", Rc::new(|_, cx| set_theme(cx, "dark".into()))),
@@ -415,7 +424,7 @@ fn icon_rail(p: &Pal, cx: &App) -> Div {
         .border_color(p.rail_line)
         .child(item("overview", "house", "Overview", Page::Overview, false))
         .child(item("pair", "plus", "Pair Laptop", Page::Pair, nearby_pairable))
-        .child(item("crossing", "sliders-horizontal", "Mouse, Mic & Cam", Page::Crossing, false))
+        .child(item("crossing", "sliders-horizontal", "Mouse, Audio & Cam", Page::Crossing, false))
         .child(item("system", "shield-check", "System & Logs", Page::System, false))
         .child(div().flex_1())
         .child(
@@ -1376,6 +1385,384 @@ fn shared_camera_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
 }
 
 // =========================================================================
+// Shared Attached Speaker Card (48 kHz Stereo WASAPI Process Loopback)
+// =========================================================================
+
+fn shared_speaker_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str) -> Div {
+    let peer_entry = snap
+        .config
+        .peers
+        .iter()
+        .find(|pr| {
+            snap.peer_status
+                .get(&pr.id)
+                .is_some_and(|s| s.connected_out || s.connected_in)
+        })
+        .or_else(|| snap.config.peers.first());
+
+    let peer_name = peer_entry
+        .map(|pr| pr.display_name().to_string())
+        .unwrap_or_else(|| "Other Laptop".into());
+    let peer_id = peer_entry.map(|pr| pr.id.clone()).unwrap_or_default();
+    let short_peer: String = peer_name.chars().take(15).collect();
+
+    let current_choice = if snap.config.speaker_share_mode == SpeakerShareMode::StreamToPeer
+        || snap.speaker_tx_active
+    {
+        "use_remote"
+    } else if snap.config.speaker_receive_from_peer.is_some() || snap.speaker_rx_active {
+        "share_mine"
+    } else {
+        "off"
+    };
+
+    let is_off = current_choice == "off";
+    let is_share = current_choice == "share_mine";
+    let is_use = current_choice == "use_remote";
+
+    let level_pct = if snap.speaker_tx_active {
+        snap.speaker_tx_level.min(100)
+    } else if snap.speaker_rx_active {
+        snap.speaker_rx_level.min(100)
+    } else {
+        0
+    };
+
+    let badge_el: Option<Div> = if is_share {
+        Some(pill(
+            p,
+            Tone::Ok,
+            if snap.speaker_rx_active {
+                "Playing · 48 kHz Stereo"
+            } else {
+                "Ready · Attached Speaker"
+            },
+            snap.speaker_rx_active,
+        ))
+    } else if is_use {
+        Some(pill(
+            p,
+            Tone::Info,
+            if snap.speaker_tx_local_muted {
+                "Streaming · Local Muted"
+            } else {
+                "Streaming · 48 kHz Stereo"
+            },
+            snap.speaker_tx_active,
+        ))
+    } else {
+        None
+    };
+
+    let sink_name = if !snap.speaker_rx_sink.is_empty() {
+        snap.speaker_rx_sink.as_str()
+    } else if snap.config.speaker_output_target != "default" {
+        snap.config.speaker_output_target.as_str()
+    } else if !snap.audio_inventory.default_speaker_name.is_empty() {
+        snap.audio_inventory.default_speaker_name.as_str()
+    } else {
+        "This Laptop's Speaker"
+    };
+
+    let status_el: AnyElement = if !snap.speaker_error.is_empty() {
+        div()
+            .text_size(px(12.5))
+            .text_color(p.amber)
+            .child(snap.speaker_error.clone())
+            .into_any_element()
+    } else {
+        match current_choice {
+            "share_mine" => div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.5))
+                .text_color(p.text3)
+                .child(format!("Playing {peer_name}'s audio"))
+                .child(icon("arrow-right", 12.5, p.accent_text))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text2)
+                        .child(sink_name.to_string()),
+                )
+                .into_any_element(),
+            "use_remote" => div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.5))
+                .text_color(p.text3)
+                .child("Streaming all Windows sound")
+                .child(icon("arrow-right", 12.5, p.accent_text))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text2)
+                        .child(format!("{peer_name}'s speaker")),
+                )
+                .when(snap.speaker_tx_local_muted, |d| {
+                    d.child("· local speaker muted")
+                })
+                .into_any_element(),
+            _ => muted(
+                p,
+                format!(
+                    "Off — play the other laptop's audio through an attached speaker ({sink_name} · 48 kHz Stereo)"
+                ),
+            )
+            .into_any_element(),
+        }
+    };
+
+    let pid_off = peer_id.clone();
+    let pid_share = peer_id.clone();
+    let pnm_share = peer_name.clone();
+    let pid_use = peer_id.clone();
+    let pnm_use = peer_name.clone();
+    let cur_gain = snap.config.speaker_rx_gain_pct.to_string();
+    let pp = *p;
+
+    cardbox(p)
+        .p(px(18.))
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(h2(p, "Shared Speaker"))
+                                .when_some(badge_el, |d, b| d.child(b)),
+                        )
+                        .child(status_el),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(is_share, |d| {
+                            d.child(seg(
+                                &format!("{id_prefix}-spk-gain"),
+                                p,
+                                &[("75", "75%"), ("100", "100%"), ("125", "125%")],
+                                &cur_gain,
+                                Rc::new(|v, cx| {
+                                    let g = v.parse::<u16>().unwrap_or(100);
+                                    update_cfg(cx, move |c| c.speaker_rx_gain_pct = g);
+                                }),
+                            ))
+                        })
+                        .child(
+                            button(
+                                sid(format!("{id_prefix}-open-spk-cpl")),
+                                p,
+                                Kind::Ghost,
+                                true,
+                                Some("external-link"),
+                                Some("Sound Panel"),
+                            )
+                            .on_click(|_, _, _| open_sound_control_panel_playback()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .p(px(3.))
+                .rounded(px(9.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-spk-off")))
+                        .cursor_pointer()
+                        .flex_none()
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_off { pp.text } else { pp.text2 })
+                        .when(is_off, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "volume-x",
+                            13.5,
+                            if is_off { pp.text } else { pp.text3 },
+                        ))
+                        .child("Off")
+                        .on_click(move |_, _, cx| {
+                            send_cmd(
+                                cx,
+                                MeshCommand::UseRemoteSpeaker {
+                                    peer_id: pid_off.clone(),
+                                    enable: false,
+                                },
+                            );
+                            notify(cx, Tone::Neutral, "Speaker sharing turned off");
+                        }),
+                )
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-spk-share")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_share { pp.text } else { pp.text2 })
+                        .when(is_share, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "speaker",
+                            13.5,
+                            if is_share { pp.green } else { pp.text3 },
+                        ))
+                        .child(div().truncate().child(format!("Play {short_peer} Here")))
+                        .on_click(move |_, _, cx| {
+                            if !pid_share.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::ShareLocalSpeaker {
+                                        peer_id: pid_share.clone(),
+                                        enable: true,
+                                    },
+                                );
+                                notify(
+                                    cx,
+                                    Tone::Ok,
+                                    format!("Playing {pnm_share}'s audio on this laptop's attached speaker"),
+                                );
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .id(sid(format!("{id_prefix}-spk-use")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded(px(7.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_use { pp.text } else { pp.text2 })
+                        .when(is_use, |d| d.bg(pp.surface).shadow_sm())
+                        .hover(move |s| s.text_color(pp.text))
+                        .child(icon(
+                            "volume-2",
+                            13.5,
+                            if is_use { pp.accent_text } else { pp.text3 },
+                        ))
+                        .child(div().truncate().child(format!("Use {short_peer}'s Speaker")))
+                        .on_click(move |_, _, cx| {
+                            if !pid_use.is_empty() {
+                                send_cmd(
+                                    cx,
+                                    MeshCommand::UseRemoteSpeaker {
+                                        peer_id: pid_use.clone(),
+                                        enable: true,
+                                    },
+                                );
+                                notify(
+                                    cx,
+                                    Tone::Ok,
+                                    format!("Streaming this laptop's audio to {pnm_use}'s speaker"),
+                                );
+                            }
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .p(px(10.))
+                .rounded(px(9.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.))
+                .child(icon(
+                    if is_off { "volume-x" } else { "volume-2" },
+                    15.,
+                    if level_pct > 2 { p.green } else { p.text3 },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(10.))
+                        .rounded_full()
+                        .bg(p.code)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((level_pct as f32 / 100.0).clamp(0.0, 1.0)))
+                                .rounded_full()
+                                .bg(if level_pct > 75 { p.accent } else { p.green }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(42.))
+                        .font_family(MONO)
+                        .text_size(px(11.5))
+                        .text_color(p.text2)
+                        .child(format!("{level_pct}%")),
+                ),
+        )
+}
+
+// =========================================================================
 // Page 1: Overview (Simple, Scannable, Zero Clutter)
 // =========================================================================
 
@@ -1442,7 +1829,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
                 .child(h1(p, "My Desk"))
                 .child(sub(
                     p,
-                    "Move your mouse, keyboard, mic, webcam, and folders seamlessly across laptops.",
+                    "Move your mouse, keyboard, mic, speaker, webcam, and folders seamlessly across laptops.",
                 )),
         )
         .child(
@@ -1512,6 +1899,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
 
     let desk_map = crate::canvas::spatial_layout_card(p, &snap, cx);
     let mic_quick = shared_mic_card(p, &snap, "ov");
+    let spk_quick = shared_speaker_card(p, &snap, "ov");
     let cam_quick = shared_camera_card(p, &snap, "ov");
     let drop_hub = folder_drop_hub_card(p, &snap);
     let peers_section = paired_laptops_section(p, &snap);
@@ -1524,6 +1912,7 @@ fn overview_page(p: &Pal, cx: &App) -> AnyElement {
         .child(status_banner)
         .child(desk_map)
         .child(mic_quick)
+        .child(spk_quick)
         .child(cam_quick)
         .child(drop_hub)
         .child(peers_section)
@@ -2488,6 +2877,27 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 
+    let mut dst_spk_owned: Vec<(String, String)> =
+        vec![("default".into(), "Default Speaker".into())];
+    for dev in snap.audio_inventory.physical_speakers.iter().take(3) {
+        let label: String = dev.chars().take(18).collect();
+        dst_spk_owned.push((dev.clone(), label));
+    }
+    if cfg.speaker_output_target != "default"
+        && !dst_spk_owned
+            .iter()
+            .any(|(k, _)| k == &cfg.speaker_output_target)
+    {
+        let label: String = cfg.speaker_output_target.chars().take(18).collect();
+        dst_spk_owned.push((cfg.speaker_output_target.clone(), label));
+    }
+    let dst_spk_refs: Vec<(&str, &str)> = dst_spk_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let spk_mute_on = cfg.speaker_mute_local;
+    let spk_gain_str = cfg.speaker_rx_gain_pct.to_string();
+
     div()
         .flex()
         .flex_col()
@@ -2497,13 +2907,14 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(h1(p, "Mouse, Mic & Camera"))
+                .child(h1(p, "Mouse, Audio & Camera"))
                 .child(sub(
                     p,
-                    "Simple controls for cursor speed, screen edges, shared microphone, and shared webcam.",
+                    "Simple controls for cursor speed, screen edges, shared microphone, shared speaker, and shared webcam.",
                 )),
         )
         .child(shared_mic_card(p, &snap, "pg"))
+        .child(shared_speaker_card(p, &snap, "pg"))
         .child(shared_camera_card(p, &snap, "pg"))
         .child(
             cardbox(p).child(rows(
@@ -2520,6 +2931,46 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                             &cfg.mic_input_source,
                             Rc::new(|v, cx| {
                                 update_cfg(cx, move |c| c.mic_input_source = v.clone());
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "My Attached Speaker Device",
+                        Some("Which physical speaker plays incoming audio when 'Play <Peer> Here' is on"),
+                        seg(
+                            "spk-dst-select",
+                            p,
+                            &dst_spk_refs,
+                            &cfg.speaker_output_target,
+                            Rc::new(|v, cx| {
+                                update_cfg(cx, move |c| c.speaker_output_target = v.clone());
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Mute Local Speaker While Streaming",
+                        Some("Keeps this laptop's own speakers silent while using the other laptop's speaker (auto-restores on stop)"),
+                        switch("sw-spk-mute", p, spk_mute_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.speaker_mute_local = !spk_mute_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Remote Speaker Volume",
+                        Some("Adjust how loud the other laptop plays on this laptop's attached speaker"),
+                        seg(
+                            "spk-gain-select",
+                            p,
+                            &[("50", "50%"), ("75", "75%"), ("100", "100%"), ("125", "125%")],
+                            &spk_gain_str,
+                            Rc::new(|v, cx| {
+                                let g = v.parse::<u16>().unwrap_or(100);
+                                update_cfg(cx, move |c| c.speaker_rx_gain_pct = g);
                             }),
                         ),
                     )

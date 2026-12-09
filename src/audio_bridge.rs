@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex};
 pub const VOICE_SAMPLE_RATE: u32 = 24_000;
 /// 20 ms frame at 24 kHz = 480 samples (960 bytes PCM — < 0.01 ms on LAN).
 pub const FRAME_SAMPLES: usize = 480;
+/// Shared Speaker: 48 kHz stereo, 5 ms per packet = 240 stereo frames (480 i16 = 960 bytes -> fits in 1 UDP packet!).
+pub const SPEAKER_SAMPLE_RATE: u32 = 48_000;
+pub const SPEAKER_CHANNELS: u8 = 2;
+pub const SPEAKER_FRAME_FRAMES: usize = 240;
 
 const VIRTUAL_CABLE_KEYWORDS: &[&str] = &[
     "cable input",
@@ -45,6 +49,8 @@ pub struct CaptureEndpointInfo {
 pub struct AudioInventory {
     pub input_devices: Vec<String>,
     pub output_devices: Vec<String>,
+    pub physical_speakers: Vec<String>,
+    pub default_speaker_name: String,
     pub detected_virtual_cable: Option<String>,
     pub capture_endpoints: Vec<CaptureEndpointInfo>,
     pub default_mic_id: Option<String>,
@@ -80,9 +86,23 @@ pub fn probe_audio_inventory_for_peer(peer_name: Option<&str>) -> AudioInventory
         .or_else(|| output_devices.iter().find(|name| is_virtual_cable_name(name)))
         .cloned();
 
+    let physical_speakers: Vec<String> = output_devices
+        .iter()
+        .filter(|name| !is_virtual_cable_name(name))
+        .cloned()
+        .collect();
+    let default_speaker_name = host
+        .default_output_device()
+        .and_then(|d| d.name().ok())
+        .filter(|n| !is_virtual_cable_name(n))
+        .or_else(|| physical_speakers.first().cloned())
+        .unwrap_or_default();
+
     let mut inv = AudioInventory {
         input_devices,
         output_devices,
+        physical_speakers,
+        default_speaker_name,
         detected_virtual_cable,
         ..Default::default()
     };
@@ -518,6 +538,802 @@ impl MicPlayoutStream {
             let lvl = r.push_pcm_i16(sample_rate, self.out_rate, samples);
             self.rx_level_pct.store(lvl, Ordering::Relaxed);
         }
+    }
+}
+
+// =========================================================================
+// Shared Speaker Engine (48 kHz Stereo WASAPI Process Loopback -> Attached Speaker)
+// =========================================================================
+
+pub fn open_sound_control_panel_playback() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["shell32.dll,Control_RunDLL", "mmsys.cpl,,0"])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+}
+
+/// Temporarily mutes the sending laptop's default physical speaker so you don't hear double
+/// out-of-sync audio while streaming to the other laptop's attached speaker.
+/// Always restores the exact prior mute state on Drop (off / disconnect / pause / exit).
+#[cfg(windows)]
+pub struct LocalSpeakerMuteGuard {
+    endpoint_id: Option<String>,
+    we_muted: bool,
+}
+
+#[cfg(windows)]
+impl LocalSpeakerMuteGuard {
+    pub fn new(mute_now: bool) -> Self {
+        let mut g = Self {
+            endpoint_id: None,
+            we_muted: false,
+        };
+        if mute_now {
+            g.set_muted(true);
+        }
+        g
+    }
+
+    pub fn is_muted_by_us(&self) -> bool {
+        self.we_muted
+    }
+
+    pub fn set_muted(&mut self, want_mute: bool) {
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{
+            IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance,
+            CoInitializeEx, CoTaskMemFree,
+        };
+        use windows_core::{GUID, PCWSTR};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                &MMDeviceEnumerator,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) else {
+                return;
+            };
+
+            if want_mute {
+                if self.we_muted {
+                    return;
+                }
+                let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                    return;
+                };
+                let Ok(pwstr) = dev.GetId() else {
+                    return;
+                };
+                let id = pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if id.is_empty() {
+                    return;
+                }
+                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    && let Ok(already_muted) = vol.GetMute()
+                    && !already_muted.as_bool()
+                    && vol.SetMute(true, &GUID::zeroed()).is_ok()
+                {
+                    self.endpoint_id = Some(id);
+                    self.we_muted = true;
+                }
+            } else if self.we_muted {
+                if let Some(ref id) = self.endpoint_id {
+                    let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                    let dev_res = enumerator
+                        .GetDevice(PCWSTR(wide.as_ptr()))
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole));
+                    if let Ok(dev) = dev_res
+                        && let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                    {
+                        let _ = vol.SetMute(false, &GUID::zeroed());
+                    }
+                }
+                self.we_muted = false;
+                self.endpoint_id = None;
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LocalSpeakerMuteGuard {
+    fn drop(&mut self) {
+        self.set_muted(false);
+    }
+}
+
+#[cfg(windows)]
+#[windows_core::implement(
+    windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler,
+    windows::Win32::System::Com::IAgileObject
+)]
+struct LoopbackActivationHandler {
+    done: Arc<(Mutex<Option<windows_core::Result<windows::Win32::Media::Audio::IAudioClient>>>, std::sync::Condvar)>,
+}
+
+#[cfg(windows)]
+impl windows::Win32::System::Com::IAgileObject_Impl for LoopbackActivationHandler_Impl {}
+
+#[cfg(windows)]
+impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl
+    for LoopbackActivationHandler_Impl
+{
+    fn ActivateCompleted(
+        &self,
+        activateoperation: windows_core::Ref<
+            '_,
+            windows::Win32::Media::Audio::IActivateAudioInterfaceAsyncOperation,
+        >,
+    ) -> windows_core::Result<()> {
+        use windows::Win32::Media::Audio::IAudioClient;
+        use windows_core::{HRESULT, Interface};
+
+        let res = (|| -> windows_core::Result<IAudioClient> {
+            let op = activateoperation.ok()?;
+            let mut hr = HRESULT(0);
+            let mut unk = None;
+            unsafe {
+                op.GetActivateResult(&mut hr, &mut unk)?;
+            }
+            hr.ok()?;
+            let unk = unk.ok_or_else(|| windows_core::Error::from(windows::Win32::Foundation::E_POINTER))?;
+            unk.cast::<IAudioClient>()
+        })();
+        let (lock, cv) = &*self.done;
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(res);
+            cv.notify_all();
+        }
+        Ok(())
+    }
+}
+
+/// Captures ALL system audio playing on this laptop at 48 kHz Stereo (`i16` interleaved, 5 ms = 240
+/// stereo frames per packet) using Windows 10/11 WASAPI Process Loopback (excluding WinGlide's own
+/// PID to prevent feedback and tapping pre-endpoint so local mute never silences the stream!),
+/// with automatic fallback to standard default-speaker WASAPI loopback.
+pub struct SpeakerLoopbackStream {
+    pub capture_mode: String,
+    stop: Arc<AtomicBool>,
+    mute_want: Arc<AtomicBool>,
+    pub local_muted: Arc<AtomicBool>,
+    pub tx_level_pct: Arc<AtomicU32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SpeakerLoopbackStream {
+    #[cfg(windows)]
+    pub fn start<F>(mute_local: bool, on_frame: F) -> Result<Self, String>
+    where
+        F: Fn(u16, u8, u32, Vec<i16>) + Send + 'static,
+    {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+        let mute_want = Arc::new(AtomicBool::new(mute_local));
+        let mute_want_t = Arc::clone(&mute_want);
+        let local_muted = Arc::new(AtomicBool::new(false));
+        let local_muted_t = Arc::clone(&local_muted);
+        let tx_level_pct = Arc::new(AtomicU32::new(0));
+        let lvl_t = Arc::clone(&tx_level_pct);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+        let handle = std::thread::Builder::new()
+            .name("winglide-spk-tx".into())
+            .spawn(move || {
+                speaker_loopback_thread(
+                    stop_t,
+                    mute_want_t,
+                    local_muted_t,
+                    lvl_t,
+                    ready_tx,
+                    on_frame,
+                );
+            })
+            .map_err(|e| format!("spawn speaker loopback thread: {e}"))?;
+
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(4)) {
+            Ok(Ok(mode)) => Ok(Self {
+                capture_mode: mode,
+                stop,
+                mute_want,
+                local_muted,
+                tx_level_pct,
+                thread: Some(handle),
+            }),
+            Ok(Err(e)) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = handle.join();
+                Err("Timed out starting speaker loopback capture".into())
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start<F>(_mute_local: bool, _on_frame: F) -> Result<Self, String>
+    where
+        F: Fn(u16, u8, u32, Vec<i16>) + Send + 'static,
+    {
+        Err("Shared speaker loopback is supported on Windows only.".into())
+    }
+
+    pub fn set_mute_local(&self, mute: bool) {
+        self.mute_want.store(mute, Ordering::Relaxed);
+    }
+}
+
+impl Drop for SpeakerLoopbackStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_process_loopback_client() -> Result<(windows::Win32::Media::Audio::IAudioClient, String), String> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Media::Audio::{
+        AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+        AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+        ActivateAudioInterfaceAsync, IActivateAudioInterfaceCompletionHandler, IAudioClient,
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    };
+    use windows::Win32::System::Com::BLOB;
+    use windows::Win32::System::Com::StructuredStorage::{
+        PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+    };
+    use windows::Win32::System::Variant::VT_BLOB;
+    use windows_core::Interface;
+
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: std::process::id(),
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // Wrap in ManuallyDrop so PropVariantClear never tries to CoTaskMemFree our stack struct!
+    let prop = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>(),
+                    },
+                },
+            }),
+        },
+    });
+
+    let done = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+    let handler: IActivateAudioInterfaceCompletionHandler = LoopbackActivationHandler {
+        done: Arc::clone(&done),
+    }
+    .into();
+
+    let _op = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*prop),
+            &handler,
+        )
+        .map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?
+    };
+
+    let (lock, cv) = &*done;
+    let mut g = lock.lock().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while g.is_none() {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return Err("Timed out waiting for process loopback activation".into());
+        }
+        let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+        g = ng;
+    }
+    let client = g
+        .take()
+        .unwrap()
+        .map_err(|e| format!("Process loopback activate result: {e}"))?;
+    Ok((client, "Process Loopback · 48 kHz Stereo".into()))
+}
+
+#[cfg(windows)]
+fn open_default_endpoint_loopback_client()
+-> Result<(windows::Win32::Media::Audio::IAudioClient, String), String> {
+    use windows::Win32::Media::Audio::{
+        IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
+
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+        let dev = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("No default playback speaker: {e}"))?;
+        let client: IAudioClient = dev
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate IAudioClient: {e}"))?;
+        Ok((client, "Speaker Loopback · 48 kHz Stereo".into()))
+    }
+}
+
+#[cfg(windows)]
+fn speaker_loopback_thread<F>(
+    stop: Arc<AtomicBool>,
+    mute_want: Arc<AtomicBool>,
+    local_muted: Arc<AtomicBool>,
+    tx_level_pct: Arc<AtomicU32>,
+    ready_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    on_frame: F,
+) where
+    F: Fn(u16, u8, u32, Vec<i16>),
+{
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
+        WAVE_FORMAT_PCM, WAVEFORMATEX,
+    };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+
+    let wfx = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: SPEAKER_CHANNELS as u16,
+        nSamplesPerSec: SPEAKER_SAMPLE_RATE,
+        nAvgBytesPerSec: SPEAKER_SAMPLE_RATE * (SPEAKER_CHANNELS as u32) * 2,
+        nBlockAlign: (SPEAKER_CHANNELS as u16) * 2,
+        wBitsPerSample: 16,
+        cbSize: 0,
+    };
+
+    let init_res = (|| -> Result<(windows::Win32::Media::Audio::IAudioClient, IAudioCaptureClient, String, bool), String> {
+        // Prefer Windows 10/11 Process Loopback (captures pre-mute & excludes WinGlide's own PID!).
+        if let Ok((client, mode)) = open_process_loopback_client() {
+            let flags = AUDCLNT_STREAMFLAGS_LOOPBACK;
+            if unsafe {
+                client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    200_000, // 20 ms
+                    0,
+                    &wfx,
+                    None,
+                )
+            }
+            .is_ok()
+                && let Ok(cap) = unsafe { client.GetService::<IAudioCaptureClient>() }
+                && unsafe { client.Start() }.is_ok()
+            {
+                return Ok((client, cap, mode, true));
+            }
+        }
+        // Fallback: standard default-endpoint loopback with Windows WASAPI autoconvert to 48k stereo PCM.
+        let (client, mode) = open_default_endpoint_loopback_client()?;
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        unsafe {
+            client
+                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wfx, None)
+                .map_err(|e| format!("IAudioClient::Initialize(loopback): {e}"))?;
+            let cap: IAudioCaptureClient = client
+                .GetService()
+                .map_err(|e| format!("GetService(IAudioCaptureClient): {e}"))?;
+            client
+                .Start()
+                .map_err(|e| format!("IAudioClient::Start: {e}"))?;
+            Ok((client, cap, mode, false))
+        }
+    })();
+
+    let (client, cap, mode, _is_process_loopback) = match init_res {
+        Ok(v) => {
+            let _ = ready_tx.send(Ok(v.2.clone()));
+            v
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(e));
+            unsafe { CoUninitialize() };
+            return;
+        }
+    };
+    let _ = mode;
+
+    // Auto-mute local laptop speakers so only the other laptop's attached speaker plays!
+    let mut mute_guard = LocalSpeakerMuteGuard::new(mute_want.load(Ordering::Relaxed));
+    local_muted.store(mute_guard.is_muted_by_us(), Ordering::Relaxed);
+
+    let frame_samples = SPEAKER_FRAME_FRAMES * (SPEAKER_CHANNELS as usize); // 480 i16
+    let mut accum: Vec<i16> = Vec::with_capacity(frame_samples * 4);
+    let mut seq = 0u32;
+    let mut silent_packets = 0u32;
+
+    while !stop.load(Ordering::Relaxed) {
+        // Sync live mute toggle without restarting capture.
+        let want_mute = mute_want.load(Ordering::Relaxed);
+        if want_mute != mute_guard.is_muted_by_us() {
+            mute_guard.set_muted(want_mute);
+            local_muted.store(mute_guard.is_muted_by_us(), Ordering::Relaxed);
+        }
+
+        let mut got_any = false;
+        loop {
+            let pkt_frames = unsafe { cap.GetNextPacketSize() }.unwrap_or(0);
+            if pkt_frames == 0 {
+                break;
+            }
+            got_any = true;
+            let mut ptr = std::ptr::null_mut();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            if unsafe { cap.GetBuffer(&mut ptr, &mut num_frames, &mut flags, None, None) }.is_err()
+            {
+                break;
+            }
+            let n_samples = (num_frames as usize) * (SPEAKER_CHANNELS as usize);
+            let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || ptr.is_null();
+            if is_silent {
+                accum.resize(accum.len() + n_samples, 0);
+            } else {
+                let slice =
+                    unsafe { std::slice::from_raw_parts(ptr as *const i16, n_samples) };
+                accum.extend_from_slice(slice);
+            }
+            unsafe {
+                let _ = cap.ReleaseBuffer(num_frames);
+            }
+
+            while accum.len() >= frame_samples {
+                let chunk: Vec<i16> = accum.drain(..frame_samples).collect();
+                let mut peak = 0i32;
+                let mut sum_sq = 0.0f64;
+                for &s in &chunk {
+                    let a = (s as i32).abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                    let f = s as f64 / 32768.0;
+                    sum_sq += f * f;
+                }
+                if peak <= 4 {
+                    silent_packets = silent_packets.saturating_add(1);
+                } else {
+                    silent_packets = 0;
+                }
+                let rms = (sum_sq / chunk.len().max(1) as f64).sqrt() as f32;
+                let pct = ((rms * 3.8).powf(0.68).clamp(0.0, 1.0) * 100.0).round() as u32;
+                tx_level_pct.store(if peak <= 4 { 0 } else { pct }, Ordering::Relaxed);
+
+                // Gate digital silence after 300 ms (60 x 5ms packets) -> 0 B/s idle bandwidth!
+                if silent_packets <= 60 {
+                    seq = seq.wrapping_add(1);
+                    on_frame(
+                        SPEAKER_SAMPLE_RATE as u16,
+                        SPEAKER_CHANNELS,
+                        seq,
+                        chunk,
+                    );
+                }
+            }
+        }
+        if !got_any {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+
+    tx_level_pct.store(0, Ordering::Relaxed);
+    local_muted.store(false, Ordering::Relaxed);
+    drop(mute_guard); // Always unmute local speaker cleanly BEFORE exit!
+    unsafe {
+        let _ = client.Stop();
+        drop(cap);
+        drop(client);
+        CoUninitialize();
+    }
+}
+
+/// Adaptive stereo jitter ring at the attached speaker's native sample rate (18 ms pre-fill on
+/// startup/resume, 95 ms hard latency cap, zero-click fade-out on silence).
+pub struct StereoPlayoutJitterRing {
+    queue: VecDeque<(f32, f32)>,
+    prebuffer_frames: usize,
+    max_frames: usize,
+    buffering: bool,
+    resampler_l: LinearResampler,
+    resampler_r: LinearResampler,
+    scratch_in_l: Vec<f32>,
+    scratch_in_r: Vec<f32>,
+    scratch_out_l: Vec<f32>,
+    scratch_out_r: Vec<f32>,
+    last_l: f32,
+    last_r: f32,
+}
+
+impl StereoPlayoutJitterRing {
+    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        let prebuffer_frames = (((out_rate as usize) * 18) / 1000).max(256);
+        let max_frames = (((out_rate as usize) * 95) / 1000).max(prebuffer_frames * 2);
+        Self {
+            queue: VecDeque::with_capacity(max_frames * 2),
+            prebuffer_frames,
+            max_frames,
+            buffering: true,
+            resampler_l: LinearResampler::new(in_rate, out_rate),
+            resampler_r: LinearResampler::new(in_rate, out_rate),
+            scratch_in_l: Vec::with_capacity(512),
+            scratch_in_r: Vec::with_capacity(512),
+            scratch_out_l: Vec::with_capacity(1024),
+            scratch_out_r: Vec::with_capacity(1024),
+            last_l: 0.0,
+            last_r: 0.0,
+        }
+    }
+
+    pub fn push_pcm_i16(&mut self, in_rate: u32, channels: u8, out_rate: u32, samples: &[i16]) -> u32 {
+        if samples.is_empty() {
+            return 0;
+        }
+        let expected_step = in_rate.max(1) as f64 / out_rate.max(1) as f64;
+        if (self.resampler_l.step - expected_step).abs() > 1e-4 {
+            self.resampler_l = LinearResampler::new(in_rate, out_rate);
+            self.resampler_r = LinearResampler::new(in_rate, out_rate);
+        }
+        self.scratch_in_l.clear();
+        self.scratch_in_r.clear();
+        let mut sum_sq = 0.0f64;
+        let ch = channels.max(1) as usize;
+        if ch == 1 {
+            for &s in samples {
+                let f = s as f32 / 32768.0;
+                sum_sq += (f as f64) * (f as f64);
+                self.scratch_in_l.push(f);
+                self.scratch_in_r.push(f);
+            }
+        } else {
+            for fr in samples.chunks_exact(ch) {
+                let l = fr[0] as f32 / 32768.0;
+                let r = fr[1] as f32 / 32768.0;
+                sum_sq += (l as f64) * (l as f64) + (r as f64) * (r as f64);
+                self.scratch_in_l.push(l);
+                self.scratch_in_r.push(r);
+            }
+        }
+        let rms = (sum_sq / samples.len().max(1) as f64).sqrt() as f32;
+        let lvl = ((rms * 3.8).powf(0.68).clamp(0.0, 1.0) * 100.0).round() as u32;
+
+        self.resampler_l
+            .process(&self.scratch_in_l, &mut self.scratch_out_l);
+        self.resampler_r
+            .process(&self.scratch_in_r, &mut self.scratch_out_r);
+        let n = self.scratch_out_l.len().min(self.scratch_out_r.len());
+        if self.queue.len() + n > self.max_frames {
+            let excess = (self.queue.len() + n) - self.max_frames;
+            let drop_n = excess.min(self.queue.len());
+            self.queue.drain(..drop_n);
+        }
+        for i in 0..n {
+            self.queue
+                .push_back((self.scratch_out_l[i], self.scratch_out_r[i]));
+        }
+        if self.buffering && self.queue.len() >= self.prebuffer_frames {
+            self.buffering = false;
+        }
+        lvl
+    }
+
+    pub fn pop_stereo(&mut self) -> (f32, f32) {
+        if self.buffering {
+            self.last_l *= 0.92;
+            self.last_r *= 0.92;
+            return (self.last_l, self.last_r);
+        }
+        if let Some((l, r)) = self.queue.pop_front() {
+            self.last_l = l;
+            self.last_r = r;
+            (l, r)
+        } else {
+            self.buffering = true;
+            self.last_l *= 0.92;
+            self.last_r *= 0.92;
+            (self.last_l, self.last_r)
+        }
+    }
+}
+
+/// Plays incoming 48 kHz Stereo audio from a paired laptop straight into this laptop's attached
+/// physical speaker (strictly excluding virtual mic cables so Shared Mic is never contaminated).
+pub struct SpeakerPlayoutStream {
+    _stream: Stream,
+    pub sink_name: String,
+    out_rate: u32,
+    ring: Arc<Mutex<StereoPlayoutJitterRing>>,
+    pub gain_pct: Arc<AtomicU32>,
+    pub rx_level_pct: Arc<AtomicU32>,
+}
+
+impl SpeakerPlayoutStream {
+    pub fn start(preferred_speaker: &str, initial_gain_pct: u16) -> Result<Self, String> {
+        let host = cpal::default_host();
+        let all_physical: Vec<Device> = host
+            .output_devices()
+            .map(|it| {
+                it.filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let device: Device = if !preferred_speaker.is_empty() && preferred_speaker != "default" {
+            all_physical
+                .into_iter()
+                .find(|d| d.name().ok().as_deref() == Some(preferred_speaker))
+                .or_else(|| {
+                    host.default_output_device()
+                        .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                })
+        } else {
+            host.default_output_device()
+                .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                .or_else(|| all_physical.into_iter().next())
+        }
+        .ok_or_else(|| "No physical speaker or headphones found on this laptop".to_string())?;
+
+        let sink_name = device
+            .name()
+            .unwrap_or_else(|_| "Default Speaker".into());
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("Speaker output config error: {e}"))?;
+        let sample_format = supported.sample_format();
+        let config: cpal::StreamConfig = supported.into();
+        let channels = config.channels.max(1) as usize;
+        let out_rate = config.sample_rate.0;
+
+        let ring = Arc::new(Mutex::new(StereoPlayoutJitterRing::new(
+            SPEAKER_SAMPLE_RATE,
+            out_rate,
+        )));
+        let ring_cb = Arc::clone(&ring);
+        let gain_pct = Arc::new(AtomicU32::new(initial_gain_pct.clamp(25, 150) as u32));
+        let gain_cb = Arc::clone(&gain_pct);
+        let rx_level_pct = Arc::new(AtomicU32::new(0));
+
+        let err_fn = |_e| {};
+        let stream = match sample_format {
+            SampleFormat::F32 => device.build_output_stream(
+                &config,
+                move |out: &mut [f32], _| {
+                    let g = gain_cb.load(Ordering::Relaxed) as f32 / 100.0;
+                    if let Ok(mut r) = ring_cb.lock() {
+                        for frame in out.chunks_mut(channels) {
+                            let (l, rr) = r.pop_stereo();
+                            let lg = (l * g).clamp(-1.0, 1.0);
+                            let rg = (rr * g).clamp(-1.0, 1.0);
+                            if channels == 1 {
+                                frame[0] = (lg + rg) * 0.5;
+                            } else {
+                                frame[0] = lg;
+                                frame[1] = rg;
+                                for ch in frame.iter_mut().skip(2) {
+                                    *ch = 0.0;
+                                }
+                            }
+                        }
+                    } else {
+                        out.fill(0.0);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_output_stream(
+                &config,
+                move |out: &mut [i16], _| {
+                    let g = gain_cb.load(Ordering::Relaxed) as f32 / 100.0;
+                    if let Ok(mut r) = ring_cb.lock() {
+                        for frame in out.chunks_mut(channels) {
+                            let (l, rr) = r.pop_stereo();
+                            let lg = ((l * g).clamp(-1.0, 1.0) * 32767.0) as i16;
+                            let rg = ((rr * g).clamp(-1.0, 1.0) * 32767.0) as i16;
+                            if channels == 1 {
+                                frame[0] = ((lg as i32 + rg as i32) / 2) as i16;
+                            } else {
+                                frame[0] = lg;
+                                frame[1] = rg;
+                                for ch in frame.iter_mut().skip(2) {
+                                    *ch = 0;
+                                }
+                            }
+                        }
+                    } else {
+                        out.fill(0);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_output_stream(
+                &config,
+                move |out: &mut [u16], _| {
+                    let g = gain_cb.load(Ordering::Relaxed) as f32 / 100.0;
+                    if let Ok(mut r) = ring_cb.lock() {
+                        for frame in out.chunks_mut(channels) {
+                            let (l, rr) = r.pop_stereo();
+                            let lg = (((l * g).clamp(-1.0, 1.0) + 1.0) * 32767.0) as u16;
+                            let rg = (((rr * g).clamp(-1.0, 1.0) + 1.0) * 32767.0) as u16;
+                            if channels == 1 {
+                                frame[0] = ((lg as u32 + rg as u32) / 2) as u16;
+                            } else {
+                                frame[0] = lg;
+                                frame[1] = rg;
+                                for ch in frame.iter_mut().skip(2) {
+                                    *ch = 32768;
+                                }
+                            }
+                        }
+                    } else {
+                        out.fill(32768);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => return Err(format!("Unsupported speaker format: {other:?}")),
+        }
+        .map_err(|e| format!("Failed to open speaker output: {e}"))?;
+
+        stream
+            .play()
+            .map_err(|e| format!("Failed to start speaker output: {e}"))?;
+
+        Ok(Self {
+            _stream: stream,
+            sink_name,
+            out_rate,
+            ring,
+            gain_pct,
+            rx_level_pct,
+        })
+    }
+
+    pub fn push_remote_frame(&self, sample_rate: u32, channels: u8, samples: &[i16]) {
+        if let Ok(mut r) = self.ring.lock() {
+            let lvl = r.push_pcm_i16(sample_rate, channels, self.out_rate, samples);
+            self.rx_level_pct.store(lvl, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_gain_pct(&self, pct: u16) {
+        self.gain_pct.store(pct.clamp(25, 150) as u32, Ordering::Relaxed);
     }
 }
 
@@ -1359,5 +2175,26 @@ mod tests {
         // 75 ms @ 48 kHz = 3600 samples max — proves zero unbounded voice lag!
         assert!(ring.queue.len() <= 3600);
         assert!((ring.pop_mono() - (12000.0 / 32768.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn stereo_speaker_jitter_ring_preserves_channels_and_bounds_latency() {
+        let mut ring = StereoPlayoutJitterRing::new(48_000, 48_000);
+        // 5 ms stereo frame (240 L/R pairs = 480 i16 samples): L=+16000, R=-8000
+        let mut frame = Vec::with_capacity(480);
+        for _ in 0..240 {
+            frame.push(16000i16);
+            frame.push(-8000i16);
+        }
+        // Push 200 ms (40 x 5ms packets) -> must cap at <= 95 ms (4560 frames)
+        for _ in 0..40 {
+            let lvl = ring.push_pcm_i16(48_000, 2, 48_000, &frame);
+            assert!(lvl > 0);
+        }
+        assert!(!ring.buffering);
+        assert!(ring.queue.len() <= 4560);
+        let (l, r) = ring.pop_stereo();
+        assert!((l - (16000.0 / 32768.0)).abs() < 0.01, "L={l}");
+        assert!((r - (-8000.0 / 32768.0)).abs() < 0.01, "R={r}");
     }
 }

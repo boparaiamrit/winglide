@@ -9005,7 +9005,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "winglide"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -9022,6 +9022,7 @@ dependencies = [
  "sha2 0.10.9",
  "tray-icon",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-sys 0.61.2",
  "winresource",
  "x25519-dalek",
@@ -9029,7 +9030,7 @@ dependencies = [
 
 [[package]]
 name = "winglide_vcam"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",

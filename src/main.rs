@@ -539,7 +539,9 @@ fn start_ui_loop(cx: &mut App) {
                         || s.active_beam.is_some()
                         || s.live_drag_ghost.is_some()
                         || s.cam_tx_active
-                        || s.cam_rx_active;
+                        || s.cam_rx_active
+                        || s.speaker_tx_active
+                        || s.speaker_rx_active;
                     let auto = s.config.auto_update;
                     let autostart = app(cx).autostart;
                     if let Some(v) = updater::maybe_install(busy, auto, autostart) {
@@ -662,6 +664,51 @@ fn main() {
                 }
                 Err(e) => eprintln!("Capture failed: {e}"),
             }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--speaker-probe") {
+        let inv = audio_bridge::probe_audio_inventory();
+        println!(
+            "Physical Speakers ({}): default='{}'",
+            inv.physical_speakers.len(),
+            inv.default_speaker_name
+        );
+        for (i, d) in inv.physical_speakers.iter().enumerate() {
+            println!("  [{i}] {d}");
+        }
+        let packets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let p2 = Arc::clone(&packets);
+        let max_peak = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let pk2 = Arc::clone(&max_peak);
+        match audio_bridge::SpeakerLoopbackStream::start(true, move |_sr, _ch, _seq, pcm| {
+            p2.fetch_add(1, Ordering::Relaxed);
+            let peak = pcm
+                .iter()
+                .map(|&s| (s as i32).unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            pk2.fetch_max(peak, Ordering::Relaxed);
+        }) {
+            Ok(stream) => {
+                std::thread::sleep(Duration::from_millis(750));
+                let muted = stream.local_muted.load(Ordering::Relaxed);
+                let mode = stream.capture_mode.clone();
+                drop(stream);
+                println!(
+                    "Loopback OK ({mode}) | local_muted_while_active={muted} | packets={} | max_peak={} | unmuted cleanly on drop",
+                    packets.load(Ordering::Relaxed),
+                    max_peak.load(Ordering::Relaxed)
+                );
+            }
+            Err(e) => eprintln!("Loopback failed: {e}"),
+        }
+        match audio_bridge::SpeakerPlayoutStream::start("default", 100) {
+            Ok(p) => {
+                println!("Playout OK on '{}'", p.sink_name);
+                drop(p);
+            }
+            Err(e) => eprintln!("Playout failed: {e}"),
         }
         return;
     }
@@ -834,6 +881,20 @@ fn main() {
                         enable,
                     });
                     let _ = conn.write_all(b"ok: updated local camera offer\n");
+                } else if let Some(arg) = trimmed.strip_prefix("use-speaker ") {
+                    let enable = matches!(arg.trim(), "on" | "1" | "true" | "enable");
+                    let _ = cmd_ipc.send(MeshCommand::UseRemoteSpeaker {
+                        peer_id: String::new(),
+                        enable,
+                    });
+                    let _ = conn.write_all(b"ok: updated remote speaker stream\n");
+                } else if let Some(arg) = trimmed.strip_prefix("share-speaker ") {
+                    let enable = matches!(arg.trim(), "on" | "1" | "true" | "enable");
+                    let _ = cmd_ipc.send(MeshCommand::ShareLocalSpeaker {
+                        peer_id: String::new(),
+                        enable,
+                    });
+                    let _ = conn.write_all(b"ok: updated local speaker share\n");
                 } else if let Some(target) = trimmed.strip_prefix("go ") {
                     if let Ok(mut g) = NAV_REQUEST.lock() {
                         *g = Some(target.to_string());
@@ -1120,7 +1181,13 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
         output_devices: vec![
             "CABLE Input (VB-Audio Virtual Cable)".into(),
             "Speakers (Realtek Audio)".into(),
+            "Speakers (Studio Desk DAC)".into(),
         ],
+        physical_speakers: vec![
+            "Speakers (Studio Desk DAC)".into(),
+            "Speakers (Realtek Audio)".into(),
+        ],
+        default_speaker_name: "Speakers (Studio Desk DAC)".into(),
         detected_virtual_cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
         capture_endpoints: Vec::new(),
         default_mic_id: Some("{0.0.1.00000000}.{demo-mic}".into()),
@@ -1161,6 +1228,10 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
     s.cam_tx_active = false;
     s.cam_tx_device = "Studio FHD Webcam".into();
     s.cam_tx_fps_x10 = 0;
+    s.speaker_rx_active = true;
+    s.speaker_rx_sink = "Speakers (Studio Desk DAC)".into();
+    s.speaker_rx_level = 42;
+    s.config.speaker_receive_from_peer = Some("peer-left-demo-0001".into());
     s.logs.push_back("[14:20:01] BLE Proximity Radar + Wi-Fi Direct GO (DIRECT-WG-8A4F) online".into());
     s.logs.push_back("[14:20:02] Fast-lane upgraded -> Wi-Fi Direct P2P (0.31 ms to Surface-Laptop-Left)".into());
     s.logs.push_back("[14:20:03] Control Panel default mic ready: WinGlide Mic (Surface-Laptop-Left)".into());
@@ -1263,6 +1334,31 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
             String::new()
         } else {
             format!(" | Error='{}'", s.cam_error)
+        }
+    ));
+    out.push_str(&format!(
+        "Speaker Config: share_mode={} | receive_from={:?} | target='{}' | mute_local={} | gain={}% | allow_remote={}\n",
+        s.config.speaker_share_mode.as_str(),
+        s.config.speaker_receive_from_peer,
+        s.config.speaker_output_target,
+        s.config.speaker_mute_local,
+        s.config.speaker_rx_gain_pct,
+        s.config.allow_remote_speaker
+    ));
+    out.push_str(&format!(
+        "Speaker Live: TX={} ({}, muted={}, lvl={}) | RX={} ('{}', lvl={}) | Speakers={:?}{}\n",
+        s.speaker_tx_active,
+        s.speaker_tx_mode,
+        s.speaker_tx_local_muted,
+        s.speaker_tx_level,
+        s.speaker_rx_active,
+        s.speaker_rx_sink,
+        s.speaker_rx_level,
+        s.audio_inventory.physical_speakers,
+        if s.speaker_error.is_empty() {
+            String::new()
+        } else {
+            format!(" | Error='{}'", s.speaker_error)
         }
     ));
     out.push_str(&format!(

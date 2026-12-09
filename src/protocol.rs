@@ -23,6 +23,8 @@ pub const PROTO_CAPS_V060: u32 = 0x0004;
 pub const PROTO_CAPS_V070: u32 = 0x0008;
 /// Advertises `v0.9.0+` native Windows 11 on-demand shared webcam (`WinGlide Camera`).
 pub const PROTO_CAPS_V090_WEBCAM: u32 = 0x0010;
+/// Advertises `v0.10.0+` 48 kHz stereo WASAPI loopback shared speaker.
+pub const PROTO_CAPS_V010_SPEAKER: u32 = 0x0020;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -31,6 +33,7 @@ const BIN_MOUSE_WHEEL: u8 = 0xB4;
 const BIN_AUDIO_PCM: u8 = 0xB5;
 const BIN_BEAM_CHUNK: u8 = 0xB6;
 const BIN_VIDEO_JPEG: u8 = 0xB7;
+const BIN_SPEAKER_PCM: u8 = 0xB8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -272,6 +275,20 @@ pub enum WireMsg {
         height: u16,
         jpeg: Vec<u8>,
     },
+    /// Remote speaker mode sync: `ask_peer_to_stream` asks the peer to stream its system audio
+    /// to our attached speaker; `stream_to_peer` tells the peer we are streaming to its speaker.
+    RequestRemoteSpeaker {
+        ask_peer_to_stream: bool,
+        #[serde(default)]
+        stream_to_peer: bool,
+    },
+    /// Compact 48 kHz stereo PCM system-audio frame (5 ms = 960 B -> fits in 1 UDP datagram!).
+    SpeakerFrame {
+        sample_rate: u16,
+        channels: u8,
+        seq: u32,
+        samples: Vec<i16>,
+    },
     Clipboard {
         hash: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +463,22 @@ pub fn encode_wire_payload(msg: &WireMsg, out: &mut Vec<u8>) -> Result<(), Strin
             out.extend_from_slice(jpeg);
             Ok(())
         }
+        WireMsg::SpeakerFrame {
+            sample_rate,
+            channels,
+            seq,
+            samples,
+        } => {
+            out.reserve(8 + samples.len() * 2);
+            out.push(BIN_SPEAKER_PCM);
+            out.extend_from_slice(&sample_rate.to_le_bytes());
+            out.push(*channels);
+            out.extend_from_slice(&seq.to_le_bytes());
+            for &s in samples {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            Ok(())
+        }
         _ => serde_json::to_writer(out, msg).map_err(|e| format!("Serialize error: {e}")),
     }
 }
@@ -517,6 +550,21 @@ pub fn decode_wire_payload(plain: &[u8]) -> Result<WireMsg, String> {
             height: u16::from_le_bytes(plain[7..9].try_into().unwrap()),
             jpeg: plain[9..].to_vec(),
         }),
+        BIN_SPEAKER_PCM if plain.len() >= 8 && (plain.len() - 8).is_multiple_of(2) => {
+            let sample_rate = u16::from_le_bytes([plain[1], plain[2]]);
+            let channels = plain[3];
+            let seq = u32::from_le_bytes(plain[4..8].try_into().unwrap());
+            let mut samples = Vec::with_capacity((plain.len() - 8) / 2);
+            for chunk in plain[8..].chunks_exact(2) {
+                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            Ok(WireMsg::SpeakerFrame {
+                sample_rate,
+                channels,
+                seq,
+                samples,
+            })
+        }
         _ => serde_json::from_slice(plain).map_err(|e| format!("Malformed wire JSON: {e}")),
     }
 }
@@ -666,6 +714,31 @@ mod tests {
             } => {
                 assert_eq!((seq, width, height), (42, 1280, 720));
                 assert_eq!(jpeg, fake_jpeg);
+            }
+            other => panic!("Unexpected {other:?}"),
+        }
+
+        encode_wire_payload(
+            &WireMsg::SpeakerFrame {
+                sample_rate: 48_000,
+                channels: 2,
+                seq: 777,
+                samples: vec![12000, -12000, 4000, -4000],
+            },
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(buf[0], BIN_SPEAKER_PCM);
+        assert_eq!(buf.len(), 8 + 8);
+        match decode_wire_payload(&buf).unwrap() {
+            WireMsg::SpeakerFrame {
+                sample_rate,
+                channels,
+                seq,
+                samples,
+            } => {
+                assert_eq!((sample_rate, channels, seq), (48_000, 2, 777));
+                assert_eq!(samples, vec![12000, -12000, 4000, -4000]);
             }
             other => panic!("Unexpected {other:?}"),
         }

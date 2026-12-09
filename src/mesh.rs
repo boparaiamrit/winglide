@@ -5,11 +5,14 @@
 //! - Full 3-laptop mesh ownership & seamless `Laptop A -> Laptop B -> Laptop C` edge chaining
 
 use crate::audio_bridge::{
-    self, AudioInventory, MicCaptureStream, MicPlayoutStream, VOICE_SAMPLE_RATE,
+    self, AudioInventory, MicCaptureStream, MicPlayoutStream, SpeakerLoopbackStream,
+    SpeakerPlayoutStream, VOICE_SAMPLE_RATE,
 };
 use crate::cam_bridge::{self, CamCaptureStream, CameraInventory, VirtualCameraSession};
 use crate::clipboard_sync::{ClipboardPayload, ClipboardWorker};
-use crate::config::{self, AppConfig, CamShareMode, MAX_PEERS, MicShareMode, PeerEntry};
+use crate::config::{
+    self, AppConfig, CamShareMode, MAX_PEERS, MicShareMode, PeerEntry, SpeakerShareMode,
+};
 use crate::crypto::{
     self, LINK_MAGIC, LINK_VERSION, PREAMBLE_LEN, PairClientState, PairIdentity, Preamble,
 };
@@ -27,9 +30,9 @@ use crate::file_beam::{
     MAX_CLIPBOARD_FILES_BYTES, ManifestItem, TransferProgressView,
 };
 use crate::protocol::{
-    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V050,
-    PROTO_CAPS_V060, PROTO_CAPS_V070, PROTO_CAPS_V090_WEBCAM, PairWireMsg, PeerDiagReport,
-    WireMsg, read_encrypted_msg,
+    DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V010_SPEAKER,
+    PROTO_CAPS_V050, PROTO_CAPS_V060, PROTO_CAPS_V070, PROTO_CAPS_V090_WEBCAM, PairWireMsg,
+    PeerDiagReport, WireMsg, read_encrypted_msg,
     read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
     write_pair_msg,
 };
@@ -154,6 +157,14 @@ pub struct MeshSnapshot {
     pub cam_rx_in_demand: bool,
     pub cam_rx_active: bool,
     pub cam_error: String,
+    pub speaker_tx_active: bool,
+    pub speaker_tx_mode: String,
+    pub speaker_tx_level: u32,
+    pub speaker_tx_local_muted: bool,
+    pub speaker_rx_active: bool,
+    pub speaker_rx_sink: String,
+    pub speaker_rx_level: u32,
+    pub speaker_error: String,
     pub ble_radio_active: bool,
     pub wfd_radio_active: bool,
     pub wfd_ssid: String,
@@ -213,6 +224,14 @@ pub enum MeshCommand {
         enable: bool,
     },
     OfferLocalCam {
+        peer_id: String,
+        enable: bool,
+    },
+    UseRemoteSpeaker {
+        peer_id: String,
+        enable: bool,
+    },
+    ShareLocalSpeaker {
         peer_id: String,
         enable: bool,
     },
@@ -323,6 +342,12 @@ enum InternalEvent {
     CameraInventoryReady(CameraInventory),
     CameraTxFrameReady,
     LocalMicFrame(Vec<i16>),
+    LocalSpeakerFrame {
+        sample_rate: u16,
+        channels: u8,
+        seq: u32,
+        samples: Vec<i16>,
+    },
     ClipboardCaptured {
         peer_id: String,
         payload: ClipboardPayload,
@@ -1287,7 +1312,8 @@ fn run_inbound_link(
                     | PROTO_CAPS_NO_SPEAKER_ECHO
                     | PROTO_CAPS_V060
                     | PROTO_CAPS_V070
-            | PROTO_CAPS_V090_WEBCAM,
+                    | PROTO_CAPS_V090_WEBCAM
+                    | PROTO_CAPS_V010_SPEAKER,
             },
         );
         return;
@@ -1305,7 +1331,8 @@ fn run_inbound_link(
             | PROTO_CAPS_NO_SPEAKER_ECHO
             | PROTO_CAPS_V060
             | PROTO_CAPS_V070
-            | PROTO_CAPS_V090_WEBCAM,
+            | PROTO_CAPS_V090_WEBCAM
+            | PROTO_CAPS_V010_SPEAKER,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1547,7 +1574,8 @@ fn run_outbound_link(
             | PROTO_CAPS_NO_SPEAKER_ECHO
             | PROTO_CAPS_V060
             | PROTO_CAPS_V070
-            | PROTO_CAPS_V090_WEBCAM,
+            | PROTO_CAPS_V090_WEBCAM
+            | PROTO_CAPS_V010_SPEAKER,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -1950,6 +1978,13 @@ fn run_coordinator_loop(
     let mut auto_switched_mic = false;
     let mut prefer_virtual_default_mic = false;
 
+    // 48 kHz Stereo Shared Speaker state (WASAPI Process Loopback -> Attached Physical Speaker)
+    let mut speaker_tx: Option<SpeakerLoopbackStream> = None;
+    let mut speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
+    let mut speaker_rx: Option<(SpeakerPlayoutStream, String, Instant)> = None;
+    let mut speaker_rx_last_attempt: Option<(String, Instant)> = None;
+    let mut speaker_error = String::new();
+
     // On-Demand Native Windows 11 Shared Webcam state
     let mut camera_inventory = CameraInventory::default();
     let mut cam_tx: Option<CamCaptureStream> = None;
@@ -2072,6 +2107,7 @@ fn run_coordinator_loop(
                     }
                     shared.lock().unwrap().log("Reloading WinGlide…");
                     shutdown.store(true, Ordering::SeqCst);
+                    drop(speaker_tx.take()); drop(cam_tx.take());
                     capture_ctl.set_redirecting(false);
                     driver.release_all_injected();
                     config::spawn_self_restart(false);
@@ -2096,6 +2132,7 @@ fn run_coordinator_loop(
                     }
                     thread::sleep(Duration::from_millis(120));
                     shutdown.store(true, Ordering::SeqCst);
+                    drop(speaker_tx.take()); drop(cam_tx.take());
                     capture_ctl.set_redirecting(false);
                     driver.release_all_injected();
                     config::spawn_self_restart(false);
@@ -2548,6 +2585,127 @@ fn run_coordinator_loop(
                     }
                     dirty = true;
                 }
+                MeshCommand::UseRemoteSpeaker { peer_id, enable } => {
+                    let mut st = shared.lock().unwrap();
+                    let resolved_pid = if peer_id.is_empty() {
+                        pick_shortcut_peer(&st)
+                            .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                    } else {
+                        peer_id
+                    };
+                    st.config.speaker_share_mode = if enable {
+                        SpeakerShareMode::StreamToPeer
+                    } else {
+                        SpeakerShareMode::Off
+                    };
+                    st.config.speaker_receive_from_peer = None;
+                    let _ = st.config.save_to(&st.settings_path);
+                    speaker_error.clear();
+                    speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
+                    if !enable {
+                        speaker_tx = None;
+                        speaker_rx = None;
+                    }
+                    let peer_link = st
+                        .out_links
+                        .get(&resolved_pid)
+                        .map(|l| (l.tx.clone(), l.peer_caps))
+                        .or_else(|| {
+                            st.in_links
+                                .get(&resolved_pid)
+                                .map(|l| (l.tx.clone(), l.peer_caps))
+                        });
+                    let pname = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == resolved_pid)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| "Remote Laptop".into());
+                    match peer_link {
+                        Some((tx, caps)) if (caps & PROTO_CAPS_V010_SPEAKER) != 0 => {
+                            let _ = tx.send(WireMsg::RequestRemoteSpeaker {
+                                ask_peer_to_stream: false,
+                                stream_to_peer: enable,
+                            });
+                            st.log(if enable {
+                                format!("Streaming this laptop's 48 kHz stereo audio to {pname}'s speaker")
+                            } else {
+                                "Turned off shared speaker".into()
+                            });
+                        }
+                        Some(_) if enable => {
+                            st.log(format!(
+                                "Sync {pname} to WinGlide v0.10.0+ to use {pname}'s attached speaker"
+                            ));
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+                MeshCommand::ShareLocalSpeaker { peer_id, enable } => {
+                    let mut st = shared.lock().unwrap();
+                    let resolved_pid = if peer_id.is_empty() {
+                        pick_shortcut_peer(&st)
+                            .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                    } else {
+                        peer_id
+                    };
+                    if enable {
+                        st.config.allow_remote_speaker = true;
+                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                        st.config.speaker_receive_from_peer = if resolved_pid.is_empty() {
+                            None
+                        } else {
+                            Some(resolved_pid.clone())
+                        };
+                        speaker_tx = None;
+                    } else {
+                        st.config.speaker_receive_from_peer = None;
+                        speaker_rx = None;
+                    }
+                    let _ = st.config.save_to(&st.settings_path);
+                    speaker_error.clear();
+                    speaker_rx_last_attempt = None;
+                    let peer_link = st
+                        .out_links
+                        .get(&resolved_pid)
+                        .map(|l| (l.tx.clone(), l.peer_caps))
+                        .or_else(|| {
+                            st.in_links
+                                .get(&resolved_pid)
+                                .map(|l| (l.tx.clone(), l.peer_caps))
+                        });
+                    let pname = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == resolved_pid)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| "Remote Laptop".into());
+                    match peer_link {
+                        Some((tx, caps)) if (caps & PROTO_CAPS_V010_SPEAKER) != 0 => {
+                            let _ = tx.send(WireMsg::RequestRemoteSpeaker {
+                                ask_peer_to_stream: enable,
+                                stream_to_peer: false,
+                            });
+                            st.log(if enable {
+                                format!("Sharing this laptop's attached speaker for {pname} (48 kHz Stereo)")
+                            } else {
+                                format!("Stopped sharing local speaker with {pname}")
+                            });
+                        }
+                        Some(_) if enable => {
+                            st.log(format!(
+                                "Sync {pname} to WinGlide v0.10.0+ to play {pname}'s audio here"
+                            ));
+                        }
+                        _ => {}
+                    }
+                    dirty = true;
+                }
                 MeshCommand::SetWindowsDefaultMic(ep_id) => {
                     prefer_virtual_default_mic = true;
                     let tx_inv = ev_tx.clone();
@@ -2916,6 +3074,60 @@ fn run_coordinator_loop(
                         );
                     }
                 }
+                InternalEvent::LocalSpeakerFrame {
+                    sample_rate,
+                    channels,
+                    seq,
+                    samples,
+                } => {
+                    let st = shared.lock().unwrap();
+                    if !st.config.paused
+                        && st.config.speaker_share_mode == SpeakerShareMode::StreamToPeer
+                    {
+                        let frame = WireMsg::SpeakerFrame {
+                            sample_rate,
+                            channels,
+                            seq,
+                            samples,
+                        };
+                        let mut encoded_udp = false;
+                        // Send to connected v0.10+ peer(s) via Encrypted Direct UDP first (zero TCP head-of-line lag!).
+                        let mut targets: BTreeMap<String, Sender<WireMsg>> = BTreeMap::new();
+                        for (pid, l) in &st.out_links {
+                            if (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0 {
+                                targets.insert(pid.clone(), l.tx.clone());
+                            }
+                        }
+                        for (pid, l) in &st.in_links {
+                            if (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0 {
+                                targets.entry(pid.clone()).or_insert_with(|| l.tx.clone());
+                            }
+                        }
+                        for (pid, tcp_tx) in targets {
+                            let sent_udp = if st.config.auto_direct_link
+                                && let Some(ref sock) = fast_udp
+                                && let Some(sess) = udp_sessions.get_mut(&pid)
+                                && let Some((fast_addr, _, _)) = sess.live_fast_target()
+                            {
+                                if !encoded_udp {
+                                    encoded_udp = encode_fast_wire(
+                                        &frame,
+                                        &mut fast_wire_scratch,
+                                        &mut fast_inner_scratch,
+                                    );
+                                }
+                                encoded_udp
+                                    && sess.seal_datagram(&fast_inner_scratch, &mut fast_pkt_scratch)
+                                    && sock.send_to(&fast_pkt_scratch, fast_addr).is_ok()
+                            } else {
+                                false
+                            };
+                            if !sent_udp {
+                                let _ = tcp_tx.send(frame.clone());
+                            }
+                        }
+                    }
+                }
                 InternalEvent::LocalMicFrame(samples) => {
                     let mut st = shared.lock().unwrap();
                     if !st.config.paused {
@@ -3227,6 +3439,8 @@ fn run_coordinator_loop(
                                         &ev_tx,
                                         &mut mic_rx,
                                         &mut mic_rx_last_attempt,
+                                        &mut speaker_rx,
+                                        &mut speaker_rx_last_attempt,
                                         &mut rx_live_drag,
                                         enable_live_io,
                                     );
@@ -3310,6 +3524,8 @@ fn run_coordinator_loop(
                         &ev_tx,
                         &mut mic_rx,
                         &mut mic_rx_last_attempt,
+                        &mut speaker_rx,
+                        &mut speaker_rx_last_attempt,
                         &mut rx_live_drag,
                         enable_live_io,
                     );
@@ -3661,6 +3877,30 @@ fn run_coordinator_loop(
                                     );
                                 }
                             }
+                            WireMsg::SpeakerFrame {
+                                sample_rate,
+                                channels,
+                                samples,
+                                ..
+                            } => {
+                                if enable_live_io
+                                    && st.config.allow_remote_speaker
+                                    && !st.config.paused
+                                    && st.config.speaker_share_mode == SpeakerShareMode::Off
+                                    && st.config.speaker_receive_from_peer.as_deref()
+                                        == Some(peer_id.as_str())
+                                {
+                                    route_incoming_speaker(
+                                        &st.config.speaker_output_target,
+                                        st.config.speaker_rx_gain_pct,
+                                        sample_rate,
+                                        channels,
+                                        &samples,
+                                        &mut speaker_rx,
+                                        &mut speaker_rx_last_attempt,
+                                    );
+                                }
+                            }
                             WireMsg::Switch {
                                 next,
                                 arrival_side,
@@ -3828,6 +4068,38 @@ fn run_coordinator_loop(
                                     }
                                 }
                             }
+                            WireMsg::RequestRemoteSpeaker {
+                                ask_peer_to_stream,
+                                stream_to_peer,
+                            } => {
+                                if ask_peer_to_stream {
+                                    st.config.speaker_share_mode = SpeakerShareMode::StreamToPeer;
+                                    st.config.speaker_receive_from_peer = None;
+                                    speaker_rx = None;
+                                    speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
+                                    speaker_error.clear();
+                                    st.log("Remote laptop shared its attached speaker — streaming 48 kHz stereo audio");
+                                } else if stream_to_peer && st.config.allow_remote_speaker {
+                                    st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                    st.config.speaker_receive_from_peer = Some(peer_id.clone());
+                                    speaker_tx = None;
+                                    speaker_rx_last_attempt = None;
+                                    speaker_error.clear();
+                                    st.log("Remote laptop is playing its audio through this laptop's attached speaker");
+                                } else {
+                                    st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                    if st.config.speaker_receive_from_peer.as_deref()
+                                        == Some(peer_id.as_str())
+                                    {
+                                        st.config.speaker_receive_from_peer = None;
+                                    }
+                                    speaker_tx = None;
+                                    speaker_rx = None;
+                                    st.log("Remote laptop turned off shared speaker");
+                                }
+                                let _ = st.config.save_to(&st.settings_path);
+                                dirty = true;
+                            }
                             WireMsg::PeerDiag { report } => {
                                 record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                 dirty = true;
@@ -3836,6 +4108,7 @@ fn run_coordinator_loop(
                                 st.log("Connected laptop requested reload — restarting WinGlide…");
                                 drop(st);
                                 shutdown.store(true, Ordering::SeqCst);
+                                drop(speaker_tx.take()); drop(cam_tx.take());
                                 capture_ctl.set_redirecting(false);
                                 driver.release_all_injected();
                                 config::spawn_self_restart(true);
@@ -4047,6 +4320,40 @@ fn run_coordinator_loop(
                                         }
                                     }
                                 }
+                                WireMsg::RequestRemoteSpeaker {
+                                    ask_peer_to_stream,
+                                    stream_to_peer,
+                                } => {
+                                    if ask_peer_to_stream {
+                                        st.config.speaker_share_mode =
+                                            SpeakerShareMode::StreamToPeer;
+                                        st.config.speaker_receive_from_peer = None;
+                                        speaker_rx = None;
+                                        speaker_tx_last_try =
+                                            Instant::now() - Duration::from_secs(10);
+                                        speaker_error.clear();
+                                        st.log("Remote laptop shared its attached speaker — streaming 48 kHz stereo audio");
+                                    } else if stream_to_peer && st.config.allow_remote_speaker {
+                                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                        st.config.speaker_receive_from_peer = Some(peer_id.clone());
+                                        speaker_tx = None;
+                                        speaker_rx_last_attempt = None;
+                                        speaker_error.clear();
+                                        st.log("Remote laptop is playing its audio through this laptop's attached speaker");
+                                    } else {
+                                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                        if st.config.speaker_receive_from_peer.as_deref()
+                                            == Some(peer_id.as_str())
+                                        {
+                                            st.config.speaker_receive_from_peer = None;
+                                        }
+                                        speaker_tx = None;
+                                        speaker_rx = None;
+                                        st.log("Remote laptop turned off shared speaker");
+                                    }
+                                    let _ = st.config.save_to(&st.settings_path);
+                                    dirty = true;
+                                }
                                 WireMsg::PeerDiag { report } => {
                                     record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                     dirty = true;
@@ -4058,6 +4365,7 @@ fn run_coordinator_loop(
                                     st.log("Connected laptop requested reload — restarting WinGlide…");
                                     drop(st);
                                     shutdown.store(true, Ordering::SeqCst);
+                                    drop(speaker_tx.take()); drop(cam_tx.take());
                                     capture_ctl.set_redirecting(false);
                                     driver.release_all_injected();
                                     config::spawn_self_restart(true);
@@ -4301,6 +4609,7 @@ fn run_coordinator_loop(
                                                     st.log("Installed updated WinGlide binary from peer — reloading now…");
                                                     drop(st);
                                                     shutdown.store(true, Ordering::SeqCst);
+                                                    drop(speaker_tx.take()); drop(cam_tx.take());
                                                     capture_ctl.set_redirecting(false);
                                                     driver.release_all_injected();
                                                     config::spawn_self_restart(true);
@@ -4373,6 +4682,8 @@ fn run_coordinator_loop(
                                         &ev_tx,
                                         &mut mic_rx,
                                         &mut mic_rx_last_attempt,
+                                        &mut speaker_rx,
+                                        &mut speaker_rx_last_attempt,
                                         &mut rx_live_drag,
                                         enable_live_io,
                                     );
@@ -5141,6 +5452,127 @@ fn run_coordinator_loop(
                     .log("Stopped webcam capture (camera LED off)");
                 dirty = true;
             }
+
+            // 3. Shared Speaker Lifecycle (48 kHz Stereo WASAPI Process Loopback <-> Attached Speaker)
+            let (spk_mode, spk_mute_local, spk_rx_peer, spk_target, spk_gain, spk_paused, has_spk_peer) = {
+                let st = shared.lock().unwrap();
+                let has_peer = st
+                    .out_links
+                    .values()
+                    .any(|l| (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0)
+                    || st
+                        .in_links
+                        .values()
+                        .any(|l| (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0);
+                let rx_peer = if st.config.allow_remote_speaker
+                    && st.config.speaker_share_mode == SpeakerShareMode::Off
+                    && !st.config.paused
+                {
+                    st.config.speaker_receive_from_peer.clone().filter(|pid| {
+                        st.out_links.contains_key(pid) || st.in_links.contains_key(pid)
+                    })
+                } else {
+                    None
+                };
+                (
+                    st.config.speaker_share_mode,
+                    st.config.speaker_mute_local,
+                    rx_peer,
+                    st.config.speaker_output_target.clone(),
+                    st.config.speaker_rx_gain_pct,
+                    st.config.paused,
+                    has_peer,
+                )
+            };
+
+            // 3a. Sender Loopback Capture (streams this laptop's system audio -> peer's attached speaker)
+            let want_spk_tx =
+                !spk_paused && spk_mode == SpeakerShareMode::StreamToPeer && has_spk_peer;
+            if want_spk_tx {
+                if let Some(ref stream) = speaker_tx {
+                    stream.set_mute_local(spk_mute_local);
+                } else if speaker_tx_last_try.elapsed() >= Duration::from_secs(2) {
+                    speaker_tx_last_try = Instant::now();
+                    let tx_ev = ev_tx.clone();
+                    match SpeakerLoopbackStream::start(
+                        spk_mute_local,
+                        move |sample_rate, channels, seq, samples| {
+                            let _ = tx_ev.send(InternalEvent::LocalSpeakerFrame {
+                                sample_rate,
+                                channels,
+                                seq,
+                                samples,
+                            });
+                        },
+                    ) {
+                        Ok(stream) => {
+                            let mode_lbl = stream.capture_mode.clone();
+                            speaker_tx = Some(stream);
+                            speaker_error.clear();
+                            shared.lock().unwrap().log(format!(
+                                "Shared speaker TX active ({mode_lbl})"
+                            ));
+                            dirty = true;
+                        }
+                        Err(e) => {
+                            if speaker_error != e {
+                                speaker_error = e.clone();
+                                shared
+                                    .lock()
+                                    .unwrap()
+                                    .log(format!("Shared speaker capture failed: {e}"));
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            } else if speaker_tx.is_some() {
+                speaker_tx = None;
+                shared
+                    .lock()
+                    .unwrap()
+                    .log("Stopped speaker streaming (local speaker mute restored)");
+                dirty = true;
+            }
+
+            // 3b. Receiver Playout (plays peer's 48 kHz stereo audio on this laptop's attached speaker)
+            if spk_rx_peer.is_some() {
+                if let Some((ref playout, ref cur_target, _)) = speaker_rx {
+                    playout.set_gain_pct(spk_gain);
+                    if cur_target != &spk_target {
+                        speaker_rx = None;
+                        speaker_rx_last_attempt = None;
+                    }
+                }
+                if speaker_rx.is_none() {
+                    let backed_off = speaker_rx_last_attempt.as_ref().is_some_and(|(t, at)| {
+                        t == &spk_target && at.elapsed() < Duration::from_secs(3)
+                    });
+                    if !backed_off {
+                        speaker_rx_last_attempt = Some((spk_target.clone(), Instant::now()));
+                        match SpeakerPlayoutStream::start(&spk_target, spk_gain) {
+                            Ok(s) => {
+                                let sink = s.sink_name.clone();
+                                speaker_rx = Some((s, spk_target, Instant::now()));
+                                speaker_error.clear();
+                                shared.lock().unwrap().log(format!(
+                                    "Shared speaker RX ready on '{sink}' (48 kHz Stereo)"
+                                ));
+                                dirty = true;
+                            }
+                            Err(e) => {
+                                if speaker_error != e {
+                                    speaker_error = e;
+                                    dirty = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if speaker_rx.is_some() {
+                speaker_rx = None;
+                dirty = true;
+            }
         }
 
         // Periodic Dual-Computer Live Log & Mic State Sync (every 3.5 s across connected v0.5+ peers)
@@ -5313,7 +5745,8 @@ fn run_coordinator_loop(
         }
 
         // 5. Periodic cleanup & Snapshot publish for GPUI
-        let live_meters = mic_tx.is_some() || mic_rx.is_some();
+        let live_meters =
+            mic_tx.is_some() || mic_rx.is_some() || speaker_tx.is_some() || speaker_rx.is_some();
         let sync_interval = if live_meters {
             Duration::from_millis(70)
         } else if has_countdown {
@@ -5521,6 +5954,28 @@ fn run_coordinator_loop(
                     snap.cam_rx_active =
                         rx_ms > 0 && monotonic_ms().saturating_sub(rx_ms) <= 2500;
                     snap.cam_error = cam_error.clone();
+                    snap.speaker_tx_active = speaker_tx.is_some();
+                    snap.speaker_tx_mode = speaker_tx
+                        .as_ref()
+                        .map(|s| s.capture_mode.clone())
+                        .unwrap_or_default();
+                    snap.speaker_tx_level = speaker_tx
+                        .as_ref()
+                        .map(|s| s.tx_level_pct.load(Ordering::Relaxed))
+                        .unwrap_or(0);
+                    snap.speaker_tx_local_muted = speaker_tx
+                        .as_ref()
+                        .is_some_and(|s| s.local_muted.load(Ordering::Relaxed));
+                    snap.speaker_rx_active = speaker_rx.is_some();
+                    snap.speaker_rx_sink = speaker_rx
+                        .as_ref()
+                        .map(|(s, _, _)| s.sink_name.clone())
+                        .unwrap_or_default();
+                    snap.speaker_rx_level = speaker_rx
+                        .as_ref()
+                        .map(|(s, _, _)| s.rx_level_pct.load(Ordering::Relaxed))
+                        .unwrap_or(0);
+                    snap.speaker_error = speaker_error.clone();
                     snap.ble_radio_active = ble_radio_active;
                     snap.wfd_radio_active = wfd_radio_active;
                     snap.wfd_ssid = wfd_ssid.clone();
@@ -5706,6 +6161,37 @@ fn route_incoming_audio(
     if let Some((playout, _, last_at)) = mic_rx.as_mut() {
         *last_at = Instant::now();
         playout.push_remote_frame(sample_rate.max(8_000) as u32, samples);
+    }
+}
+
+fn route_incoming_speaker(
+    target_speaker: &str,
+    gain_pct: u16,
+    sample_rate: u16,
+    channels: u8,
+    samples: &[i16],
+    speaker_rx: &mut Option<(SpeakerPlayoutStream, String, Instant)>,
+    last_attempt: &mut Option<(String, Instant)>,
+) {
+    let reopen = speaker_rx
+        .as_ref()
+        .is_none_or(|(_, cur_target, _)| cur_target != target_speaker);
+    if reopen {
+        let backed_off = last_attempt.as_ref().is_some_and(|(prev_t, at)| {
+            prev_t == target_speaker && at.elapsed() < Duration::from_millis(3500)
+        });
+        if backed_off {
+            return;
+        }
+        *last_attempt = Some((target_speaker.to_string(), Instant::now()));
+        *speaker_rx = SpeakerPlayoutStream::start(target_speaker, gain_pct)
+            .ok()
+            .map(|s| (s, target_speaker.to_string(), Instant::now()));
+    }
+    if let Some((playout, _, last_at)) = speaker_rx.as_mut() {
+        *last_at = Instant::now();
+        playout.set_gain_pct(gain_pct);
+        playout.push_remote_frame(sample_rate.max(8_000) as u32, channels.max(1), samples);
     }
 }
 
@@ -6206,6 +6692,8 @@ fn handle_inbound_peer_msg(
     ev_tx: &Sender<InternalEvent>,
     mic_rx: &mut Option<(MicPlayoutStream, String, Instant)>,
     mic_rx_last_attempt: &mut Option<(String, Instant)>,
+    speaker_rx: &mut Option<(SpeakerPlayoutStream, String, Instant)>,
+    speaker_rx_last_attempt: &mut Option<(String, Instant)>,
     rx_live_drag: &mut Option<(LiveDragGhost, Option<Instant>, Instant)>,
     enable_live_io: bool,
 ) {
@@ -6348,6 +6836,29 @@ fn handle_inbound_peer_msg(
                     &samples,
                     mic_rx,
                     mic_rx_last_attempt,
+                );
+            }
+        }
+        WireMsg::SpeakerFrame {
+            sample_rate,
+            channels,
+            samples,
+            ..
+        } => {
+            if enable_live_io
+                && st.config.allow_remote_speaker
+                && !st.config.paused
+                && st.config.speaker_share_mode == SpeakerShareMode::Off
+                && st.config.speaker_receive_from_peer.as_deref() == Some(peer_id)
+            {
+                route_incoming_speaker(
+                    &st.config.speaker_output_target,
+                    st.config.speaker_rx_gain_pct,
+                    sample_rate,
+                    channels,
+                    &samples,
+                    speaker_rx,
+                    speaker_rx_last_attempt,
                 );
             }
         }

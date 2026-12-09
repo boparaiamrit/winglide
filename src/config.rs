@@ -51,6 +51,24 @@ impl CamShareMode {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum SpeakerShareMode {
+    #[default]
+    Off,
+    /// Streams this laptop's 48 kHz stereo system audio to the paired laptop's attached speaker.
+    StreamToPeer,
+}
+
+impl SpeakerShareMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::StreamToPeer => "stream_to_peer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum MicShareMode {
     #[default]
     Off,
@@ -217,6 +235,9 @@ fn default_mic_target() -> String {
 fn default_mic_source() -> String {
     "default".into()
 }
+fn default_speaker_gain() -> u16 {
+    100
+}
 
 /// User-selectable connection path preference.
 /// `Auto` follows strict priority: USB-C > Ethernet LAN > Wi-Fi Direct > Wi-Fi (BLE discovery).
@@ -322,6 +343,18 @@ pub struct AppConfig {
     #[serde(default)]
     pub cam_receive_from_peer: Option<String>,
     #[serde(default)]
+    pub speaker_share_mode: SpeakerShareMode,
+    #[serde(default)]
+    pub speaker_receive_from_peer: Option<String>,
+    #[serde(default = "default_mic_source")]
+    pub speaker_output_target: String,
+    #[serde(default = "default_true")]
+    pub speaker_mute_local: bool,
+    #[serde(default = "default_speaker_gain")]
+    pub speaker_rx_gain_pct: u16,
+    #[serde(default = "default_true")]
+    pub allow_remote_speaker: bool,
+    #[serde(default)]
     pub beam_dest: BeamDest,
     #[serde(default = "default_true")]
     pub edge_folder_drag: bool,
@@ -375,6 +408,12 @@ impl Default for AppConfig {
             cam_input_source: "default".into(),
             allow_remote_cam: true,
             cam_receive_from_peer: None,
+            speaker_share_mode: SpeakerShareMode::Off,
+            speaker_receive_from_peer: None,
+            speaker_output_target: "default".into(),
+            speaker_mute_local: true,
+            speaker_rx_gain_pct: 100,
+            allow_remote_speaker: true,
             beam_dest: BeamDest::Desktop,
             edge_folder_drag: true,
             sync_clipboard_files: false,

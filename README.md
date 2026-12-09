@@ -15,6 +15,7 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="#seamless-folder--file-drop-desktop-to-desktop">Folder Drop</a> ·
   <a href="#control-panel-named-shared-microphone-24-khz">Control Panel Mic</a> ·
+  <a href="#shared-attached-speaker-48-khz-stereo">Shared Speaker</a> ·
   <a href="#native-windows-11-shared-webcam-on-demand">Shared Webcam</a> ·
   <a href="#effortless-continuity-ble--wi-fi-direct-p2p--ac_vo-fast-lane">Continuity Fast-Lane</a> ·
   <a href="#three-laptops">Three laptops</a> ·
@@ -38,6 +39,7 @@ No Python runtime, no PyQt6 bundle, no Electron, no third-party file-transfer ap
   3. **`Ctrl+C` -> Glide -> `Ctrl+V` (`CF_HDROP` Folder Clipboard):** copy any folder/file in File Explorer on Laptop 1, glide your pointer onto Laptop 2, and press `Ctrl+V` directly onto Laptop 2's Desktop or any open Explorer window.
   4. **Native Windows 11 `Send Folder…` Picker (`IFileOpenDialog`):** select and beam up to `1 GB` per drop in `16 KiB` micro-yielded binary chunks (`0xB6`) with atomic staging and non-destructive `Folder (2)` collision safety.
 - **Zero-UAC Peer-Named Shared Microphone (`WinGlide Mic (<ComputerName>)`) & Automatic Speaker Protection.** Click **`Use <Peer>'s Mic`** on either laptop to remotely activate the other laptop's `24 kHz` microphone stream (`PROTO_CAPS_NO_SPEAKER_ECHO` Virtual-Mic-Only anti-echo engine), automatically label the Windows Sound device **`WinGlide Mic (<PeerComputerName>)` (`Shared Laptop Microphone`)** via `IPolicyConfig::SetPropertyValue` with zero UAC prompt, hide `CABLE In 16ch` clutter, and automatically restore real physical Speakers if VB-Cable ever hijacks Default Output.
+- **48 kHz Stereo Shared Attached Speaker (Zero Driver, Zero UAC).** Plug your desk speakers, DAC, monitor audio, or speakerphone into one laptop and play the other laptop's audio straight through it with 1 click (**`Play <Peer> Here`** / **`Use <Peer>'s Speaker`**). Uses Windows 10/11 WASAPI Process Loopback (excluding WinGlide's own PID for zero feedback), auto-mutes the sending laptop's built-in speakers while streaming (and restores mute automatically on stop/exit), streams unfragmented 5 ms stereo UDP packets (`0xB8`), and mixes natively alongside the host laptop's own sound.
 - **Native Windows 11 On-Demand Shared Webcam (`WinGlide Camera (<ComputerName>)`).** Share any physical webcam between laptops at **720p @ 30 fps** via a pure-Rust Windows 11 `MFCreateVirtualCamera` COM source (`winglide_vcam.dll`) that appears natively in **Zoom, Microsoft Teams, Google Meet, Chrome, Edge, OBS, and Windows Camera** — **strictly on demand**, so the sender's physical webcam LED stays **OFF** whenever idle and only wakes while an app on the receiving laptop opens the camera.
 - **Live Dual-Computer Diagnostics & Persistent Logs (`winglide.log` + `--diag`).** Syncs live `PeerDiag` telemetry (version, mic share mode, active TX/RX streams, Control Panel default mic, virtual mic status, and recent logs) across connected laptops every `3.5 s` — viewable live in **Network & System**, saved to `%LOCALAPPDATA%\winglide\winglide.log` & `peer-<name>.log`, and inspectable from PowerShell via `winglide.exe --diag`.
 - **Effortless Mac-style Continuity (`BLE` + `Wi-Fi Direct P2P` + `AC_VO` Direct UDP).** Discovers nearby Windows laptops automatically via 23-byte **Bluetooth Low Energy (`BLE`)** proximity beacons with RSSI distance (`-44 dBm · Desk Range` — even under Guest/Corporate AP Isolation!), spins up Windows' concurrent **`Microsoft Wi-Fi Direct Virtual Adapter`** (`5 GHz` Autonomous Group Owner) without dropping regular Wi-Fi internet, marks datagrams with `DSCP EF` (`0xB8` → 802.11e Hardware Voice Queue `AC_VO`), and probes all candidate paths every `1.4 s` to lock onto the lowest-microsecond link automatically.
@@ -75,6 +77,14 @@ Use one headset or studio microphone across all three Windows laptops — visibl
 2. **Choose Which Mic to Share (Sender):** On **Crossing & Input**, pick **Windows Default Mic** or lock WinGlide to any specific physical microphone (`Headset Mic`, `Realtek Array`, `USB Condenser`).
 3. **Provision & Name After the Remote Computer in Control Panel (Receiver):** Click **Setup Control Panel Mic** (or **Rename for Peer**) once on the receiving laptop — WinGlide downloads & installs the official WHQL-signed VB-Audio Virtual Cable (`VBCABLE_Driver_Pack45.zip`) if not already present, writes **`WinGlide Mic (<RemoteComputerName>)`** into `MMDevices` (`PKEY_Device_DeviceDesc`), opens `mmsys.cpl` straight to **Recording**, and auto-detects the new endpoint within `4 s` without restarting.
 4. **Sticky & Automatic Default Microphone Switching (`IPolicyConfig`) + `--diag`:** Click **Set Default Mic** or leave **Auto-Default** enabled (`CPolicyConfigClient`, zero UAC prompt). Run `winglide.exe --diag` anytime to inspect live audio endpoints, link RTT, and activity logs across **both** connected laptops.
+
+## Shared Attached Speaker (`48 kHz Stereo`)
+
+Have external speakers, a USB DAC, a Poly Sync speakerphone, or monitor speakers plugged into one laptop? Stream the other laptop's full Windows sound (YouTube, Spotify, Zoom, games, alerts) straight into that attached speaker — **zero drivers and zero UAC**:
+
+1. **1-Click From Either Laptop:** Click **`Play <Peer> Here`** on the laptop with the attached speaker (or **`Use <Peer>'s Speaker`** on the other laptop).
+2. **Automatic Local Mute & Restore:** WinGlide captures system audio via Windows **WASAPI Process Loopback** (pre-endpoint, excluding WinGlide's own PID so feedback is impossible) and automatically mutes the sending laptop's built-in speakers so you never hear double out-of-sync sound — restoring the exact previous mute state on stop, disconnect, or exit.
+3. **Sub-Millisecond UDP Fast-Lane + Live Volume Balance:** Streams unfragmented 5 ms (`960 B`) `48 kHz` Stereo PCM packets (`0xB8`) with a `0 B/s` silence gate when idle, mixes seamlessly with the host laptop's own audio, and lets you pick which physical speaker to play on (`Default Speaker` or a specific attached device) plus `50%–125%` remote volume balance.
 
 ## Native Windows 11 Shared Webcam (On-Demand)
 

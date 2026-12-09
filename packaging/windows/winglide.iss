@@ -7,10 +7,10 @@
 ; while keeping paired laptop tokens in %LOCALAPPDATA%\winglide.
 
 #ifndef AppVersion
-  #define AppVersion "0.9.0"
+  #define AppVersion "0.10.0"
 #endif
 #ifndef OutputName
-  #define OutputName "winglide-v0.9.0-windows-x64-setup"
+  #define OutputName "winglide-v0.10.0-windows-x64-setup"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\release"
@@ -46,7 +46,7 @@ CloseApplications=force
 RestartApplications=no
 
 [Messages]
-WelcomeLabel2=This installs WinGlide {#AppVersion}: control up to three Windows laptops seamlessly from one keyboard, DPI-matched mouse, native folder drag-and-drop, shared microphone, and on-demand Windows 11 virtual webcam.%n%nWinGlide starts automatically in the system tray when you sign in to Windows. No administrator rights are needed.
+WelcomeLabel2=This installs WinGlide {#AppVersion}: control up to three Windows laptops seamlessly from one keyboard, DPI-matched mouse, native folder drag-and-drop, shared microphone, shared speaker, and on-demand Windows 11 virtual webcam.%n%nWinGlide starts automatically in the system tray when you sign in to Windows. No administrator rights are needed.
 
 [Tasks]
 Name: "autostart"; Description: "Start WinGlide automatically in the system tray when Windows signs in"
