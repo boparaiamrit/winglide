@@ -69,6 +69,13 @@ pub struct PeerRuntimeStatus {
     pub transport_badge: String,
     pub monitors: Vec<MonitorRect>,
     pub proto_caps: u32,
+    /// Medium carrying the reliable encrypted TCP link (keys, clipboard, folders, mic control).
+    pub link_kind: DirectPathKind,
+    pub link_ip: String,
+    /// Medium carrying the sub-ms mouse/audio fast-lane.
+    pub fast_kind: Option<DirectPathKind>,
+    /// Every live (recently ponged) path to this laptop in priority order: `(kind, ip, rtt_ms)`.
+    pub live_paths: Vec<(DirectPathKind, String, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +124,8 @@ pub struct MeshSnapshot {
     pub lan_ip: String,
     pub bound_port: u16,
     pub local_monitors: Vec<MonitorRect>,
+    /// Active local network adapters classified USB-C / Ethernet / Wi-Fi (priority order).
+    pub local_ifaces: Vec<direct_radio::LocalIface>,
     /// `None` when input is local on this laptop; `Some(peer_id)` when driving a remote laptop.
     pub driving_peer: Option<String>,
     /// `Some(peer_id)` when another laptop currently controls this laptop.
@@ -137,6 +146,7 @@ pub struct MeshSnapshot {
     pub ble_radio_active: bool,
     pub wfd_radio_active: bool,
     pub wfd_ssid: String,
+    pub wfd_status: String,
     pub fast_udp_port: u16,
     pub pointer_calib_x1000: u32,
     pub edge_drop_portal: Option<EdgeDropPortal>,
@@ -192,6 +202,7 @@ pub enum MeshCommand {
     SetWindowsDefaultMic(String),
     RestartSelf,
     ReloadAll,
+    ReconnectPaths,
     PushUpdateToPeer(String),
     Shutdown,
 }
@@ -227,6 +238,11 @@ struct OutLinkEntry {
     status: String,
     monitors: Vec<MonitorRect>,
     peer_caps: u32,
+    /// Remote IP the reliable TCP link is connected through, plus its path tag.
+    via_ip: String,
+    via_tag: String,
+    /// Socket control handle so the coordinator can migrate the link onto a better cable path.
+    ctl: Option<TcpStream>,
 }
 
 struct InLinkEntry {
@@ -244,6 +260,9 @@ enum InternalEvent {
         paired_ids: Vec<String>,
         peer_caps: u32,
         tx: Sender<WireMsg>,
+        via_ip: String,
+        via_tag: String,
+        ctl: Option<TcpStream>,
     },
     OutLinkMsg {
         peer_id: String,
@@ -293,6 +312,8 @@ enum InternalEvent {
         wfd: bool,
         ssid: String,
         wfd_ips: Vec<String>,
+        wfd_remotes: Vec<(String, String)>,
+        wfd_status: String,
     },
     UdpFastPacket {
         src: SocketAddr,
@@ -340,6 +361,10 @@ struct SharedCore {
     glow: Option<(Side, MonitorRect, f32, bool, Instant)>,
     pair_notice: Option<(bool, String, Instant)>,
     logs: VecDeque<String>,
+    /// Every IPv4 address each paired laptop advertised, tagged `usbc | wired | wfd | udp_lan`
+    /// (from `DirectLinkOffer` + discovery beacons) and used for Type-C > LAN > Wi-Fi failover dialing.
+    peer_paths: BTreeMap<String, Vec<(String, String)>>,
+    last_link_migration: BTreeMap<String, Instant>,
 }
 
 impl SharedCore {
@@ -468,6 +493,8 @@ pub fn start_mesh(
         glow: None,
         pair_notice: None,
         logs: VecDeque::new(),
+        peer_paths: BTreeMap::new(),
+        last_link_migration: BTreeMap::new(),
     };
     core.log(format!("WinGlide ready on {lan_ip}:{bound_port}"));
     let shared = Arc::new(Mutex::new(core));
@@ -510,7 +537,17 @@ pub fn start_mesh(
             thread::Builder::new()
                 .name("winglide-udp-beacon".into())
                 .spawn(move || {
+                    let mut targets: Vec<Ipv4Addr> = vec![Ipv4Addr::BROADCAST];
+                    let mut tick = 0u32;
                     while !shutdown_b.load(Ordering::Relaxed) {
+                        // Re-scan interfaces every ~6 s so newly plugged USB-C / Ethernet cables are
+                        // announced on their own link-local subnet (169.254.255.255) within seconds.
+                        if tick % 3 == 0 {
+                            targets = direct_radio::broadcast_targets(
+                                &direct_radio::enumerate_local_ifaces(),
+                            );
+                        }
+                        tick = tick.wrapping_add(1);
                         let beacon = {
                             let st = shared_b.lock().unwrap();
                             let active_pair = st
@@ -526,8 +563,10 @@ pub fn start_mesh(
                             }
                         };
                         if let Ok(bytes) = serde_json::to_vec(&beacon) {
-                            let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), bound_port);
-                            let _ = udp_send.send_to(&bytes, target);
+                            for t in &targets {
+                                let target = SocketAddr::new(IpAddr::V4(*t), bound_port);
+                                let _ = udp_send.send_to(&bytes, target);
+                            }
                         }
                         thread::sleep(Duration::from_secs(2));
                     }
@@ -569,7 +608,8 @@ pub fn start_mesh(
             .name("winglide-dialer".into())
             .spawn(move || {
                 while !shutdown_d.load(Ordering::Relaxed) {
-                    let to_dial: Vec<(PeerEntry, String, String, u16, Vec<String>)> = {
+                    #[allow(clippy::type_complexity)]
+                    let to_dial: Vec<(PeerEntry, String, String, u16, Vec<String>, Vec<(String, String)>)> = {
                         let st = shared_d.lock().unwrap();
                         let paired = st.paired_ids();
                         st.config
@@ -582,17 +622,24 @@ pub fn start_mesh(
                                     && !st.out_links.contains_key(&p.id)
                             })
                             .map(|p| {
+                                let hosts = dial_host_order(
+                                    &p.host,
+                                    p.host_pinned,
+                                    st.peer_paths.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]),
+                                    st.config.transport_preference,
+                                );
                                 (
                                     p.clone(),
                                     st.config.machine_id.clone(),
                                     st.config.machine_name.clone(),
                                     bound_port,
                                     paired.clone(),
+                                    hosts,
                                 )
                             })
                             .collect()
                     };
-                    for (peer, my_id, my_name, my_port, paired_ids) in to_dial {
+                    for (peer, my_id, my_name, my_port, paired_ids, hosts) in to_dial {
                         let should_dial = {
                             let mut map = dial_set.lock().unwrap();
                             let ok = map
@@ -609,7 +656,8 @@ pub fn start_mesh(
                             let sht_c = Arc::clone(&shutdown_d);
                             thread::spawn(move || {
                                 run_outbound_link(
-                                    peer, my_id, my_name, my_port, paired_ids, drv_c, tx_c, sht_c,
+                                    peer, hosts, my_id, my_name, my_port, paired_ids, drv_c, tx_c,
+                                    sht_c,
                                 )
                             });
                         }
@@ -1297,9 +1345,103 @@ fn run_inbound_link(
     let _ = writer.join();
 }
 
+/// Ordered TCP dial targets for a paired laptop following strict priority
+/// (**USB-C > Ethernet LAN > Wi-Fi Direct > Wi-Fi**) or the user's preferred tier first.
+fn dial_host_order(
+    primary_host: &str,
+    pinned: bool,
+    advertised: &[(String, String)],
+    pref: crate::config::TransportPreference,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let push = |ip: &str, tag: &str, out: &mut Vec<(String, String)>| {
+        if !ip.is_empty() && ip != "127.0.0.1" && !out.iter().any(|(x, _)| x == ip) {
+            out.push((ip.to_string(), tag.to_string()));
+        }
+    };
+    let primary_tag = advertised
+        .iter()
+        .find(|(ip, _)| ip == primary_host)
+        .map(|(_, t)| t.as_str())
+        .unwrap_or("udp_lan");
+    if pinned {
+        push(primary_host, primary_tag, &mut out);
+    }
+    let mut all: Vec<(String, String)> = advertised.to_vec();
+    if !primary_host.is_empty() && !all.iter().any(|(ip, _)| ip == primary_host) {
+        all.push((primary_host.to_string(), primary_tag.to_string()));
+    }
+    all.sort_by_key(|(ip, t)| {
+        (
+            DirectPathKind::from_tag(t).effective_rank(pref),
+            if ip == primary_host { 0u8 } else { 1u8 },
+        )
+    });
+    for (ip, tag) in all {
+        push(&ip, &tag, &mut out);
+    }
+    out.truncate(6);
+    out
+}
+
+/// Happy-Eyeballs multi-path TCP connect: races every candidate in parallel, then keeps the
+/// highest-priority path that answered within a short grace window (USB-C > LAN > Wi-Fi).
+fn connect_best_path(
+    hosts: &[(String, String)],
+    port: u16,
+    timeout: Duration,
+) -> Option<(TcpStream, String, String)> {
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = mpsc::channel::<(usize, TcpStream)>();
+    let mut launched = 0usize;
+    for (idx, (host, _)) in hosts.iter().enumerate() {
+        let addr_str = format!("{host}:{port}");
+        let Some(sa) = addr_str.parse::<SocketAddr>().ok().or_else(|| {
+            addr_str.to_socket_addrs().ok().and_then(|mut it| it.next())
+        }) else {
+            continue;
+        };
+        launched += 1;
+        let tx = tx.clone();
+        thread::spawn(move || {
+            if let Ok(s) = TcpStream::connect_timeout(&sa, timeout) {
+                let _ = tx.send((idx, s));
+            }
+        });
+    }
+    drop(tx);
+    if launched == 0 {
+        return None;
+    }
+    let deadline = Instant::now() + timeout + Duration::from_millis(50);
+    let mut best: Option<(usize, TcpStream)> = None;
+    let mut grace_until: Option<Instant> = None;
+    loop {
+        let limit = grace_until.unwrap_or(deadline).min(deadline);
+        let now = Instant::now();
+        if now >= limit {
+            break;
+        }
+        match rx.recv_timeout(limit - now) {
+            Ok((idx, s)) => {
+                if best.as_ref().is_none_or(|(b, _)| idx < *b) {
+                    best = Some((idx, s));
+                }
+                if best.as_ref().is_some_and(|(b, _)| *b == 0) {
+                    break;
+                }
+                grace_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(160));
+            }
+            Err(_) => break,
+        }
+    }
+    best.map(|(idx, s)| (s, hosts[idx].0.clone(), hosts[idx].1.clone()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_outbound_link(
     peer: PeerEntry,
+    hosts: Vec<(String, String)>,
     my_id: String,
     my_name: String,
     my_port: u16,
@@ -1308,23 +1450,14 @@ fn run_outbound_link(
     ev_tx: Sender<InternalEvent>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let addr_str = format!("{}:{}", peer.host, peer.port);
-    let Ok(sock_addr) = addr_str.parse::<SocketAddr>().or_else(|_| {
-        use std::net::ToSocketAddrs;
-        addr_str
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next())
-            .ok_or(())
-    }) else {
-        let _ = ev_tx.send(InternalEvent::OutLinkDown {
-            peer_id: peer.id,
-            reason: "Unresolvable address".into(),
-        });
-        return;
+    let hosts = if hosts.is_empty() {
+        vec![(peer.host.clone(), "udp_lan".to_string())]
+    } else {
+        hosts
     };
-
-    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(1200)) else {
+    let Some((mut stream, via_ip, via_tag)) =
+        connect_best_path(&hosts, peer.port, Duration::from_millis(1100))
+    else {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
             peer_id: peer.id,
             reason: "Offline / unreachable".into(),
@@ -1455,6 +1588,9 @@ fn run_outbound_link(
         paired_ids: remote_paired,
         peer_caps: remote_caps,
         tx: out_tx.clone(),
+        via_ip,
+        via_tag,
+        ctl: stream.try_clone().ok(),
     });
 
     // Heartbeat & RTT probe thread (every 900 ms)
@@ -1606,7 +1742,7 @@ fn run_coordinator_loop(
     }
 
     // Background WinRT Continuity Radio Manager (BLE Proximity + Concurrent Wi-Fi Direct P2P)
-    let (wfd_assoc_tx, wfd_assoc_rx) = mpsc::channel::<String>();
+    let (wfd_assoc_tx, wfd_assoc_rx) = mpsc::channel::<(String, bool)>();
     if enable_live_io {
         let shared_r = Arc::clone(&shared);
         let tx_r = ev_tx.clone();
@@ -1618,21 +1754,41 @@ fn run_coordinator_loop(
                 let mut current_sig: Option<(bool, bool, bool, String)> = None;
                 let mut radios = ContinuityRadios::start_disabled();
                 let mut last_ips: Vec<String> = Vec::new();
-                let mut associated_ssids: Vec<String> = Vec::new();
+                let mut last_remotes: Vec<(String, String)> = Vec::new();
+                let mut last_status = String::new();
+                let mut last_allowed: Vec<String> = Vec::new();
+                let mut last_wfd_attempt: BTreeMap<String, Instant> = BTreeMap::new();
 
                 while !sht_r.load(Ordering::Relaxed) {
-                    let (want_ble, want_wfd, pair_active, mid, mname) = {
+                    let (want_ble, want_wfd, pair_active, mid, mname, peer_names) = {
                         let st = shared_r.lock().unwrap();
                         let pa = st
                             .pair_host
                             .as_ref()
                             .is_some_and(|p| !p.consumed && Instant::now() < p.expires_at);
+                        let names: Vec<String> = st
+                            .config
+                            .peers
+                            .iter()
+                            .flat_map(|p| {
+                                let mut v = Vec::new();
+                                if !p.name.trim().is_empty() {
+                                    v.push(p.name.trim().to_string());
+                                }
+                                let dn = p.display_name().trim();
+                                if !dn.is_empty() && !v.iter().any(|x| x.eq_ignore_ascii_case(dn)) {
+                                    v.push(dn.to_string());
+                                }
+                                v
+                            })
+                            .collect();
                         (
                             st.config.ble_discovery,
                             st.config.auto_direct_link,
                             pa,
                             st.config.machine_id.clone(),
                             st.config.machine_name.clone(),
+                            names,
                         )
                     };
                     let sig = (want_ble, want_wfd, pair_active, mname.clone());
@@ -1647,35 +1803,61 @@ fn run_coordinator_loop(
                             &lan_ip_r,
                             bound_port,
                             pair_active,
+                            peer_names.clone(),
                             move |sighting| {
                                 let _ = tx_ble.send(InternalEvent::BleSighting(sighting));
                             },
                         );
+                        last_allowed = peer_names;
                         last_ips = radios.wfd_extra_ips();
+                        last_remotes = radios.wfd_remote_ips();
+                        last_status = radios.wfd_status_text();
                         let _ = tx_r.send(InternalEvent::RadiosState {
                             ble: radios.ble_active,
                             wfd: radios.wfd_active,
                             ssid: radios.wfd_ssid.clone(),
                             wfd_ips: last_ips.clone(),
+                            wfd_remotes: last_remotes.clone(),
+                            wfd_status: last_status.clone(),
                         });
                         current_sig = Some(sig);
                     } else {
+                        if peer_names != last_allowed {
+                            radios.set_allowed_peers(peer_names.clone());
+                            last_allowed = peer_names;
+                        }
                         let fresh_ips = radios.wfd_extra_ips();
-                        if fresh_ips != last_ips {
+                        let fresh_remotes = radios.wfd_remote_ips();
+                        let fresh_status = radios.wfd_status_text();
+                        if fresh_ips != last_ips
+                            || fresh_remotes != last_remotes
+                            || fresh_status != last_status
+                        {
                             last_ips = fresh_ips.clone();
+                            last_remotes = fresh_remotes.clone();
+                            last_status = fresh_status.clone();
                             let _ = tx_r.send(InternalEvent::RadiosState {
                                 ble: radios.ble_active,
                                 wfd: radios.wfd_active,
                                 ssid: radios.wfd_ssid.clone(),
                                 wfd_ips: fresh_ips,
+                                wfd_remotes: fresh_remotes,
+                                wfd_status: fresh_status,
                             });
                         }
                     }
 
-                    while let Ok(peer_ssid) = wfd_assoc_rx.try_recv() {
-                        if !peer_ssid.is_empty() && !associated_ssids.contains(&peer_ssid) {
-                            associated_ssids.push(peer_ssid.clone());
-                            radios.try_associate_peer_wfd(&peer_ssid);
+                    while let Ok((peer_name, force)) = wfd_assoc_rx.try_recv() {
+                        if peer_name.is_empty() {
+                            continue;
+                        }
+                        let due = force
+                            || last_wfd_attempt
+                                .get(&peer_name)
+                                .is_none_or(|at| at.elapsed() >= Duration::from_secs(25));
+                        if due {
+                            last_wfd_attempt.insert(peer_name.clone(), Instant::now());
+                            radios.try_associate_peer_wfd(&peer_name);
                         }
                     }
 
@@ -1689,6 +1871,7 @@ fn run_coordinator_loop(
     let mut ble_radio_active = false;
     let mut wfd_radio_active = false;
     let mut wfd_ssid = String::new();
+    let mut wfd_status_text = String::new();
     let mut wfd_ips: Vec<String> = Vec::new();
     let mut udp_sessions: BTreeMap<String, UdpPeerSession> = BTreeMap::new();
     let mut fast_wire_scratch = Vec::with_capacity(256);
@@ -1717,6 +1900,12 @@ fn run_coordinator_loop(
     let mut rx_ole_drag: Option<file_beam::OleLiveDragSession> = None;
     let mut peer_diags: BTreeMap<String, PeerDiagReport> = BTreeMap::new();
     let mut last_diag_broadcast = Instant::now() - Duration::from_secs(3);
+    let mut last_path_scan = Instant::now() - Duration::from_secs(10);
+    let mut cached_ifaces: Vec<direct_radio::LocalIface> = if enable_live_io {
+        direct_radio::enumerate_local_ifaces()
+    } else {
+        Vec::new()
+    };
     let mut zones_dirty = true;
     let mut fullscreen_cache = (false, Instant::now() - Duration::from_secs(5));
     let mut local_dpi_cache = (driver.cursor_dpi(), Instant::now());
@@ -1865,8 +2054,44 @@ fn run_coordinator_loop(
                         st.log("Crossing resumed");
                     }
                 }
+                MeshCommand::ReconnectPaths => {
+                    if enable_live_io {
+                        cached_ifaces = direct_radio::enumerate_local_ifaces();
+                    }
+                    let mut st = shared.lock().unwrap();
+                    st.last_link_migration.clear();
+                    sync_udp_sessions(&st, &mut udp_sessions);
+                    if fast_udp_port > 0 && st.config.auto_direct_link {
+                        let offer =
+                            build_direct_offer(fast_udp_port, enable_live_io, &wfd_ips, &wfd_ssid);
+                        for l in st.out_links.values() {
+                            let _ = l.tx.send(offer.clone());
+                        }
+                        for l in st.in_links.values() {
+                            let _ = l.tx.send(offer.clone());
+                        }
+                        if let Some(ref sock) = fast_udp {
+                            let now_us = qpc_origin.elapsed().as_micros() as u64;
+                            for sess in udp_sessions.values_mut() {
+                                send_session_probes(sock, sess, now_us, &mut fast_pkt_scratch);
+                            }
+                        }
+                    }
+                    if enable_live_io && st.config.auto_direct_link {
+                        for p in &st.config.peers {
+                            if !p.name.trim().is_empty() {
+                                let _ = wfd_assoc_tx.send((p.name.clone(), true));
+                            }
+                        }
+                    }
+                    st.log("Re-scanning USB-C, Ethernet, Wi-Fi Direct, and Wi-Fi paths…");
+                    last_path_scan = Instant::now() - Duration::from_secs(4);
+                    dirty = true;
+                }
                 MeshCommand::UpdateConfig(mut next_cfg) => {
                     let mut st = shared.lock().unwrap();
+                    let pref_changed =
+                        next_cfg.transport_preference != st.config.transport_preference;
                     next_cfg.machine_id = st.config.machine_id.clone();
                     next_cfg.peers = st.config.peers.clone();
                     next_cfg.normalize();
@@ -1879,6 +2104,23 @@ fn run_coordinator_loop(
                     );
                     st.config = next_cfg;
                     let _ = st.config.save_to(&st.settings_path);
+                    if pref_changed {
+                        let pref = st.config.transport_preference;
+                        st.last_link_migration.clear();
+                        sync_udp_sessions(&st, &mut udp_sessions);
+                        if enable_live_io
+                            && pref == crate::config::TransportPreference::WifiDirect
+                        {
+                            for p in &st.config.peers {
+                                if !p.name.trim().is_empty() {
+                                    let _ = wfd_assoc_tx.send((p.name.clone(), true));
+                                }
+                            }
+                        }
+                        st.log(format!("Connection preference changed -> {}", pref.label()));
+                        last_path_scan = Instant::now() - Duration::from_secs(4);
+                        dirty = true;
+                    }
                 }
                 MeshCommand::AssignSide { peer_id, side } => {
                     let mut st = shared.lock().unwrap();
@@ -2481,28 +2723,86 @@ fn run_coordinator_loop(
                     wfd,
                     ssid,
                     wfd_ips: next_ips,
+                    wfd_remotes,
+                    wfd_status,
                 } => {
                     dirty = true;
                     let ips_changed = next_ips != wfd_ips;
                     ble_radio_active = ble;
                     wfd_radio_active = wfd;
                     wfd_ssid = ssid;
+                    wfd_status_text = wfd_status;
                     wfd_ips = next_ips;
-                    if ips_changed && fast_udp_port > 0 {
-                        let st = shared.lock().unwrap();
-                        if st.config.auto_direct_link {
-                            let offer = build_direct_offer(
-                                fast_udp_port,
-                                enable_live_io,
-                                &wfd_ips,
-                                &wfd_ssid,
-                            );
-                            for l in st.out_links.values() {
-                                let _ = l.tx.send(offer.clone());
+                    let mut st = shared.lock().unwrap();
+                    if !wfd_remotes.is_empty() {
+                        sync_udp_sessions(&st, &mut udp_sessions);
+                        let own_ips: Vec<String> = if enable_live_io {
+                            direct_radio::enumerate_local_candidate_ips(&wfd_ips)
+                                .into_iter()
+                                .map(|(ip, _)| ip)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let peer_matches: Vec<(String, String, String)> = st
+                            .config
+                            .peers
+                            .iter()
+                            .filter_map(|p| {
+                                let pname = p.name.to_ascii_lowercase();
+                                wfd_remotes.iter().find_map(|(rname, rip)| {
+                                    let rn = rname.to_ascii_lowercase();
+                                    let hit = !pname.is_empty()
+                                        && !rn.is_empty()
+                                        && (rn == pname || rn.contains(&pname) || pname.contains(&rn));
+                                    hit.then(|| (p.id.clone(), p.host.clone(), rip.clone()))
+                                })
+                            })
+                            .collect();
+                        for (pid, fallback_host, rip) in peer_matches {
+                            let entry = st.peer_paths.entry(pid.clone()).or_default();
+                            if !entry.iter().any(|(ip, _)| ip == &rip) {
+                                entry.push((rip.clone(), "wfd".into()));
                             }
-                            for l in st.in_links.values() {
-                                let _ = l.tx.send(offer.clone());
+                            if let Some(sess) = udp_sessions.get_mut(&pid) {
+                                let udp_port = sess
+                                    .candidates
+                                    .first()
+                                    .map(|(sa, _, _, _)| sa.port())
+                                    .filter(|&p| p > 0)
+                                    .unwrap_or(fast_udp_port);
+                                sess.update_candidates(
+                                    udp_port,
+                                    &[(rip, "wfd".into())],
+                                    &fallback_host,
+                                    &own_ips,
+                                    fast_udp_port,
+                                );
+                                if st.config.auto_direct_link
+                                    && let Some(ref sock) = fast_udp
+                                {
+                                    send_session_probes(
+                                        sock,
+                                        sess,
+                                        qpc_origin.elapsed().as_micros() as u64,
+                                        &mut fast_pkt_scratch,
+                                    );
+                                }
                             }
+                        }
+                    }
+                    if ips_changed && fast_udp_port > 0 && st.config.auto_direct_link {
+                        let offer = build_direct_offer(
+                            fast_udp_port,
+                            enable_live_io,
+                            &wfd_ips,
+                            &wfd_ssid,
+                        );
+                        for l in st.out_links.values() {
+                            let _ = l.tx.send(offer.clone());
+                        }
+                        for l in st.in_links.values() {
+                            let _ = l.tx.send(offer.clone());
                         }
                     }
                 }
@@ -2750,6 +3050,19 @@ fn run_coordinator_loop(
                                     peer.host = from_ip.clone();
                                     let _ = st.config.save_to(&st.settings_path);
                                 }
+                                // Learn every address a paired laptop beacons from (USB-C link-local,
+                                // Ethernet, Wi-Fi) so failover dialing can use them instantly.
+                                if st.config.peers.iter().any(|p| &p.id == mid) {
+                                    let tag = infer_remote_tag(&from_ip, &cached_ifaces);
+                                    let entry = st.peer_paths.entry(mid.clone()).or_default();
+                                    if !entry.iter().any(|(ip, _)| ip == &from_ip) {
+                                        entry.push((from_ip.clone(), tag.to_string()));
+                                        entry.sort_by_key(|(_, t)| {
+                                            DirectPathKind::from_tag(t).priority_rank()
+                                        });
+                                        entry.truncate(8);
+                                    }
+                                }
                             }
                             let existing_ble = st.nearby.get(&key).map(|r| (r.via_ble, r.wfd_active, r.rssi_dbm));
                             st.nearby.insert(
@@ -2813,6 +3126,9 @@ fn run_coordinator_loop(
                             paired_ids,
                             peer_caps,
                             tx,
+                            via_ip,
+                            via_tag,
+                            ctl,
                         } => {
                             dirty = true;
                             zones_dirty = true;
@@ -2828,6 +3144,19 @@ fn run_coordinator_loop(
                                     &wfd_ssid,
                                 ));
                             }
+                            let via_kind = DirectPathKind::from_tag(&via_tag);
+                            let via_label = via_kind.badge_label();
+                            if matches!(via_kind, DirectPathKind::UdpLanVo | DirectPathKind::TcpLan)
+                                && st.config.transport_preference != crate::config::TransportPreference::Wifi
+                                && st
+                                    .last_link_migration
+                                    .get(&peer_id)
+                                    .is_some_and(|nb| Instant::now() < *nb)
+                            {
+                                // Upgrade attempt fell back to router Wi-Fi: back off for 5 minutes.
+                                st.last_link_migration
+                                    .insert(peer_id.clone(), Instant::now() + Duration::from_secs(300));
+                            }
                             st.out_links.insert(
                                 peer_id.clone(),
                                 OutLinkEntry {
@@ -2837,11 +3166,14 @@ fn run_coordinator_loop(
                                     status: "Connected".into(),
                                     monitors,
                                     peer_caps,
+                                    via_ip: via_ip.clone(),
+                                    via_tag,
+                                    ctl,
                                 },
                             );
                             sync_udp_sessions(&st, &mut udp_sessions);
                             st.log(format!(
-                                "Connected to {name}{}",
+                                "Connected to {name} via {via_label} ({via_ip}){}",
                                 if (peer_caps & PROTO_CAPS_V050) != 0 {
                                     " (v0.5+ LiveDrag & MicDiag)"
                                 } else {
@@ -2894,21 +3226,30 @@ fn run_coordinator_loop(
                             WireMsg::DirectLinkOffer {
                                 udp_port,
                                 candidates,
-                                wfd_ssid: peer_wfd_ssid,
+                                wfd_ssid: _peer_wfd_ssid,
                             } => {
                                 sync_udp_sessions(&st, &mut udp_sessions);
-                                let fallback_host = st
+                                remember_peer_paths(&mut st, &peer_id, &candidates);
+                                let (fallback_host, peer_hostname) = st
                                     .config
                                     .peers
                                     .iter()
                                     .find(|p| p.id == peer_id)
-                                    .map(|p| p.host.clone())
+                                    .map(|p| (p.host.clone(), p.name.clone()))
                                     .unwrap_or_default();
+                                let has_cable_candidate = candidates
+                                    .iter()
+                                    .any(|(_, t)| DirectPathKind::from_tag(t).is_cable());
+                                let should_init_wfd = st.config.machine_id < peer_id
+                                    || st.config.transport_preference
+                                        == crate::config::TransportPreference::WifiDirect;
                                 if enable_live_io
                                     && st.config.auto_direct_link
-                                    && !peer_wfd_ssid.is_empty()
+                                    && should_init_wfd
+                                    && !has_cable_candidate
+                                    && !peer_hostname.is_empty()
                                 {
-                                    let _ = wfd_assoc_tx.send(peer_wfd_ssid);
+                                    let _ = wfd_assoc_tx.send((peer_hostname, false));
                                 }
                                 if let Some(sess) = udp_sessions.get_mut(&peer_id) {
                                     let own_ips: Vec<String> = if enable_live_io {
@@ -3222,21 +3563,30 @@ fn run_coordinator_loop(
                                 WireMsg::DirectLinkOffer {
                                     udp_port,
                                     candidates,
-                                    wfd_ssid: peer_wfd_ssid,
+                                    wfd_ssid: _peer_wfd_ssid,
                                 } => {
                                     sync_udp_sessions(&st, &mut udp_sessions);
-                                    let fallback_host = st
+                                    remember_peer_paths(&mut st, &peer_id, &candidates);
+                                    let (fallback_host, peer_hostname) = st
                                         .config
                                         .peers
                                         .iter()
                                         .find(|p| p.id == peer_id)
-                                        .map(|p| p.host.clone())
+                                        .map(|p| (p.host.clone(), p.name.clone()))
                                         .unwrap_or_default();
+                                    let has_cable_candidate = candidates
+                                        .iter()
+                                        .any(|(_, t)| DirectPathKind::from_tag(t).is_cable());
+                                    let should_init_wfd = st.config.machine_id < peer_id
+                                        || st.config.transport_preference
+                                            == crate::config::TransportPreference::WifiDirect;
                                     if enable_live_io
                                         && st.config.auto_direct_link
-                                        && !peer_wfd_ssid.is_empty()
+                                        && should_init_wfd
+                                        && !has_cable_candidate
+                                        && !peer_hostname.is_empty()
                                     {
-                                        let _ = wfd_assoc_tx.send(peer_wfd_ssid);
+                                        let _ = wfd_assoc_tx.send((peer_hostname, false));
                                     }
                                     if let Some(sess) = udp_sessions.get_mut(&peer_id) {
                                         let own_ips: Vec<String> = if enable_live_io {
@@ -4272,6 +4622,115 @@ fn run_coordinator_loop(
             }
         }
 
+        // Periodic path maintenance (every 4 s): detect plugged/unplugged USB-C & Ethernet cables,
+        // re-advertise addresses, and migrate the reliable link by strict priority
+        // **USB-C > Ethernet LAN > Wi-Fi Direct > Wi-Fi** (BLE stays discovery-only).
+        if enable_live_io && last_path_scan.elapsed() >= Duration::from_secs(4) {
+            last_path_scan = Instant::now();
+            let fresh_ifaces = direct_radio::enumerate_local_ifaces();
+            // Compare addresses & path kinds only — Wi-Fi link speed fluctuates constantly.
+            let path_key = |v: &[direct_radio::LocalIface]| -> Vec<(String, u8, &'static str)> {
+                v.iter().map(|i| (i.ip.clone(), i.prefix, i.tag)).collect()
+            };
+            let ifaces_changed = path_key(&fresh_ifaces) != path_key(&cached_ifaces);
+            if !ifaces_changed {
+                // Keep displayed link speeds fresh without logging or re-offering.
+                cached_ifaces = fresh_ifaces.clone();
+            }
+            if ifaces_changed {
+                cached_ifaces = fresh_ifaces;
+                dirty = true;
+            }
+            let mut st = shared.lock().unwrap();
+            if ifaces_changed {
+                if fast_udp_port > 0 && st.config.auto_direct_link {
+                    let offer =
+                        build_direct_offer(fast_udp_port, enable_live_io, &wfd_ips, &wfd_ssid);
+                    for l in st.out_links.values() {
+                        let _ = l.tx.send(offer.clone());
+                    }
+                    for l in st.in_links.values() {
+                        let _ = l.tx.send(offer.clone());
+                    }
+                }
+                st.log(format!(
+                    "Network paths changed: {}",
+                    summarize_ifaces(&cached_ifaces)
+                ));
+            }
+
+            let beam_busy = active_beam.is_some() || tx_live_drag.is_some();
+            if !beam_busy {
+                let now = Instant::now();
+                let pref = st.config.transport_preference;
+                let mut to_migrate: Vec<(String, String, String)> = Vec::new();
+                for (pid, l) in &st.out_links {
+                    let cur_kind = DirectPathKind::from_tag(&l.via_tag);
+                    let cur_rank = cur_kind.effective_rank(pref);
+                    let (Some(paths), Some(sess)) = (st.peer_paths.get(pid), udp_sessions.get(pid))
+                    else {
+                        continue;
+                    };
+                    // If currently on router Wi-Fi with no cable and no live WFD path yet, keep
+                    // nudging Wi-Fi Direct association (initiator side) so it upgrades automatically.
+                    let has_better_than_wifi = paths.iter().any(|(ip, tag)| {
+                        DirectPathKind::from_tag(tag).priority_rank() < DirectPathKind::UdpLanVo.priority_rank()
+                            && sess.has_live_path_to(ip)
+                    });
+                    if enable_live_io
+                        && st.config.auto_direct_link
+                        && !has_better_than_wifi
+                        && pref != crate::config::TransportPreference::Wifi
+                        && (st.config.machine_id < *pid
+                            || pref == crate::config::TransportPreference::WifiDirect)
+                        && let Some(pname) = st
+                            .config
+                            .peers
+                            .iter()
+                            .find(|p| &p.id == pid)
+                            .map(|p| p.name.clone())
+                            .filter(|n| !n.is_empty())
+                    {
+                        let _ = wfd_assoc_tx.send((pname, false));
+                    }
+                    if st.driving_peer.as_deref() == Some(pid.as_str())
+                        || st.driven_by.as_ref().is_some_and(|(id, _)| id == pid)
+                        || st.last_link_migration.get(pid).is_some_and(|nb| now < *nb)
+                    {
+                        continue;
+                    }
+                    if let Some((ip, tag)) = paths
+                        .iter()
+                        .filter(|(ip, tag)| {
+                            let k = DirectPathKind::from_tag(tag);
+                            k.effective_rank(pref) < cur_rank && sess.has_live_path_to(ip)
+                        })
+                        .min_by_key(|(_, tag)| DirectPathKind::from_tag(tag).effective_rank(pref))
+                    {
+                        to_migrate.push((pid.clone(), ip.clone(), tag.clone()));
+                    }
+                }
+                for (pid, ip, tag) in to_migrate {
+                    st.last_link_migration
+                        .insert(pid.clone(), now + Duration::from_secs(20));
+                    let name = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == pid)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| "peer".into());
+                    if let Some(ctl) = st.out_links.get(&pid).and_then(|l| l.ctl.as_ref()) {
+                        let _ = ctl.shutdown(std::net::Shutdown::Both);
+                    }
+                    st.log(format!(
+                        "Moving link to {name} onto {} ({ip})",
+                        DirectPathKind::from_tag(&tag).badge_label()
+                    ));
+                }
+            }
+        }
+
         // 5. Periodic cleanup & Snapshot publish for GPUI
         let live_meters = mic_tx.is_some() || mic_rx.is_some();
         let sync_interval = if live_meters {
@@ -4333,6 +4792,18 @@ fn run_coordinator_loop(
                     } else {
                         String::new()
                     };
+                    let live_paths: Vec<(DirectPathKind, String, f32)> = udp_sessions
+                        .get(&p.id)
+                        .map(|s| {
+                            s.live_paths()
+                                .into_iter()
+                                .map(|(sa, k, rtt)| (k, sa.ip().to_string(), rtt as f32 / 1000.0))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let (link_kind, link_ip) = out
+                        .map(|l| (DirectPathKind::from_tag(&l.via_tag), l.via_ip.clone()))
+                        .unwrap_or_default();
                     let status_text = if !p.send_enabled && !p.allow_drive {
                         "Directions off".into()
                     } else if st.driving_peer.as_deref() == Some(p.id.as_str()) {
@@ -4362,6 +4833,10 @@ fn run_coordinator_loop(
                                 .map(|l| l.peer_caps)
                                 .or_else(|| st.in_links.get(&p.id).map(|l| l.peer_caps))
                                 .unwrap_or(0),
+                            link_kind,
+                            link_ip,
+                            fast_kind: fast_target.map(|(_, k, _)| k),
+                            live_paths,
                         },
                     );
                 }
@@ -4413,6 +4888,7 @@ fn run_coordinator_loop(
                     snap.revision = snap_rev;
                     snap.config = st.config.clone();
                     snap.local_monitors = cached_monitors.clone();
+                    snap.local_ifaces = cached_ifaces.clone();
                     snap.driving_peer = st.driving_peer.clone();
                     snap.driven_by_peer = st.driven_by.as_ref().map(|(id, _)| id.clone());
                     snap.peer_status = peer_status;
@@ -4445,6 +4921,7 @@ fn run_coordinator_loop(
                     snap.ble_radio_active = ble_radio_active;
                     snap.wfd_radio_active = wfd_radio_active;
                     snap.wfd_ssid = wfd_ssid.clone();
+                    snap.wfd_status = wfd_status_text.clone();
                     snap.fast_udp_port = fast_udp_port;
                     snap.pointer_calib_x1000 =
                         capture_ctl.calibrated_gain_x1000.load(Ordering::Relaxed);
@@ -4490,7 +4967,54 @@ fn sync_udp_sessions(st: &SharedCore, sessions: &mut BTreeMap<String, UdpPeerSes
         {
             sessions.insert(p.id.clone(), sess);
         }
+        if let Some(sess) = sessions.get_mut(&p.id) {
+            sess.set_preference(st.config.transport_preference);
+        }
     }
+}
+
+/// Store the authoritative address list a paired laptop advertised (`DirectLinkOffer`).
+fn remember_peer_paths(st: &mut SharedCore, peer_id: &str, candidates: &[(String, String)]) {
+    let mut list: Vec<(String, String)> = candidates
+        .iter()
+        .filter(|(ip, _)| !ip.is_empty() && ip != "127.0.0.1")
+        .cloned()
+        .collect();
+    list.sort_by_key(|(_, t)| DirectPathKind::from_tag(t).priority_rank());
+    list.truncate(8);
+    if !list.is_empty() {
+        st.peer_paths.insert(peer_id.to_string(), list);
+    }
+}
+
+/// Infer which medium a remote address is reachable over from our own interface subnets.
+fn infer_remote_tag(remote_ip: &str, ifaces: &[direct_radio::LocalIface]) -> &'static str {
+    let Ok(rip) = remote_ip.parse::<Ipv4Addr>() else {
+        return "udp_lan";
+    };
+    for i in ifaces {
+        if let Ok(lip) = i.ip.parse::<Ipv4Addr>()
+            && i.prefix > 0
+            && i.prefix <= 32
+        {
+            let mask: u32 = u32::MAX << (32 - i.prefix as u32);
+            if (u32::from(lip) & mask) == (u32::from(rip) & mask) {
+                return i.tag;
+            }
+        }
+    }
+    "udp_lan"
+}
+
+fn summarize_ifaces(ifaces: &[direct_radio::LocalIface]) -> String {
+    if ifaces.is_empty() {
+        return "no active network adapters".into();
+    }
+    ifaces
+        .iter()
+        .map(|i| format!("{} {}", i.kind().short_label(), i.ip))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn build_direct_offer(

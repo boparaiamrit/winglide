@@ -17,12 +17,14 @@ mod overlay;
 mod protocol;
 mod tray;
 mod ui;
+mod updater;
 mod win_input;
 
 // GPUI's `actions!` macro expands `gpui::`; alias `gpui_kit` as `gpui` just like `tez-app` & `voicebar`.
 extern crate gpui_kit as gpui;
 
 use crate::config::{AppConfig, INSTANCE_PORT, set_autostart};
+use crate::direct_radio::DirectPathKind;
 use crate::mesh::{MeshCommand, MeshHandle, MeshSnapshot};
 use crate::overlay::GlowWindowState;
 use crate::tray::{Tray, TrayAction, TrayMood};
@@ -70,6 +72,7 @@ pub struct AppState {
     pub last_seen_rev: u64,
     pub toast: Option<Toast>,
     pub toast_seq: u64,
+    pub update_label: String,
 }
 impl Global for AppState {}
 
@@ -397,6 +400,7 @@ fn start_ui_loop(cx: &mut App) {
                         }
                         TrayAction::ToggleAutostart => toggle_autostart(cx),
                         TrayAction::OpenDataFolder => config::open_folder(&config::data_dir()),
+                        TrayAction::UpdateClicked => updater::on_update_clicked(),
                         TrayAction::Quit => {
                             send_cmd(cx, MeshCommand::Shutdown);
                             cx.quit();
@@ -523,6 +527,31 @@ fn start_ui_loop(cx: &mut App) {
 
                 if tick % 20 == 0 {
                     apply_theme(cx, false);
+                }
+
+                // Automatic GitHub updates: refresh status text and install silently when idle.
+                if tick % 12 == 0 && !std::env::args().any(|a| a == "--demo-state") {
+                    let lbl = updater::status().label();
+                    if lbl != app(cx).update_label {
+                        cx.global_mut::<AppState>().update_label = lbl;
+                        cx.refresh_windows();
+                    }
+                    let tray_lbl = updater::tray_label();
+                    if let Some(tray) = cx.global_mut::<TrayGlobal>().0.as_mut() {
+                        tray.sync_update(&tray_lbl);
+                    }
+                    let s = &app(cx).snap;
+                    let busy = s.driving_peer.is_some()
+                        || s.driven_by_peer.is_some()
+                        || s.active_beam.is_some()
+                        || s.live_drag_ghost.is_some();
+                    let auto = s.config.auto_update;
+                    let autostart = app(cx).autostart;
+                    if let Some(v) = updater::maybe_install(busy, auto, autostart) {
+                        notify(cx, ui::Tone::Info, format!("Updating WinGlide to v{v}…"));
+                        send_cmd(cx, MeshCommand::Shutdown);
+                        cx.quit();
+                    }
                 }
             });
 
@@ -721,6 +750,9 @@ fn main() {
     } else {
         config::sync_autostart_on_boot(&initial_snap.config)
     };
+    if !demo_mode {
+        updater::start(initial_snap.config.auto_update, config::data_dir());
+    }
 
     application().with_assets(assets::AllAssets).run(move |cx| {
         init(cx);
@@ -757,6 +789,7 @@ fn main() {
             last_seen_rev: 0,
             toast: None,
             toast_seq: 0,
+            update_label: updater::status().label(),
         });
         cx.set_global(GlowWindowState {
             handle: None,
@@ -872,11 +905,31 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             connected_out: true,
             connected_in: true,
             accepts_input: true,
-            rtt_ms: Some(0.3),
+            rtt_ms: Some(0.18),
             status_text: "Connected · Ready".into(),
-            transport_badge: "Wi-Fi Direct P2P".into(),
-            monitors: vec![MonitorRect::primary_fallback()],
+            transport_badge: DirectPathKind::UsbCable.badge_label().into(),
+            monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1600,
+                },
+                MonitorRect {
+                    x: -2560,
+                    y: -120,
+                    width: 2560,
+                    height: 1440,
+                },
+            ],
             proto_caps: crate::protocol::PROTO_CAPS_V050,
+            link_kind: DirectPathKind::UsbCable,
+            link_ip: "169.254.41.7".into(),
+            fast_kind: Some(DirectPathKind::UsbCable),
+            live_paths: vec![
+                (DirectPathKind::UsbCable, "169.254.41.7".into(), 0.18),
+                (DirectPathKind::UdpLanVo, "192.168.1.24".into(), 3.9),
+            ],
         },
     );
     s.peer_status.insert(
@@ -885,13 +938,59 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             connected_out: true,
             connected_in: true,
             accepts_input: true,
-            rtt_ms: Some(0.4),
+            rtt_ms: Some(0.41),
             status_text: "Connected · Ready".into(),
-            transport_badge: "Direct UDP · AC_VO".into(),
-            monitors: vec![MonitorRect::primary_fallback(), MonitorRect::primary_fallback()],
+            transport_badge: DirectPathKind::DirectWired.badge_label().into(),
+            monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1200,
+                },
+                MonitorRect {
+                    x: 1920,
+                    y: -240,
+                    width: 2560,
+                    height: 1440,
+                },
+            ],
             proto_caps: crate::protocol::PROTO_CAPS_V050,
+            link_kind: DirectPathKind::DirectWired,
+            link_ip: "192.168.1.38".into(),
+            fast_kind: Some(DirectPathKind::DirectWired),
+            live_paths: vec![
+                (DirectPathKind::DirectWired, "192.168.1.38".into(), 0.41),
+                (DirectPathKind::WifiDirectP2p, "192.168.137.12".into(), 1.6),
+            ],
         },
     );
+    s.local_ifaces = vec![
+        crate::direct_radio::LocalIface {
+            ip: "169.254.12.90".into(),
+            prefix: 16,
+            tag: "usbc",
+            name: "Ethernet 3".into(),
+            desc: "USB4(TM) P2P Network Adapter".into(),
+            speed_mbps: 20_000,
+        },
+        crate::direct_radio::LocalIface {
+            ip: "192.168.1.15".into(),
+            prefix: 24,
+            tag: "wired",
+            name: "Ethernet".into(),
+            desc: "Realtek Gaming 2.5GbE Family Controller".into(),
+            speed_mbps: 2_500,
+        },
+        crate::direct_radio::LocalIface {
+            ip: "192.168.1.16".into(),
+            prefix: 24,
+            tag: "udp_lan",
+            name: "Wi-Fi".into(),
+            desc: "Intel(R) Wi-Fi 7 BE200 320MHz".into(),
+            speed_mbps: 2_882,
+        },
+    ];
     s.active_pair_code = Some(PairSessionView {
         pin: "482910".into(),
         pair_id: String::new(),
@@ -1014,6 +1113,29 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         s.audio_inventory.virtual_mic_is_default,
         s.audio_inventory.detected_virtual_cable
     ));
+    out.push_str(&format!(
+        "\n--- Network Paths (mode: {} | priority: USB-C > LAN > Wi-Fi Direct > Wi-Fi > BLE discovery) ---\n",
+        s.config.transport_preference.label()
+    ));
+    out.push_str(&format!(
+        "  Wi-Fi Direct: active={} | status='{}'\n",
+        s.wfd_radio_active,
+        if s.wfd_status.is_empty() { "idle" } else { &s.wfd_status }
+    ));
+    if s.local_ifaces.is_empty() {
+        out.push_str("  (no active adapters detected)\n");
+    }
+    for i in &s.local_ifaces {
+        out.push_str(&format!(
+            "  * {:<9} {}/{} {} ({}) {} Mbps\n",
+            i.kind().short_label(),
+            i.ip,
+            i.prefix,
+            i.name,
+            i.desc,
+            i.speed_mbps
+        ));
+    }
     out.push_str("\n--- Paired Laptops & Links ---\n");
     for p in &s.config.peers {
         let st = s.peer_status.get(&p.id).cloned().unwrap_or_default();
@@ -1031,6 +1153,26 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
             st.transport_badge,
             st.proto_caps
         ));
+        if st.connected_out {
+            out.push_str(&format!(
+                "    link: {} ({}) | fast-lane: {}\n",
+                st.link_kind.badge_label(),
+                st.link_ip,
+                st.fast_kind.map(|k| k.badge_label()).unwrap_or("TCP only")
+            ));
+        }
+        for (k, ip, rtt) in &st.live_paths {
+            out.push_str(&format!("    path: {:<12} {ip} {rtt:.2} ms\n", k.short_label()));
+        }
+        if !st.monitors.is_empty() {
+            let mons: Vec<String> = st
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| format!("D{} {}x{}@({},{})", i + 1, m.width, m.height, m.x, m.y))
+                .collect();
+            out.push_str(&format!("    screens: {}\n", mons.join(" | ")));
+        }
         if let Some(d) = s.peer_diags.get(&p.id) {
             out.push_str(&format!(
                 "    [Remote Diag v{}] mic_mode={} tx={}({}) rx={}({}) default_mic='{}' virtual_mic={:?}(def={})\n",

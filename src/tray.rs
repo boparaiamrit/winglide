@@ -23,6 +23,7 @@ pub enum TrayAction {
     OpenLatestReceived,
     ToggleAutostart,
     OpenDataFolder,
+    UpdateClicked,
     Quit,
 }
 
@@ -44,6 +45,8 @@ pub struct Tray {
     shown_peers: Vec<(String, String, bool)>,
     folder_id: MenuId,
     quit_id: MenuId,
+    update_item: MenuItem,
+    last_update_label: String,
 }
 
 /// Generate a crisp 32x32 RGBA tray icon depicting three linked widescreen laptops.
@@ -141,6 +144,7 @@ impl Tray {
         let pause_item = CheckMenuItem::new("Pause Edge Crossing", true, paused, None);
         let autostart_item = CheckMenuItem::new("Start at Windows Sign-In", true, autostart_on, None);
         let folder = MenuItem::new("Open Settings Folder", true, None);
+        let update_item = MenuItem::new("Check for Updates", true, None);
         let quit = MenuItem::new("Quit WinGlide", true, None);
 
         let _ = menu.append_items(&[
@@ -154,6 +158,7 @@ impl Tray {
             &pause_item,
             &autostart_item,
             &PredefinedMenuItem::separator(),
+            &update_item,
             &folder,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -185,7 +190,17 @@ impl Tray {
             shown_peers: Vec::new(),
             folder_id: folder.id().clone(),
             quit_id: quit.id().clone(),
+            update_item,
+            last_update_label: String::new(),
         })
+    }
+
+    /// Keep the tray "Check for Updates" entry in sync with the background updater.
+    pub fn sync_update(&mut self, label: &str) {
+        if label != self.last_update_label {
+            self.update_item.set_text(label);
+            self.last_update_label = label.to_string();
+        }
     }
 
     pub fn sync(
@@ -282,6 +297,8 @@ impl Tray {
                 out.push(TrayAction::ToggleAutostart);
             } else if id == self.folder_id {
                 out.push(TrayAction::OpenDataFolder);
+            } else if id == *self.update_item.id() {
+                out.push(TrayAction::UpdateClicked);
             } else if id == self.quit_id {
                 out.push(TrayAction::Quit);
             } else if let Some((_, pid, _)) = self

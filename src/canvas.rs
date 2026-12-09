@@ -15,12 +15,14 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 pub const CANVAS_W: f32 = 780.0;
-pub const CANVAS_H: f32 = 366.0;
-pub const PEER_TILE_W: f32 = 156.0;
-pub const PEER_TILE_H: f32 = 72.0;
-const SNAP_GAP_X: f32 = 46.0;
-const SNAP_GAP_Y: f32 = 32.0;
-const MAGNET_RADIUS: f32 = 130.0;
+pub const CANVAS_H: f32 = 440.0;
+pub const PEER_TILE_W: f32 = 208.0;
+pub const PEER_TILE_H: f32 = 120.0;
+/// Height of the proportional mini-map of a paired laptop's own screens inside its tile.
+const SCREENS_AREA_H: f32 = 52.0;
+const SNAP_GAP_X: f32 = 40.0;
+const SNAP_GAP_Y: f32 = 30.0;
+const MAGNET_RADIUS: f32 = 140.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DragSession {
@@ -222,7 +224,7 @@ pub fn resolve_peer_slot(
     }
     // Parked in the Shortcut-Only corner dock
     let px = CANVAS_W - PEER_TILE_W - 16.0;
-    let py = (CANVAS_H - PEER_TILE_H - 14.0 - (unassigned_rank as f32 * 84.0)).max(14.0);
+    let py = (CANVAS_H - PEER_TILE_H - 72.0 - (unassigned_rank as f32 * (PEER_TILE_H + 10.0))).max(14.0);
     (None, (px, py))
 }
 
@@ -579,6 +581,100 @@ fn render_connector_cable(
     }
 
     div().children(els).into_any_element()
+}
+
+/// Proportional mini-map of a paired laptop's OWN screens (built-in panel + external monitors) in
+/// their real Windows Display Settings arrangement, highlighting the wall the cursor enters through.
+fn render_peer_screens(
+    p: &Pal,
+    monitors: &[MonitorRect],
+    entry_side: Option<Side>,
+    area_w: f32,
+    area_h: f32,
+    active: bool,
+) -> Div {
+    let fallback = [MonitorRect::primary_fallback()];
+    let known = !monitors.is_empty();
+    let mons = if known { monitors } else { &fallback };
+    let union = MonitorRect::union(mons);
+    let gap = 2.0f32;
+    let scale = ((area_w - 4.0) / union.width.max(1) as f32)
+        .min((area_h - 4.0) / union.height.max(1) as f32);
+    let total_w = union.width as f32 * scale;
+    let total_h = union.height as f32 * scale;
+    let ox = (area_w - total_w) * 0.5;
+    let oy = (area_h - total_h) * 0.5;
+
+    let mut map = div().relative().w(px(area_w)).h(px(area_h)).flex_none();
+    for (i, m) in mons.iter().enumerate() {
+        let x = ox + (m.x - union.x) as f32 * scale + gap * 0.5;
+        let y = oy + (m.y - union.y) as f32 * scale + gap * 0.5;
+        let w = (m.width as f32 * scale - gap).max(10.0);
+        let h = (m.height as f32 * scale - gap).max(8.0);
+        let primary = m.x == 0 && m.y == 0;
+        let border = if active {
+            p.accent
+        } else if primary {
+            p.accent_hi
+        } else {
+            p.line2
+        };
+        let mut scr = div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(border)
+            .bg(if active { p.accent_soft } else { p.surface })
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(if primary { p.accent_text } else { p.text2 })
+                    .child(if known {
+                        format!("D{}", i + 1)
+                    } else {
+                        "D?".to_string()
+                    }),
+            )
+            .when(known && w >= 54.0 && h >= 24.0, |d| {
+                d.child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(8.5))
+                        .text_color(p.text3)
+                        .child(format!("{}×{}", m.width, m.height)),
+                )
+            });
+        if let Some(side) = entry_side {
+            let probe = match side {
+                Side::Left => (m.x, m.y + m.height / 2),
+                Side::Right => (m.right(), m.y + m.height / 2),
+                Side::Top => (m.x + m.width / 2, m.y),
+                Side::Bottom => (m.x + m.width / 2, m.bottom()),
+            };
+            if known && at_outer_edge_scoped(mons, probe, side, Some(i)) {
+                let bar = div().absolute().bg(p.green);
+                scr = scr.child(match side {
+                    Side::Left => bar.left_0().top_0().bottom_0().w(px(3.)),
+                    Side::Right => bar.right_0().top_0().bottom_0().w(px(3.)),
+                    Side::Top => bar.left_0().right_0().top_0().h(px(3.)),
+                    Side::Bottom => bar.left_0().right_0().bottom_0().h(px(3.)),
+                });
+            }
+        }
+        map = map.child(scr);
+    }
+    map
 }
 
 pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
@@ -980,6 +1076,19 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
         } else {
             "Shortcut".to_string()
         };
+        // Where the cursor lands on this laptop: its outer wall FACING This PC (e.g. docked on our
+        // Left => we enter on its Right wall), highlighted on its own monitors in the mini-map.
+        let entry_side = docked_slot.map(|s| s.side.opposite());
+        let link_chip = st.connected_out.then(|| {
+            (
+                st.fast_kind.unwrap_or(st.link_kind),
+                st.rtt_ms,
+            )
+        });
+        let screens_lbl = match st.monitors.len() {
+            0 | 1 => "1 screen".to_string(),
+            n => format!("{n} screens"),
+        };
 
         let pid_down = peer.id.clone();
         let pid_glide = peer.id.clone();
@@ -1051,6 +1160,7 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                 })
                 .child(
                     div()
+                        .h(px(17.))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1072,42 +1182,83 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                                         .child(edge_tag),
                                 ),
                         )
-                        .when(st.monitors.len() > 1, |d| {
+                        .when_some(link_chip, |d, (kind, rtt)| {
+                            let (fg, bg) = if kind.is_cable() {
+                                (pp.green, pp.green_soft)
+                            } else {
+                                (pp.blue, pp.blue_soft)
+                            };
                             d.child(
                                 div()
-                                    .font_family(MONO)
-                                    .text_size(px(10.))
-                                    .text_color(p.text3)
-                                    .child(format!("{}x mon", st.monitors.len())),
+                                    .h(px(17.))
+                                    .px(px(5.))
+                                    .rounded(px(5.))
+                                    .bg(bg)
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .child(icon(kind.icon_name(), 10., fg))
+                                    .child(
+                                        div()
+                                            .font_family(MONO)
+                                            .text_size(px(9.5))
+                                            .text_color(fg)
+                                            .whitespace_nowrap()
+                                            .child(match rtt {
+                                                Some(ms) => format!("{} {:.1}ms", kind.short_label(), ms),
+                                                None => kind.short_label().to_string(),
+                                            }),
+                                    ),
                             )
                         }),
                 )
+                .child(render_peer_screens(
+                    p,
+                    &st.monitors,
+                    entry_side,
+                    PEER_TILE_W - 20.0,
+                    SCREENS_AREA_H,
+                    is_driving,
+                ))
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text)
-                        .truncate()
-                        .child(peer.display_name().to_string()),
-                )
-                .child(
-                    div()
+                        .h(px(20.))
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
-                                .font_family(MONO)
-                                .text_size(px(10.5))
-                                .text_color(p.text3)
-                                .truncate()
-                                .child(peer.host.clone()),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .truncate()
+                                        .child(peer.display_name().to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(MONO)
+                                        .text_size(px(9.5))
+                                        .text_color(p.text3)
+                                        .child(screens_lbl),
+                                ),
                         )
                         .when(can_glide, |d| {
                             d.child(
                                 div()
                                     .id(sid(format!("tile-go-{}", peer.id)))
+                                    .flex_none()
                                     .px(px(6.))
                                     .py(px(1.5))
                                     .rounded(px(4.))

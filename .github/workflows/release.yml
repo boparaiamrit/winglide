@@ -50,6 +50,9 @@ jobs:
           & $iscc /Q "/DAppVersion=$ver" "/DOutputName=winglide-$v-windows-x64-setup" packaging\windows\winglide.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Copy-Item "dist\winglide-$v-windows-x64-setup.exe" .
+          $exe = Get-Item "winglide-*-setup.exe" | Select-Object -First 1
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$($exe.Name).sha256" -Value "$hash  $($exe.Name)" -NoNewline
 
       - name: Installer smoke test (install, version check, Start menu, uninstall)
         shell: pwsh
@@ -76,6 +79,7 @@ jobs:
           path: |
             winglide-*.zip
             winglide-*-setup.exe
+            winglide-*-setup.exe.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -86,4 +90,5 @@ jobs:
           files: |
             winglide-*.zip
             winglide-*-setup.exe
+            winglide-*-setup.exe.sha256
           generate_release_notes: true

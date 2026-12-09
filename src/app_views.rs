@@ -2194,6 +2194,441 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
 // Page 4: System & Logs (1-Click Reload, Peer Sync & Clean Logs)
 // =========================================================================
 
+/// Live transport view: priority ladder, local adapters (USB-C / Ethernet / Wi-Fi), per-laptop
+/// live paths, Type-C cable guidance, and a 1-click elevated firewall fix for cable networks.
+fn connection_paths_card(p: &Pal, snap: &MeshSnapshot) -> Div {
+    use crate::direct_radio::DirectPathKind;
+    let pp = *p;
+    let port = snap.bound_port;
+    let has_usbc = snap
+        .local_ifaces
+        .iter()
+        .any(|i| i.kind() == DirectPathKind::UsbCable);
+
+    let ladder: [(&str, &str, bool); 5] = [
+        ("usb", "USB-C", true),
+        ("ethernet-port", "Ethernet LAN", true),
+        ("radio-tower", "Wi-Fi Direct", false),
+        ("wifi", "Wi-Fi", false),
+        ("bluetooth", "Bluetooth (find)", false),
+    ];
+    let mut ladder_row = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+    for (i, (ic, label, cable)) in ladder.iter().enumerate() {
+        if i > 0 {
+            ladder_row = ladder_row.child(icon("chevron-right", 12., pp.text3));
+        }
+        let (fg, bg) = if *cable {
+            (pp.green, pp.green_soft)
+        } else {
+            (pp.text2, pp.surface3)
+        };
+        ladder_row = ladder_row.child(
+            div()
+                .h(px(24.))
+                .px(px(8.))
+                .rounded_full()
+                .bg(bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .child(icon(ic, 12., fg))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(*label),
+                ),
+        );
+    }
+
+    let iface_rows: Vec<AnyElement> = if snap.local_ifaces.is_empty() {
+        vec![muted(p, "No active network adapters detected").into_any_element()]
+    } else {
+        snap.local_ifaces
+            .iter()
+            .map(|i| {
+                let k = i.kind();
+                let (fg, bg) = if k.is_cable() {
+                    (pp.green, pp.green_soft)
+                } else {
+                    (pp.blue, pp.blue_soft)
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .flex_none()
+                            .rounded(px(7.))
+                            .bg(bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(k.icon_name(), 14., fg)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pp.text)
+                                    .child(if i.name.eq_ignore_ascii_case(k.short_label()) {
+                                        k.short_label().to_string()
+                                    } else {
+                                        format!("{} · {}", k.short_label(), i.name)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pp.text3)
+                                    .truncate()
+                                    .child(i.desc.clone()),
+                            ),
+                    )
+                    .when(i.is_link_local(), |d| d.child(pill(p, Tone::Ok, "Direct cable", false)))
+                    .child(chip(p, format!("{}/{}", i.ip, i.prefix)))
+                    .when(i.speed_mbps > 0, |d| {
+                        d.child(chip(
+                            p,
+                            if i.speed_mbps >= 1000 {
+                                format!("{:.1} Gbps", i.speed_mbps as f32 / 1000.0)
+                            } else {
+                                format!("{} Mbps", i.speed_mbps)
+                            },
+                        ))
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    };
+
+    let peer_rows: Vec<AnyElement> = snap
+        .config
+        .peers
+        .iter()
+        .map(|peer| {
+            let st = snap.peer_status.get(&peer.id).cloned().unwrap_or_default();
+            let mut chips = div().flex().flex_row().flex_wrap().items_center().gap(px(6.));
+            if st.live_paths.is_empty() {
+                chips = chips.child(muted(
+                    p,
+                    if st.connected_out {
+                        "Measuring paths…"
+                    } else {
+                        "Not connected"
+                    },
+                ));
+            }
+            for (idx, (k, ip, rtt)) in st.live_paths.iter().enumerate() {
+                let best = idx == 0;
+                let (fg, bg) = if best {
+                    (pp.green, pp.green_soft)
+                } else {
+                    (pp.text2, pp.surface3)
+                };
+                chips = chips.child(
+                    div()
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .bg(bg)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon(k.icon_name(), 12., fg))
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(11.))
+                                .text_color(fg)
+                                .child(format!("{} {ip} · {rtt:.2} ms", k.short_label())),
+                        ),
+                );
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .py(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pp.text)
+                                .child(peer.display_name().to_string()),
+                        )
+                        .when(st.connected_out, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .child(pill_icon(
+                                        p,
+                                        if st.link_kind.priority_rank() <= 2 { Tone::Ok } else { Tone::Info },
+                                        st.link_kind.icon_name(),
+                                        format!("Keys · Files: {}", st.link_kind.short_label()),
+                                    ))
+                                    .child(pill_icon(
+                                        p,
+                                        if st.fast_kind.is_some_and(|k| k.priority_rank() <= 2) {
+                                            Tone::Ok
+                                        } else {
+                                            Tone::Info
+                                        },
+                                        st.fast_kind.unwrap_or(st.link_kind).icon_name(),
+                                        format!(
+                                            "Mouse · Mic: {}",
+                                            st.fast_kind
+                                                .map(|k| k.short_label())
+                                                .unwrap_or("TCP")
+                                        ),
+                                    )),
+                            )
+                        }),
+                )
+                .child(chips)
+                .into_any_element()
+        })
+        .collect();
+
+    cardbox(p)
+        .p(px(18.))
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(h2(p, "Connection Paths"))
+                        .child(muted(
+                            p,
+                            "WinGlide always uses the best live path and switches automatically when a cable is plugged in or removed",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(
+                            button(
+                                "btn-reconnect-paths",
+                                p,
+                                Kind::Secondary,
+                                true,
+                                Some("refresh-cw"),
+                                Some("Reconnect Paths"),
+                            )
+                            .on_click(|_, _, cx| {
+                                send_cmd(cx, MeshCommand::ReconnectPaths);
+                                notify(cx, Tone::Info, "Re-scanning USB-C, Ethernet, Wi-Fi Direct & Wi-Fi…");
+                            }),
+                        )
+                        .child(
+                            button(
+                                "btn-fw-fix",
+                                p,
+                                Kind::Secondary,
+                                true,
+                                Some("shield-check"),
+                                Some("Allow on Cable Networks"),
+                            )
+                            .on_click(move |_, _, cx| match config::run_firewall_fix_elevated(port) {
+                                Ok(()) => notify(
+                                    cx,
+                                    Tone::Ok,
+                                    "Approve the Windows prompt to allow WinGlide on USB-C & Ethernet cable networks",
+                                ),
+                                Err(e) => notify(cx, Tone::Err, e),
+                            }),
+                        ),
+                ),
+        )
+        .child(ladder_row)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .py(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pp.text)
+                                .child("Preferred Connection"),
+                        )
+                        .child(muted(
+                            p,
+                            "Auto picks USB-C > Ethernet > Wi-Fi Direct > Wi-Fi; picking a tier prefers it first with automatic fallback",
+                        )),
+                )
+                .child(seg(
+                    "seg-transport-pref",
+                    p,
+                    &[
+                        ("auto", "Auto"),
+                        ("usb_c", "USB-C"),
+                        ("ethernet", "Ethernet"),
+                        ("wifi_direct", "Wi-Fi Direct"),
+                        ("wifi", "Wi-Fi"),
+                    ],
+                    snap.config.transport_preference.as_key(),
+                    Rc::new(|v, cx| {
+                        let pref = config::TransportPreference::from_key(&v);
+                        update_cfg(cx, move |c| c.transport_preference = pref);
+                        notify(cx, Tone::Ok, format!("Connection mode: {}", pref.label()));
+                    }),
+                )),
+        )
+        .when(!snap.wfd_status.is_empty(), |d| {
+            let connected = snap.wfd_status.starts_with("Connected");
+            d.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(if connected { pp.green_soft } else { pp.surface3 })
+                    .child(icon(
+                        "radio-tower",
+                        13.,
+                        if connected { pp.green } else { pp.text2 },
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if connected { pp.green } else { pp.text2 })
+                            .child(format!("Wi-Fi Direct P2P: {}", snap.wfd_status)),
+                    ),
+            )
+        })
+        .when(!has_usbc, |d| {
+            d.child(banner(
+                p,
+                Tone::Info,
+                "usb",
+                "Connect with a Type-C to Type-C cable",
+                "Use a USB4 / Thunderbolt 3, 4 or 5 C-to-C data cable between both laptops' Thunderbolt/USB4 ports. Windows creates a \"USB4 P2P Network Adapter\" (or \"Thunderbolt Networking\") on its own and WinGlide moves keyboard, mouse, clipboard, mic and folder transfers onto it within seconds. A plain USB 3 or charging-only C-to-C cable cannot link two laptops — use a USB4/Thunderbolt cable, an Ethernet cable, or a USB-C bridge transfer cable. Then click Allow on Cable Networks once on each laptop.",
+            ))
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pp.text3)
+                        .child("THIS LAPTOP'S ADAPTERS"),
+                )
+                .child(rows(p, iface_rows)),
+        )
+        .when(!peer_rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pp.text3)
+                            .child("LIVE PATHS TO PAIRED LAPTOPS"),
+                    )
+                    .child(rows(p, peer_rows)),
+            )
+        })
+}
+
+/// "Automatic Updates" settings row: live status, on/off switch and Check / Restart & Update.
+fn update_field(p: &Pal, auto_on: bool, status_label: &str) -> AnyElement {
+    use crate::updater::{self, UpdateStatus};
+    let st = updater::status();
+    let (btn_icon, btn_label) = match &st {
+        UpdateStatus::Ready { .. } => ("refresh-cw", "Restart & Update"),
+        UpdateStatus::Available { .. } => ("download", "Download"),
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. } => {
+            ("loader", "Working…")
+        }
+        _ => ("refresh-cw", "Check Now"),
+    };
+    let help = format!(
+        "{status_label} · installs from GitHub Releases when you're away from the keyboard"
+    );
+    field(
+        p,
+        "Automatic Updates",
+        Some(&help),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                button(
+                    "btn-update-now",
+                    p,
+                    if st.is_ready() { Kind::Primary } else { Kind::Secondary },
+                    true,
+                    Some(btn_icon),
+                    Some(btn_label),
+                )
+                .on_click(|_, _, _| updater::on_update_clicked()),
+            )
+            .child(switch("sw-auto-update", p, auto_on).on_click(move |_, _, cx| {
+                let next = !auto_on;
+                update_cfg(cx, move |c| c.auto_update = next);
+                updater::set_enabled(next);
+            })),
+    )
+    .into_any_element()
+}
+
 fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
     let snap = app(cx).snap.clone();
     let autostart = app(cx).autostart;
@@ -2294,6 +2729,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 ],
             )),
         )
+        .child(connection_paths_card(p, &snap))
         .child(
             cardbox(p).child(rows(
                 p,
@@ -2342,6 +2778,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         }),
                     )
                     .into_any_element(),
+                    update_field(p, snap.config.auto_update, &app(cx).update_label),
                     field(
                         p,
                         "Appearance",

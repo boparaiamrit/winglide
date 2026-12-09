@@ -1,16 +1,16 @@
 ; WinGlide for Windows: a per-user installer (no admin prompt required) built with Inno Setup 6.
 ;
-;   iscc /DAppVersion=0.7.3 /DOutputName=winglide-v0.7.3-windows-x64-setup packaging\windows\winglide.iss
+;   iscc /DAppVersion=0.8.0 /DOutputName=winglide-v0.8.0-windows-x64-setup packaging\windows\winglide.iss
 ;
 ; Installs winglide.exe to %LOCALAPPDATA%\winglide\bin, registers Windows sign-in autostart by default,
 ; and adds a Start menu shortcut. Uninstalling removes winglide.exe, shortcuts, and the startup entry
 ; while keeping paired laptop tokens in %LOCALAPPDATA%\winglide.
 
 #ifndef AppVersion
-  #define AppVersion "0.7.3"
+  #define AppVersion "0.8.0"
 #endif
 #ifndef OutputName
-  #define OutputName "winglide-v0.7.3-windows-x64-setup"
+  #define OutputName "winglide-v0.8.0-windows-x64-setup"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\release"
@@ -68,8 +68,15 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: 
 
 [Run]
 Filename: "{app}\winglide.exe"; Description: "Launch WinGlide now"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\winglide.exe"; Parameters: "--background"; Flags: nowait; Check: ShouldRelaunch
 
 [Code]
+// Automatic updates run this installer with /VERYSILENT /RELAUNCH=1 so the app comes back in the tray.
+function ShouldRelaunch(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
 procedure ConfigureFirewallRule(AppExe: String);
 var
   Cmd: String;
@@ -77,7 +84,7 @@ var
 begin
   Cmd := '/C netsh advfirewall firewall delete rule name="WinGlide" >nul 2>&1 & ' +
          'netsh advfirewall firewall delete rule name="winglide.exe" program="' + AppExe + '" >nul 2>&1 & ' +
-         'netsh advfirewall firewall delete rule name="WinGlide — Multi-Laptop Windows Keyboard & Mouse Bridge" program="' + AppExe + '" >nul 2>&1 & ' +
+         'netsh advfirewall firewall delete rule name="WinGlide â€” Multi-Laptop Windows Keyboard & Mouse Bridge" program="' + AppExe + '" >nul 2>&1 & ' +
          'netsh advfirewall firewall add rule name="WinGlide" dir=in action=allow profile=private,public program="' + AppExe + '" enable=yes >nul 2>&1';
   if IsAdmin then
     Exec(ExpandConstant('{cmd}'), Cmd, '', SW_HIDE, ewWaitUntilTerminated, Code)

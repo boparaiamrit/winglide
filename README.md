@@ -80,6 +80,23 @@ Use one headset or studio microphone across all three Windows laptops — visibl
 2. **Concurrent `Wi-Fi Direct` Virtual P2P Radio (`Windows.Devices.WiFiDirect`).** Starts an Autonomous Group Owner (`DIRECT-WG-XXXX`) on Windows' `Microsoft Wi-Fi Direct Virtual Adapter` (`5 GHz` P2P) concurrently alongside your primary Wi-Fi internet connection.
 3. **Hardware Voice-Queue (`AC_VO`) Encrypted Direct UDP + Hybrid Reliability.** Marks UDP port `24841` with `DSCP EF` (`0xB8` → 802.11e `AC_VO`), probes all paths every `1.4 s` with QPC microsecond precision, streams `MouseMove` & `24 kHz` `AudioFrame` packets over `ChaCha20-Poly1305` UDP with a 64-packet anti-replay window, and carries `Key`, `MouseButton`, `Clipboard`, and `BeamChunk` folder streams over reliable `TCP_NODELAY` `ChaCha20-Poly1305` without head-of-line cursor stutter.
 
+## Connect Over Type-C, LAN, Wi-Fi Direct or Wi-Fi (Automatic Priority)
+
+WinGlide races every path between your laptops and always uses the best live one, in this strict order:
+
+| Priority | Path | How it appears on Windows | Typical latency |
+| --- | --- | --- | --- |
+| 1 | **USB-C cable** (USB4 / Thunderbolt 3·4·5, or a USB-C bridge transfer cable) | `USB4(TM) P2P Network Adapter`, `Thunderbolt(TM) Networking`, `Remote NDIS` (link-local `169.254.x.x`) | `≈ 0.1–0.3 ms` |
+| 2 | **Ethernet LAN** (router/switch or a direct cable) | Any wired Ethernet adapter, USB Ethernet dongle or dock | `≈ 0.3–0.6 ms` |
+| 3 | **Wi-Fi Direct P2P** | `Microsoft Wi-Fi Direct Virtual Adapter` (`DIRECT-WG-XXXX`) | `≈ 1–2 ms` |
+| 4 | **Wi-Fi LAN** (`DSCP EF` / `AC_VO`) | Your normal Wi-Fi network | `≈ 2–6 ms` |
+| — | **Bluetooth LE** | Discovery & IP auto-heal only | — |
+
+- **Plug-and-glide cable upgrade.** Plug a cable in and WinGlide detects the new adapter within ~4 s, announces itself on that link (subnet-directed discovery broadcast, e.g. `169.254.255.255`), moves the sub-ms mouse/mic fast-lane onto it, and migrates the encrypted keyboard/clipboard/folder link as soon as nothing is mid-transfer. Unplug it and everything falls back to LAN or Wi-Fi in seconds.
+- **Type-C to Type-C requirements.** Both laptops need a USB4 or Thunderbolt port and a USB4/Thunderbolt data cable — Windows 11 then creates the USB4 P2P network on its own. A plain USB 3 or charge-only C-to-C cable cannot link two computers; use a USB4/Thunderbolt cable, an Ethernet cable, or a USB-C bridge transfer cable.
+- **Cable networks are "Unidentified" (Public) to Windows.** Click **System & Logs → Connection Paths → Allow on Cable Networks** once on each laptop (approve the Windows prompt) so the firewall lets WinGlide through on Private *and* Public networks.
+- **See every path live.** The Connection Paths card lists each adapter (USB-C / Ethernet / Wi-Fi, IP, link speed) and every live path to each paired laptop with its round-trip time; the Spatial Layout tiles show the active medium (`USB-C 0.2ms`, `Ethernet 0.4ms`, `Wi-Fi 4.1ms`), and `winglide.exe --diag` prints the same.
+
 ## Install
 
 Download from the [latest release](https://github.com/boparaiamrit/winglide/releases/latest):
@@ -102,6 +119,7 @@ Pair **Center ↔ Left**, **Center ↔ Right**, and **Left ↔ Right** once (3 s
 
 ## Multiple monitors
 
+- **Both laptops' external screens on one map.** The Spatial Layout canvas draws This PC's monitors in the center *and* every paired laptop's own screens (built-in panel + external monitors) inside its tile, in their real Windows Display Settings arrangement with resolutions — and highlights in green the exact wall your cursor enters through on the other laptop.
 - **Exact physical coordinates & DPI matching (`PER_MONITOR_AWARE_V2` + `GetDpiForMonitor`).** Cursor speed scales automatically across `100%`, `150%`, and `200%` displays.
 - **Internal monitor seams always pass locally.** Moving between a computer's own `Display 1` and `Display 2` crosses locally first (including negative coordinates and `1–16 px` Windows Display Settings gaps).
 - **Identify Displays & per-display edge routing.** Flash screen numbers on every physical monitor and dock laptops to specific display walls (`D1`, `D2`, …).

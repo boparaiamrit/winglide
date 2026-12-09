@@ -199,6 +199,53 @@ fn default_mic_source() -> String {
     "default".into()
 }
 
+/// User-selectable connection path preference.
+/// `Auto` follows strict priority: USB-C > Ethernet LAN > Wi-Fi Direct > Wi-Fi (BLE discovery).
+/// Choosing a specific path moves it to top priority while still falling back automatically
+/// if that cable or radio isn't currently connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportPreference {
+    #[default]
+    Auto,
+    UsbC,
+    Ethernet,
+    WifiDirect,
+    Wifi,
+}
+
+impl TransportPreference {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::UsbC => "usb_c",
+            Self::Ethernet => "ethernet",
+            Self::WifiDirect => "wifi_direct",
+            Self::Wifi => "wifi",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Self {
+        match k {
+            "usb_c" | "usbc" => Self::UsbC,
+            "ethernet" | "lan" | "wired" => Self::Ethernet,
+            "wifi_direct" | "wfd" => Self::WifiDirect,
+            "wifi" => Self::Wifi,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Best Path)",
+            Self::UsbC => "USB-C First",
+            Self::Ethernet => "Ethernet First",
+            Self::WifiDirect => "Wi-Fi Direct First",
+            Self::Wifi => "Wi-Fi First",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -255,10 +302,14 @@ pub struct AppConfig {
     pub sync_clipboard_files: bool,
     #[serde(default = "default_true")]
     pub auto_direct_link: bool,
+    #[serde(default)]
+    pub transport_preference: TransportPreference,
     #[serde(default = "default_true")]
     pub ble_discovery: bool,
     #[serde(default = "default_true")]
     pub start_at_login: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
     #[serde(default)]
@@ -297,8 +348,10 @@ impl Default for AppConfig {
             edge_folder_drag: true,
             sync_clipboard_files: false,
             auto_direct_link: true,
+            transport_preference: TransportPreference::Auto,
             ble_discovery: true,
             start_at_login: true,
+            auto_update: true,
             theme: "system".into(),
             close_hint_seen: false,
             peers: Vec::new(),
@@ -602,6 +655,34 @@ pub fn firewall_powershell_command(port: u16) -> String {
     format!(
         "Get-NetFirewallRule | Where-Object {{ $_.DisplayName -match 'WinGlide|winglide' -and $_.Action -eq 'Block' }} | Remove-NetFirewallRule; Remove-NetFirewallRule -DisplayName 'WinGlide App','WinGlide LAN','WinGlide Direct UDP & Discovery' -ErrorAction SilentlyContinue; New-NetFirewallRule -DisplayName 'WinGlide App' -Direction Inbound -Profile Private,Public -Action Allow -Program '{exe}'; New-NetFirewallRule -DisplayName 'WinGlide LAN' -Direction Inbound -Profile Private,Public -Action Allow -Protocol TCP -LocalPort {port}; New-NetFirewallRule -DisplayName 'WinGlide Direct UDP & Discovery' -Direction Inbound -Profile Private,Public -Action Allow -Protocol UDP -LocalPort {port},{fast_udp}"
     )
+}
+
+/// Run the firewall allow-rules (Private + Public/Unidentified networks, needed for USB-C &
+/// direct-Ethernet link-local cables) in an elevated PowerShell after the user accepts UAC.
+#[cfg(windows)]
+pub fn run_firewall_fix_elevated(port: u16) -> Result<(), String> {
+    use base64::Engine;
+    use std::os::windows::process::CommandExt;
+    let script = firewall_powershell_command(port);
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let launcher = format!(
+        "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'"
+    );
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &launcher])
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not launch elevated PowerShell: {e}"))
+}
+
+#[cfg(not(windows))]
+pub fn run_firewall_fix_elevated(_port: u16) -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(windows)]
