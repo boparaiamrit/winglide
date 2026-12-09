@@ -105,6 +105,9 @@ pub fn show_identify_displays(cx: &mut App, monitors: &[MonitorRect]) {
             handles.push(hnd.into());
         }
     }
+    cx.foreground_executor()
+        .spawn(async { win_input::flush_pending_popup_hwnds() })
+        .detach();
     let st = cx.global_mut::<IdentifyState>();
     st.handles = handles;
     st.hide_at = Some(Instant::now() + std::time::Duration::from_millis(2400));
@@ -130,11 +133,9 @@ pub fn close_identify_displays(cx: &mut App) {
     let handles: Vec<AnyWindowHandle> = std::mem::take(&mut cx.global_mut::<IdentifyState>().handles);
     cx.global_mut::<IdentifyState>().hide_at = None;
     for h in handles {
-        if h.update(cx, |_, win, _| win.remove_window()).is_err() {
-            cx.defer(move |cx| {
-                let _ = h.update(cx, |_, win, _| win.remove_window());
-            });
-        }
+        cx.defer(move |cx| {
+            let _ = h.update(cx, |_, win, _| win.remove_window());
+        });
     }
 }
 
@@ -237,6 +238,9 @@ pub fn sync_glow_overlay(cx: &mut App, active: Option<&ActiveGlow>, accent: Glow
         } else {
             win_input::style_click_through_popups();
         }
+        cx.foreground_executor()
+            .spawn(async { win_input::flush_pending_popup_hwnds() })
+            .detach();
         let st = cx.global_mut::<GlowWindowState>();
         st.handle = Some(handle.into());
         st.current = Some(geom);
@@ -255,11 +259,9 @@ pub fn close_glow_overlay(cx: &mut App) {
     };
     cx.global_mut::<GlowWindowState>().handle = None;
     cx.global_mut::<GlowWindowState>().current = None;
-    if handle.update(cx, |_, win, _| win.remove_window()).is_err() {
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, win, _| win.remove_window());
-        });
-    }
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, win, _| win.remove_window());
+    });
 }
 
 // =========================================================================
@@ -439,6 +441,9 @@ pub fn sync_drop_portal_overlay(cx: &mut App, active: Option<&EdgeDropPortal>) {
         if let Some(hwnd) = win_input::find_new_tool_hwnd(&before) {
             win_input::DROP_PORTAL_HWND.store(hwnd, Ordering::SeqCst);
             win_input::configure_popup_hwnd(hwnd, true, true, Some((x, y, None)));
+            cx.foreground_executor()
+                .spawn(async { win_input::flush_pending_popup_hwnds() })
+                .detach();
         }
         cx.global_mut::<DropPortalState>().handle = Some(handle.into());
     }
@@ -454,11 +459,9 @@ pub fn close_drop_portal_overlay(cx: &mut App) {
     };
     cx.global_mut::<DropPortalState>().handle = None;
     cx.global_mut::<DropPortalState>().geom = None;
-    if handle.update(cx, |_, win, _| win.remove_window()).is_err() {
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, win, _| win.remove_window());
-        });
-    }
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, win, _| win.remove_window());
+    });
 }
 
 // =========================================================================
@@ -626,6 +629,9 @@ pub fn sync_live_drag_ghost_overlay(cx: &mut App, active: Option<&LiveDragGhost>
         if let Some(hwnd) = win_input::find_new_tool_hwnd(&before) {
             win_input::configure_popup_hwnd(hwnd, false, true, Some((phys_x, phys_y, None)));
             win_input::LIVE_DRAG_GHOST_HWND.store(hwnd, Ordering::SeqCst);
+            cx.foreground_executor()
+                .spawn(async { win_input::flush_pending_popup_hwnds() })
+                .detach();
         }
         cx.global_mut::<LiveDragGhostState>().handle = Some(handle.into());
     }
@@ -640,9 +646,7 @@ pub fn close_live_drag_ghost_overlay(cx: &mut App) {
         return;
     };
     cx.global_mut::<LiveDragGhostState>().handle = None;
-    if handle.update(cx, |_, win, _| win.remove_window()).is_err() {
-        cx.defer(move |cx| {
-            let _ = handle.update(cx, |_, win, _| win.remove_window());
-        });
-    }
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, win, _| win.remove_window());
+    });
 }

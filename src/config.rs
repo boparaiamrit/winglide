@@ -772,6 +772,47 @@ pub fn spawn_self_restart(background_only: bool) {
         let old = exe.with_extension("old.exe");
         let _ = fs::remove_file(old);
 
+        #[cfg(windows)]
+        {
+            // Spawn with `bInheritHandles = FALSE` via `CreateProcessW` so the restarted instance
+            // NEVER inherits open UDP 24840/24841 or TCP 24840 socket handles from the exiting process!
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NO_WINDOW, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION,
+                STARTUPINFOW,
+            };
+
+            let mut cmdline = format!("\"{}\" --restarting", exe.display());
+            if background_only {
+                cmdline.push_str(" --background");
+            }
+            let mut wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+            si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+            let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                CreateProcessW(
+                    std::ptr::null(),
+                    wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0, // bInheritHandles = FALSE
+                    CREATE_NO_WINDOW | DETACHED_PROCESS,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                )
+            };
+            if ok != 0 {
+                unsafe {
+                    let _ = CloseHandle(pi.hThread);
+                    let _ = CloseHandle(pi.hProcess);
+                }
+                return;
+            }
+        }
+
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--restarting");
         if background_only {

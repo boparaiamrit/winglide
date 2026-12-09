@@ -15,7 +15,7 @@ use crate::file_beam::{format_bytes, spawn_pick_folder_dialog};
 use crate::mesh::{MeshCommand, MeshSnapshot};
 use crate::ui::*;
 use crate::{
-    AppState, Page, app, close_main_window, go, go_back, go_forward, notify, send_cmd, set_theme,
+    AppState, Page, app, go, go_back, go_forward, hide_main_window, notify, send_cmd, set_theme,
     update_cfg,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -25,16 +25,10 @@ use std::time::Duration;
 
 pub fn root(window: &mut Window, cx: &mut App) -> AnyElement {
     let p = pal(cx);
-    let close_hint = app(cx).close_hint;
     let title = titlebar(&p, cx);
     let rail_el = icon_rail(&p, cx);
     let content = main_panel(&p, window, cx);
     let toast_el = toast_overlay(&p, cx);
-    let modal_el = if close_hint {
-        Some(close_hint_dialog(&p))
-    } else {
-        None
-    };
 
     div()
         .size_full()
@@ -55,7 +49,6 @@ pub fn root(window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(rail_el)
                 .child(content),
         )
-        .when_some(modal_el, |d, m| d.child(m))
         .when_some(toast_el, |d, t| d.child(t))
         .into_any_element()
 }
@@ -262,8 +255,7 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
                 Rc::new(move |_, cx| send_cmd(cx, MeshCommand::SetPaused(!paused))),
             ),
             item("Open Data Folder", None, false, Rc::new(|_, _| config::open_folder(&config::data_dir()))),
-            item("Hide to System Tray", None, false, Rc::new(|win, _| win.remove_window())),
-            item("Quit WinGlide", Some("Ctrl+Q"), false, Rc::new(|_, cx| cx.quit())),
+            item("Hide to System Tray", Some("Ctrl+Q"), false, Rc::new(|_, cx| hide_main_window(cx))),
         ],
         "view" => vec![
             item("Overview", Some("Ctrl+1"), false, Rc::new(|_, cx| go(cx, Page::Overview))),
@@ -2918,66 +2910,3 @@ fn toast_overlay(p: &Pal, cx: &App) -> Option<Div> {
     )
 }
 
-fn close_hint_dialog(p: &Pal) -> AnyElement {
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .bg(rgba(0x0000008c)),
-        )
-        .child(
-            div()
-                .id("close-hint-modal")
-                .occlude()
-                .w(px(420.))
-                .p(px(20.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .bg(p.bg)
-                .border_1()
-                .border_color(p.line2)
-                .rounded(px(12.))
-                .shadow_lg()
-                .child(
-                    div()
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Keep WinGlide running in the tray?"),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .text_color(p.text2)
-                        .child("Closing this window leaves screen crossing active in your taskbar tray."),
-                )
-                .child(
-                    div()
-                        .pt(px(6.))
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .gap(px(8.))
-                        .child(
-                            button("ch-quit", p, Kind::Secondary, true, None, Some("Quit App"))
-                                .on_click(|_, win, cx| close_main_window(win, cx, true)),
-                        )
-                        .child(
-                            button("ch-hide", p, Kind::Primary, true, None, Some("Keep in Tray"))
-                                .on_click(|_, win, cx| close_main_window(win, cx, false)),
-                        ),
-                ),
-        )
-        .into_any_element()
-}

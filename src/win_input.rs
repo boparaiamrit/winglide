@@ -1317,6 +1317,22 @@ pub fn find_new_tool_hwnd(before: &[isize]) -> Option<isize> {
         .find(|h| !before.contains(h))
 }
 
+#[derive(Clone, Copy)]
+struct PopupConfigOp {
+    hwnd_raw: isize,
+    interactive: bool,
+    rounded: bool,
+    phys_rect: Option<(i32, i32, Option<(i32, i32)>)>,
+}
+
+fn pending_popup_ops() -> &'static Mutex<Vec<PopupConfigOp>> {
+    static Q: OnceLock<Mutex<Vec<PopupConfigOp>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Queue popup window styling / positioning so it runs OUTSIDE GPUI's `cx.update` borrow.
+/// Calling `SetWindowPos` synchronously on the UI thread while `AppCell` is mutably borrowed
+/// re-enters GPUI's `WndProc` via `KiUserCallbackDispatcher` and causes a `BorrowMutError` crash!
 #[cfg(windows)]
 pub fn configure_popup_hwnd(
     hwnd_raw: isize,
@@ -1324,19 +1340,40 @@ pub fn configure_popup_hwnd(
     rounded: bool,
     phys_rect: Option<(i32, i32, Option<(i32, i32)>)>,
 ) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    if let Ok(mut q) = pending_popup_ops().lock() {
+        q.retain(|op| op.hwnd_raw != hwnd_raw);
+        q.push(PopupConfigOp {
+            hwnd_raw,
+            interactive,
+            rounded,
+            phys_rect,
+        });
+    }
+}
+
+/// Apply all queued popup `HWND` operations on the UI thread AFTER GPUI's `AppCell` borrow has ended.
+#[cfg(windows)]
+pub fn flush_pending_popup_hwnds() {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SWP_ASYNCWINDOWPOS,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SetWindowLongPtrW, SetWindowPos, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
-    if hwnd_raw == 0 {
+    let ops: Vec<PopupConfigOp> = pending_popup_ops()
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    if ops.is_empty() {
         return;
     }
+
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWCP_DONOTROUND: u32 = 1;
@@ -1344,67 +1381,63 @@ pub fn configure_popup_hwnd(
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const WS_POPUP_VISIBLE: isize = (0x8000_0000u32 | 0x1000_0000u32) as isize;
 
-    unsafe {
-        let hwnd = hwnd_raw as HWND;
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP_VISIBLE);
-        let new_ex = if interactive {
-            (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-        } else {
-            ex | WS_EX_LAYERED
-                | WS_EX_TRANSPARENT
-                | WS_EX_NOACTIVATE
-                | WS_EX_TOPMOST
-                | WS_EX_TOOLWINDOW
-        };
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+    for op in ops {
+        unsafe {
+            let hwnd = op.hwnd_raw as HWND;
+            if IsWindow(hwnd) == 0 {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP_VISIBLE);
+            let new_ex = if op.interactive {
+                (ex & !WS_EX_TRANSPARENT) | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+            } else {
+                ex | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+            };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
 
-        let no_border = DWMWA_COLOR_NONE;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &no_border as *const u32 as *const c_void,
-            4,
-        );
-        let corner = if rounded {
-            DWMWCP_ROUND
-        } else {
-            DWMWCP_DONOTROUND
-        };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const u32 as *const c_void,
-            4,
-        );
+            let no_border = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &no_border as *const u32 as *const c_void,
+                4,
+            );
+            let corner = if op.rounded {
+                DWMWCP_ROUND
+            } else {
+                DWMWCP_DONOTROUND
+            };
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const u32 as *const c_void,
+                4,
+            );
 
-        // Always include `SWP_ASYNCWINDOWPOS | SWP_NOSIZE` so configuring a popup inside GPUI's
-        // `cx.update` NEVER synchronously dispatches `WM_SIZE`/`WM_MOVE` back into GPUI's `WndProc`
-        // while `AppCell` is mutably borrowed!
-        let (px_x, px_y, flags) = match phys_rect {
-            Some((x, y, _)) => (
-                x,
-                y,
-                SWP_NOSIZE
-                    | SWP_NOACTIVATE
-                    | SWP_FRAMECHANGED
-                    | SWP_SHOWWINDOW
-                    | SWP_ASYNCWINDOWPOS,
-            ),
-            None => (
-                0,
-                0,
-                SWP_NOMOVE
-                    | SWP_NOSIZE
-                    | SWP_NOACTIVATE
-                    | SWP_FRAMECHANGED
-                    | SWP_SHOWWINDOW
-                    | SWP_ASYNCWINDOWPOS,
-            ),
-        };
-        SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, 0, 0, flags);
+            let (px_x, px_y, flags) = match op.phys_rect {
+                Some((x, y, _)) => (
+                    x,
+                    y,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                ),
+                None => (
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                ),
+            };
+            SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, 0, 0, flags);
+        }
     }
 }
+
+#[cfg(not(windows))]
+pub fn flush_pending_popup_hwnds() {}
 
 #[cfg(not(windows))]
 pub fn configure_popup_hwnd(

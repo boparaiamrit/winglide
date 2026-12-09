@@ -1706,9 +1706,29 @@ fn run_coordinator_loop(
     } else {
         0
     };
-    let fast_udp = UdpSocket::bind(("0.0.0.0", desired_fast_port))
-        .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))
-        .ok();
+    let mut fast_udp: Option<UdpSocket> = None;
+    if desired_fast_port > 0 {
+        for _ in 0..25 {
+            match UdpSocket::bind(("0.0.0.0", desired_fast_port)) {
+                Ok(s) => {
+                    fast_udp = Some(s);
+                    break;
+                }
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+    if fast_udp.is_none() {
+        fast_udp = UdpSocket::bind(("0.0.0.0", 0)).ok();
+    }
+    #[cfg(windows)]
+    if let Some(ref sock) = fast_udp {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+        unsafe {
+            SetHandleInformation(sock.as_raw_socket() as HANDLE, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
     let fast_udp_port = fast_udp
         .as_ref()
         .and_then(|s| s.local_addr().ok())

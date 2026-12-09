@@ -60,7 +60,6 @@ pub struct AppState {
     pub fwd: Vec<Page>,
     pub scroll: ScrollHandle,
     pub menu_open: Option<String>,
-    pub close_hint: bool,
     pub autostart: bool,
     pub dark_applied: Option<bool>,
     pub join_host: String,
@@ -263,12 +262,11 @@ fn bind_shortcuts(cx: &mut App) {
     cx.on_action(|_: &Dismiss, cx| {
         let s = cx.global_mut::<AppState>();
         s.menu_open = None;
-        s.close_hint = false;
         cx.refresh_windows();
     });
     cx.on_action(|_: &QuitApp, cx| {
-        send_cmd(cx, MeshCommand::Shutdown);
-        cx.quit();
+        // Closing/quitting from the window always hides straight to the system tray (no prompt).
+        hide_main_window(cx);
     });
 }
 
@@ -310,12 +308,9 @@ pub fn show_main_window(cx: &mut App) {
 
     match gpui_kit::open_window(opts, cx, |window, cx| {
         window.on_window_should_close(cx, |_win, cx| {
-            if app(cx).snap.config.close_hint_seen {
-                return true;
-            }
-            cx.global_mut::<AppState>().close_hint = true;
-            cx.refresh_windows();
-            false
+            // Always hide straight into the system tray without asking or exiting.
+            cx.global_mut::<MainWindow>().0 = None;
+            true
         });
         cx.new(|_| MainView)
     }) {
@@ -327,14 +322,11 @@ pub fn show_main_window(cx: &mut App) {
     }
 }
 
-pub fn close_main_window(window: &mut Window, cx: &mut App, quit_app: bool) {
-    update_cfg(cx, |c| c.close_hint_seen = true);
-    cx.global_mut::<AppState>().close_hint = false;
-    if quit_app {
-        send_cmd(cx, MeshCommand::Shutdown);
-        cx.quit();
-    } else {
-        window.remove_window();
+pub fn hide_main_window(cx: &mut App) {
+    if let Some(h) = cx.global_mut::<MainWindow>().0.take() {
+        cx.defer(move |cx| {
+            let _ = h.update(cx, |_, win, _| win.remove_window());
+        });
     }
 }
 
@@ -555,6 +547,10 @@ fn start_ui_loop(cx: &mut App) {
                 }
             });
 
+            // Flush queued Win32 popup HWND styling/positioning AFTER `cx.update` drops its
+            // `AppCell` borrow so synchronous `SetWindowPos` callbacks can never cause `BorrowMutError`.
+            win_input::flush_pending_popup_hwnds();
+
             cx.background_executor().timer(Duration::from_millis(80)).await;
             tick += 1;
         }
@@ -562,7 +558,52 @@ fn start_ui_loop(cx: &mut App) {
     .detach();
 }
 
+fn install_panic_logger() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let thread = std::thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .to_string();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".into());
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("panic");
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            % 86_400;
+        let line = format!(
+            "[{:02}:{:02}:{:02}] CRASH PANIC on thread '{thread}' at {loc}: {msg}\n",
+            secs / 3600,
+            (secs % 3600) / 60,
+            secs % 60
+        );
+        let dir = config::data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        for name in ["winglide.log", "winglide-crash.log"] {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(name))
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_panic_logger();
     win_input::enable_per_monitor_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -754,7 +795,10 @@ fn main() {
         updater::start(initial_snap.config.auto_update, config::data_dir());
     }
 
-    application().with_assets(assets::AllAssets).run(move |cx| {
+    application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_assets(assets::AllAssets)
+        .run(move |cx| {
         init(cx);
         let _ = cx.text_system().add_fonts(vec![
             Cow::Borrowed(include_bytes!("../assets/fonts/Inter-400.ttf").as_slice()),
@@ -777,7 +821,6 @@ fn main() {
             fwd: Vec::new(),
             scroll: ScrollHandle::new(),
             menu_open: None,
-            close_hint: false,
             autostart,
             dark_applied: None,
             join_host: String::new(),
