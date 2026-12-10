@@ -16,6 +16,7 @@ mod file_beam;
 mod mesh;
 mod overlay;
 mod protocol;
+mod secure_input;
 mod tray;
 mod ui;
 mod updater;
@@ -620,6 +621,43 @@ fn main() {
         println!("winglide {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    // Admin Input Helper: SYSTEM service + per-session agent that reach UAC prompts, the lock
+    // screen and admin windows (see `secure_input`). None of these start the GUI or the mesh.
+    if args.iter().any(|a| a == "--input-service") {
+        std::process::exit(secure_input::run_service());
+    }
+    if args.iter().any(|a| a == "--input-agent") {
+        std::process::exit(secure_input::run_agent());
+    }
+    for (flag, action) in [
+        (
+            "--install-input-helper",
+            secure_input::install_helper as fn() -> Result<String, String>,
+        ),
+        ("--uninstall-input-helper", secure_input::uninstall_helper),
+    ] {
+        if args.iter().any(|a| a == flag) {
+            match action() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    secure_input::app_log(format!("{flag} failed: {e}"));
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+    if let Some(probe) = args.iter().find(|a| a.starts_with("--input-helper-probe")) {
+        let secs = probe
+            .strip_prefix("--input-helper-probe=")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let escape = args.iter().any(|a| a == "--escape");
+        std::process::exit(secure_input::run_probe(secs, escape));
+    }
     let ipc_port: u16 = args
         .iter()
         .find_map(|a| a.strip_prefix("--ipc-port="))
@@ -811,7 +849,12 @@ fn main() {
             (1280, 720),
         ))
     } else {
-        Arc::new(Win32Driver::new())
+        // Prefer the Admin Input Helper when it is installed, so a driving laptop's input
+        // reaches UAC prompts, the lock screen and admin windows; otherwise inject directly.
+        Arc::new(secure_input::RoutedDriver::new(
+            Arc::new(Win32Driver::new()),
+            secure_input::PipeLink::start(),
+        ))
     };
     let mesh = mesh::start_mesh(
         cfg.clone(),

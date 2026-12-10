@@ -3,7 +3,7 @@ members = ["vcam"]
 
 [package]
 name = "winglide"
-version = "0.10.2"
+version = "0.10.3"
 edition = "2024"
 description = "Control up to 3 Windows laptops from one keyboard, mouse, shared mic, shared speaker & virtual webcam — with seamless folder drag-and-drop, USB-C / Ethernet / Wi-Fi Direct UDP fast-lane in pure Rust + GPUI."
 license = "MIT"
@@ -68,9 +68,19 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",

@@ -1,6 +1,6 @@
 [package]
 name = "winglide_vcam"
-version = "0.10.2"
+version = "0.10.3"
 edition = "2024"
 description = "Windows 11 Media Foundation Virtual Camera COM source for WinGlide shared webcam."
 license = "MIT"

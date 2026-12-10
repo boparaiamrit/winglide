@@ -46,7 +46,7 @@ pub enum MouseBtn {
 }
 
 impl MouseBtn {
-    fn to_u8(self) -> u8 {
+    pub(crate) fn to_u8(self) -> u8 {
         match self {
             Self::Left => 0,
             Self::Right => 1,
@@ -56,7 +56,7 @@ impl MouseBtn {
         }
     }
 
-    fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Left),
             1 => Some(Self::Right),

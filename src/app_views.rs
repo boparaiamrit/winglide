@@ -4235,6 +4235,60 @@ fn update_field(p: &Pal, auto_on: bool, status_label: &str) -> AnyElement {
     .into_any_element()
 }
 
+/// Install or remove the Admin Input Helper, the SYSTEM service that lets the driving laptop
+/// reach UAC prompts, the lock screen and admin windows on this PC.
+fn input_helper_field(p: &Pal) -> AnyElement {
+    use crate::secure_input::{HelperStatus, helper_connected, helper_status_cached};
+    let status = helper_status_cached();
+    let installed = matches!(status, HelperStatus::Running | HelperStatus::Stopped);
+    let label = match status {
+        HelperStatus::NotInstalled => "Off",
+        HelperStatus::Running if helper_connected() => "On · connected",
+        HelperStatus::Running => "On · connecting…",
+        HelperStatus::Stopped => "Installed · stopped",
+        HelperStatus::Unknown => "Unknown",
+    };
+    let action = if installed {
+        button("btn-input-helper", p, Kind::Ghost, true, Some("x"), Some("Remove"))
+    } else {
+        button(
+            "btn-input-helper",
+            p,
+            Kind::Primary,
+            true,
+            Some("shield-check"),
+            Some("Install Helper"),
+        )
+    }
+    .on_click(move |_, _, cx| match crate::secure_input::spawn_elevated_helper_action(!installed) {
+        Ok(()) => notify(
+            cx,
+            Tone::Info,
+            if installed {
+                "Approve the Windows prompt to remove the Admin Input Helper"
+            } else {
+                "Approve the Windows prompt to install the Admin Input Helper"
+            },
+        ),
+        Err(e) => notify(cx, Tone::Err, e),
+    });
+    field(
+        p,
+        "Admin Prompts & Lock Screen",
+        Some(
+            "Lets your other laptop's mouse & keyboard click UAC Yes/No prompts, type at the lock screen and use apps running as administrator on this PC. Installs the WinGlide Input Helper service (one Windows admin prompt); install it on each laptop you control.",
+        ),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .child(muted(p, label))
+            .child(action),
+    )
+    .into_any_element()
+}
+
 fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
     let snap = app(cx).snap.clone();
     let autostart = app(cx).autostart;
@@ -4384,6 +4438,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         }),
                     )
                     .into_any_element(),
+                    input_helper_field(p),
                     update_field(p, snap.config.auto_update, &app(cx).update_label),
                     field(
                         p,

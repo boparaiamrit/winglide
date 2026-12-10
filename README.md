@@ -118,6 +118,10 @@ WinGlide races every path between your laptops and always uses the best live one
 - **Cable networks are "Unidentified" (Public) to Windows.** Click **System & Logs → Connection Paths → Allow on Cable Networks** once on each laptop (approve the Windows prompt) so the firewall lets WinGlide through on Private *and* Public networks.
 - **See every path live.** The Connection Paths card lists each adapter (USB-C / Ethernet / Wi-Fi, IP, link speed) and every live path to each paired laptop with its round-trip time; the Spatial Layout tiles show the active medium (`USB-C 0.2ms`, `Ethernet 0.4ms`, `Wi-Fi 4.1ms`), and `winglide.exe --diag` prints the same.
 
+## UAC Prompts, Lock Screen & Admin Windows (Admin Input Helper)
+
+Windows refuses mouse and keyboard input from normal apps on the UAC Yes/No prompt, the lock screen and windows running as administrator (Task Manager, installers, admin terminals). To control those from your other laptop, click **System & Logs → Admin Prompts & Lock Screen → Install Helper** once on each laptop you control (one UAC approval). It installs the `WinGlideInput` service (`C:\Program Files\WinGlide`), which injects WinGlide's input on whichever desktop is active; without it, WinGlide works as before. Ctrl+Alt+Del cannot be sent remotely. **Remove** in the same place (or uninstalling WinGlide) takes it away. Log: `C:\Program Files\WinGlide\input-helper.log`; self-test: `winglide.exe --input-helper-probe=20`.
+
 ## Install
 
 Download from the [latest release](https://github.com/boparaiamrit/winglide/releases/latest):
@@ -153,6 +157,7 @@ Create an empty `portable.txt` file or a `winglide-data\` folder beside `winglid
 
 - **6-digit Encrypted Key Exchange (EKE over X25519)** with SHA-512 share masking, single-attempt code burn, and `50 ms` constant-time pacing.
 - **Forward-secret `ChaCha20-Poly1305` TCP + Anti-Replay `ChaCha20-Poly1305` UDP Fast-Lane.**
+- **Admin Input Helper is opt-in.** Its pipe is local-only and open only to SYSTEM and the signed-in user, and the app checks that the pipe's owner is SYSTEM. While it is installed, a program already running as you could approve UAC prompts through it (the same trade-off as other KVM tools' service mode).
 - **Hardened NTFS path sanitization** (`sanitize_rel_path` rejects `..`, drive prefixes, NTFS ADS `:`, and reserved device names; stages into `.winglide-part` and never overwrites existing files).
 
 ## Build from source
@@ -180,6 +185,7 @@ src/
   tray.rs            4-state procedural 32x32 RGBA system tray icon & quick-open received folder menu
   mesh.rs            futex-driven coordinator, EKE pairing, hybrid TCP+UDP fast-lane, folder beam & 3-PC mesh
   win_input.rs       Win32 RawInput + WH_*_LL capture, GetDpiForMonitor, SendInput & fail-open fence
+  secure_input.rs    Admin Input Helper: SYSTEM service + session agent for UAC, lock screen & admin windows
   edge.rs            multi-monitor outer-wall & seam-gap geometry, pressure decay & arrival grace
   crypto.rs          X25519 EKE 6-digit pairing + HKDF-SHA256 + ChaCha20-Poly1305 ciphers
   protocol.rs        compact binary hot-path & chunk frames (0xB1..0xB6) + Serde control framing

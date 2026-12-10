@@ -7,10 +7,10 @@
 ; while keeping paired laptop tokens in %LOCALAPPDATA%\winglide.
 
 #ifndef AppVersion
-  #define AppVersion "0.10.2"
+  #define AppVersion "0.10.3"
 #endif
 #ifndef OutputName
-  #define OutputName "winglide-v0.10.2-windows-x64-setup"
+  #define OutputName "winglide-v0.10.3-windows-x64-setup"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\release"
@@ -123,6 +123,10 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
+    // The optional Admin Input Helper is a SYSTEM service under Program Files: remove it too
+    // (one admin prompt) so it never outlives WinGlide.
+    if Exec(ExpandConstant('{sys}\sc.exe'), 'query WinGlideInput', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+      ShellExec('runas', ExpandConstant('{app}\winglide.exe'), '--uninstall-input-helper', '', SW_HIDE, ewWaitUntilTerminated, Code);
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'WinGlide');
     if IsAdmin then
       Exec(ExpandConstant('{cmd}'), '/C netsh advfirewall firewall delete rule name="WinGlide" >nul 2>&1', '', SW_HIDE, ewWaitUntilTerminated, Code);

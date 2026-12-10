@@ -146,6 +146,11 @@ pub enum CapturedEvent {
 pub trait InputDriver: Send + Sync {
     fn monitors(&self) -> Vec<MonitorRect>;
     fn cursor_pos(&self) -> (i32, i32);
+    /// `None` when the OS refuses to report the cursor (e.g. `GetCursorPos` while the secure
+    /// desktop holds input), so callers never mistake a failure for the real `(0, 0)` corner.
+    fn try_cursor_pos(&self) -> Option<(i32, i32)> {
+        Some(self.cursor_pos())
+    }
     fn cursor_dpi(&self) -> u32 {
         96
     }
@@ -307,15 +312,15 @@ impl InputDriver for Win32Driver {
     }
 
     fn cursor_pos(&self) -> (i32, i32) {
+        self.try_cursor_pos().unwrap_or((0, 0))
+    }
+
+    fn try_cursor_pos(&self) -> Option<(i32, i32)> {
         use windows_sys::Win32::Foundation::POINT;
         use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut pt) != 0 {
-                (pt.x, pt.y)
-            } else {
-                (0, 0)
-            }
+            (GetCursorPos(&mut pt) != 0).then_some((pt.x, pt.y))
         }
     }
 
@@ -353,7 +358,6 @@ impl InputDriver for Win32Driver {
     fn inject_key(&self, vk: u16, scan: u16, extended: bool, down: bool) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-            SendInput,
         };
         {
             let mut held = self.held.lock().unwrap();
@@ -379,15 +383,13 @@ impl InputDriver for Win32Driver {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        send_inputs(std::slice::from_ref(&input));
     }
 
     fn inject_mouse_move(&self, dx: i32, dy: i32) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+            MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -434,16 +436,14 @@ impl InputDriver for Win32Driver {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        send_inputs(std::slice::from_ref(&input));
     }
 
     fn inject_mouse_button(&self, button: MouseBtn, down: bool) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
             MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
         };
         {
             let mut held = self.held.lock().unwrap();
@@ -478,15 +478,12 @@ impl InputDriver for Win32Driver {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        send_inputs(std::slice::from_ref(&input));
     }
 
     fn inject_mouse_wheel(&self, horizontal: bool, delta: i32) {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-            SendInput,
         };
         if delta == 0 {
             return;
@@ -508,9 +505,7 @@ impl InputDriver for Win32Driver {
                 },
             },
         };
-        unsafe {
-            SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
-        }
+        send_inputs(std::slice::from_ref(&input));
     }
 
     fn release_all_injected(&self) {
@@ -527,6 +522,34 @@ impl InputDriver for Win32Driver {
             self.inject_key(vk, scan, ext, false);
         }
     }
+}
+
+/// `SendInput` that logs once per episode when Windows refuses injected input, which it does
+/// while the secure desktop (UAC prompt, lock screen, Ctrl+Alt+Del) holds the screen.
+#[cfg(windows)]
+fn send_inputs(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> bool {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    let ok = sent as usize == inputs.len();
+    if ok {
+        REFUSED.store(false, Ordering::Relaxed);
+    } else if !REFUSED.swap(true, Ordering::Relaxed) {
+        let err = unsafe { GetLastError() };
+        crate::secure_input::app_log(format!(
+            "Windows refused injected input (error {err}): a UAC prompt, the lock screen or \
+             Ctrl+Alt+Del has the screen. Install the Admin Input Helper in System & Logs so \
+             the other laptop can control it."
+        ));
+    }
+    ok
 }
 
 #[cfg(not(windows))]
