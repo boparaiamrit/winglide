@@ -9,8 +9,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const BEAM_CHUNK_BYTES: usize = 16 * 1024;
 pub const MAX_BEAM_TOTAL_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB per drop
@@ -1287,7 +1287,7 @@ pub fn resolve_drop_target_at(
                                                 .file_name()
                                                 .map(|s| s.to_string_lossy().to_string())
                                                 .unwrap_or_else(|| folder_str.clone());
-                                            return (pb, format!("Explorer -> {short}"));
+                                            return (pb, format!("Explorer · {short}"));
                                         }
                                     }
                                 }
@@ -1328,10 +1328,16 @@ pub struct OleLiveDragSession {
     pub peer_id: String,
     pub transfer_id: u64,
     pub drop_pending_at: Option<(i32, i32)>,
+    pub drop_pending_since: Option<Instant>,
     pub drop_requested_at: Option<(i32, i32)>,
+    pub started_at: Instant,
+    pub last_activity_at: Instant,
     left_injected_down: Arc<AtomicBool>,
     drop_dispatched: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    sta_tid: Arc<AtomicU32>,
+    pad_hwnd: Arc<AtomicIsize>,
 }
 
 impl OleLiveDragSession {
@@ -1348,17 +1354,30 @@ impl OleLiveDragSession {
         let left_injected_down = Arc::new(AtomicBool::new(false));
         let drop_dispatched = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let sta_tid = Arc::new(AtomicU32::new(0));
+        let pad_hwnd = Arc::new(AtomicIsize::new(0));
 
         let left_c = Arc::clone(&left_injected_down);
         let disp_c = Arc::clone(&drop_dispatched);
         let canc_c = Arc::clone(&cancelled);
+        let fin_c = Arc::clone(&finished);
+        let tid_c = Arc::clone(&sta_tid);
+        let hwnd_c = Arc::clone(&pad_hwnd);
         let pid_c = peer_id.clone();
 
         std::thread::Builder::new()
             .name("winglide-ole-drag".into())
             .spawn(move || {
-                let (started_ok, eff) =
-                    run_ole_drag_sta_thread(&staged_roots, &left_c, &disp_c, &canc_c);
+                let (started_ok, eff) = run_ole_drag_sta_thread(
+                    &staged_roots,
+                    &left_c,
+                    &disp_c,
+                    &canc_c,
+                    &tid_c,
+                    &hwnd_c,
+                );
+                fin_c.store(true, Ordering::SeqCst);
                 on_done(OleDragOutcome {
                     peer_id: pid_c,
                     transfer_id,
@@ -1369,14 +1388,21 @@ impl OleLiveDragSession {
             })
             .ok();
 
+        let now = Instant::now();
         Self {
             peer_id,
             transfer_id,
             drop_pending_at: None,
+            drop_pending_since: None,
             drop_requested_at: None,
+            started_at: now,
+            last_activity_at: now,
             left_injected_down,
             drop_dispatched,
             cancelled,
+            finished,
+            sta_tid,
+            pad_hwnd,
         }
     }
 
@@ -1397,21 +1423,82 @@ impl OleLiveDragSession {
             handled_natively: false,
             drop_effect: 0,
         });
+        let now = Instant::now();
         Self {
             peer_id,
             transfer_id,
             drop_pending_at: None,
+            drop_pending_since: None,
             drop_requested_at: None,
+            started_at: now,
+            last_activity_at: now,
             left_injected_down: Arc::new(AtomicBool::new(false)),
             drop_dispatched: Arc::new(AtomicBool::new(false)),
             cancelled: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(true)),
+            sta_tid: Arc::new(AtomicU32::new(0)),
+            pad_hwnd: Arc::new(AtomicIsize::new(0)),
         }
     }
+
+    pub fn touch(&mut self) {
+        self.last_activity_at = Instant::now();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    fn wake_sta_loop(&self, is_cancel: bool) {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, PostThreadMessageW, WM_KEYDOWN, WM_LBUTTONUP, WM_NULL,
+        };
+        let hwnd = self.pad_hwnd.load(Ordering::SeqCst) as HWND;
+        let tid = self.sta_tid.load(Ordering::SeqCst);
+        unsafe {
+            if !hwnd.is_null() {
+                if is_cancel {
+                    let _ = PostMessageW(hwnd, WM_KEYDOWN, 0x1B, 0);
+                } else {
+                    let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+                }
+                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+            if tid != 0 {
+                let _ = PostThreadMessageW(tid, WM_NULL, 0, 0);
+            }
+            // Zero-delta mouse nudge wakes `SHDoDragDrop`'s modal loop immediately so our custom
+            // `WinGlideDropSource::QueryContinueDrag` runs in < 2 ms even when the cursor is still.
+            let nudge = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: crate::win_input::INJECTED_MARK,
+                    },
+                },
+            };
+            let _ = SendInput(1, &nudge, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn wake_sta_loop(&self, _is_cancel: bool) {}
 
     /// Release the injected Left Mouse Button once all file chunks are on disk so `SHDoDragDrop`
     /// fires Windows Shell's native `IDropTarget::Drop` onto the hovered folder / Desktop slot / app!
     pub fn trigger_drop(&mut self, cursor_pos: (i32, i32)) {
         self.drop_pending_at = None;
+        self.drop_pending_since = None;
         if self.drop_requested_at.is_none() {
             self.drop_requested_at = Some(cursor_pos);
         }
@@ -1426,17 +1513,62 @@ impl OleLiveDragSession {
         if self.left_injected_down.swap(false, Ordering::SeqCst) {
             crate::win_input::send_injected_left_button(false);
         }
+        self.wake_sta_loop(false);
     }
 
     /// Abort the active `SHDoDragDrop` loop cleanly (`DRAGDROP_S_CANCEL`) with zero dropped files.
     pub fn cancel(&mut self) {
         self.drop_pending_at = None;
+        self.drop_pending_since = None;
         self.drop_requested_at = None;
         self.cancelled.store(true, Ordering::SeqCst);
         crate::win_input::send_injected_escape();
         if self.left_injected_down.swap(false, Ordering::SeqCst) {
             crate::win_input::send_injected_left_button(false);
         }
+        self.wake_sta_loop(true);
+    }
+}
+
+impl Drop for OleLiveDragSession {
+    fn drop(&mut self) {
+        if !self.finished.load(Ordering::SeqCst) && !self.drop_dispatched.load(Ordering::SeqCst) {
+            self.cancel();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[windows_core::implement(windows::Win32::System::Ole::IDropSource)]
+struct WinGlideDropSource {
+    drop_dispatched: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl windows::Win32::System::Ole::IDropSource_Impl for WinGlideDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: windows_core::BOOL,
+        grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+    ) -> windows_core::HRESULT {
+        use windows::Win32::Foundation::{
+            DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, S_OK,
+        };
+        if self.cancelled.load(Ordering::SeqCst) || fescapepressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if self.drop_dispatched.load(Ordering::SeqCst) || (grfkeystate.0 & 1) == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(
+        &self,
+        _dweffect: windows::Win32::System::Ole::DROPEFFECT,
+    ) -> windows_core::HRESULT {
+        windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
 
@@ -1446,10 +1578,11 @@ fn run_ole_drag_sta_thread(
     left_injected_down: &Arc<AtomicBool>,
     drop_dispatched: &Arc<AtomicBool>,
     cancelled: &Arc<AtomicBool>,
+    sta_tid: &Arc<AtomicU32>,
+    pad_hwnd_slot: &Arc<AtomicIsize>,
 ) -> (bool, u32) {
     use std::ptr::null_mut;
     use std::sync::Once;
-    use std::time::Instant;
     use windows::Win32::Foundation::HWND as WinHwnd;
     use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx, IDataObject};
     use windows::Win32::System::Ole::{
@@ -1461,16 +1594,24 @@ fn run_ole_drag_sta_thread(
     };
     use windows::core::PCWSTR;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        WM_LBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+        GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, HWND_TOPMOST, KillTimer, LWA_ALPHA, MSG,
+        PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_TIMER,
+        WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     };
 
     static REGISTER_PAD: Once = Once::new();
+
+    struct PadState {
+        got_down: AtomicBool,
+        cancelled: Arc<AtomicBool>,
+        drop_dispatched: Arc<AtomicBool>,
+    }
 
     unsafe extern "system" fn pad_wnd_proc(
         hwnd: HWND,
@@ -1479,10 +1620,18 @@ fn run_ole_drag_sta_thread(
         lparam: LPARAM,
     ) -> LRESULT {
         unsafe {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PadState;
             if msg == WM_LBUTTONDOWN {
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AtomicBool;
                 if !ptr.is_null() {
-                    (*ptr).store(true, Ordering::SeqCst);
+                    (*ptr).got_down.store(true, Ordering::SeqCst);
+                }
+                return 0;
+            }
+            if msg == WM_TIMER && !ptr.is_null() {
+                if (*ptr).cancelled.load(Ordering::SeqCst) {
+                    let _ = PostMessageW(hwnd, WM_KEYDOWN, 0x1B, 0);
+                } else if (*ptr).drop_dispatched.load(Ordering::SeqCst) {
+                    let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
                 }
                 return 0;
             }
@@ -1499,6 +1648,8 @@ fn run_ole_drag_sta_thread(
             return (false, 0);
         }
 
+        sta_tid.store(GetCurrentThreadId(), Ordering::SeqCst);
+
         let class_name: Vec<u16> = "WinGlideOleDragPad\0".encode_utf16().collect();
         REGISTER_PAD.call_once(|| {
             let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -1510,7 +1661,11 @@ fn run_ole_drag_sta_thread(
         let mut pt = POINT { x: 200, y: 200 };
         let _ = GetCursorPos(&mut pt);
 
-        let got_down = AtomicBool::new(false);
+        let pad_state = PadState {
+            got_down: AtomicBool::new(false),
+            cancelled: Arc::clone(cancelled),
+            drop_dispatched: Arc::clone(drop_dispatched),
+        };
         let pad_hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
@@ -1526,14 +1681,16 @@ fn run_ole_drag_sta_thread(
             null_mut(),
         );
         if pad_hwnd.is_null() {
+            sta_tid.store(0, Ordering::SeqCst);
             OleUninitialize();
             return (false, 0);
         }
 
+        pad_hwnd_slot.store(pad_hwnd as isize, Ordering::SeqCst);
         SetWindowLongPtrW(
             pad_hwnd,
             GWLP_USERDATA,
-            &got_down as *const AtomicBool as isize,
+            &pad_state as *const PadState as isize,
         );
         // Alpha = 1/255: 100% invisible visually, yet hit-testable so our priming click lands on `pad_hwnd`
         // (setting this STA thread's synchronous `VK_LBUTTON` state for `SHDoDragDrop`) without clicking user apps!
@@ -1553,15 +1710,15 @@ fn run_ole_drag_sta_thread(
 
         let deadline = Instant::now() + Duration::from_millis(90);
         let mut msg: MSG = std::mem::zeroed();
-        while !got_down.load(Ordering::SeqCst) && Instant::now() < deadline {
+        while !pad_state.got_down.load(Ordering::SeqCst) && Instant::now() < deadline {
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_LBUTTONDOWN {
-                    got_down.store(true, Ordering::SeqCst);
+                    pad_state.got_down.store(true, Ordering::SeqCst);
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if !got_down.load(Ordering::SeqCst) {
+            if !pad_state.got_down.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -1580,13 +1737,16 @@ fn run_ole_drag_sta_thread(
         );
         let _ = ShowWindow(pad_hwnd, SW_HIDE);
 
-        if !got_down.load(Ordering::SeqCst)
+        if !pad_state.got_down.load(Ordering::SeqCst)
             || cancelled.load(Ordering::SeqCst)
             || drop_dispatched.load(Ordering::SeqCst)
         {
             if left_injected_down.swap(false, Ordering::SeqCst) {
                 crate::win_input::send_injected_left_button(false);
             }
+            SetWindowLongPtrW(pad_hwnd, GWLP_USERDATA, 0);
+            pad_hwnd_slot.store(0, Ordering::SeqCst);
+            sta_tid.store(0, Ordering::SeqCst);
             let _ = DestroyWindow(pad_hwnd);
             OleUninitialize();
             return (false, 0);
@@ -1619,12 +1779,21 @@ fn run_ole_drag_sta_thread(
                 arr.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject)
         {
             started_ok = true;
+            // 80 ms heartbeat timer guarantees `SHDoDragDrop`'s modal loop always wakes to poll
+            // `WinGlideDropSource::QueryContinueDrag`, even over elevated windows where UIPI blocks SendInput!
+            let _ = SetTimer(pad_hwnd, 1, 80, None);
+            let drop_source: IDropSource = WinGlideDropSource {
+                drop_dispatched: Arc::clone(drop_dispatched),
+                cancelled: Arc::clone(cancelled),
+            }
+            .into();
             let res = SHDoDragDrop(
                 Some(WinHwnd(pad_hwnd as *mut core::ffi::c_void)),
                 &data_obj,
-                None::<&IDropSource>,
+                Some(&drop_source),
                 DROPEFFECT_COPY,
             );
+            let _ = KillTimer(pad_hwnd, 1);
             if let Ok(de) = res {
                 eff_val = de.0;
             }
@@ -1637,6 +1806,9 @@ fn run_ole_drag_sta_thread(
         if left_injected_down.swap(false, Ordering::SeqCst) {
             crate::win_input::send_injected_left_button(false);
         }
+        SetWindowLongPtrW(pad_hwnd, GWLP_USERDATA, 0);
+        pad_hwnd_slot.store(0, Ordering::SeqCst);
+        sta_tid.store(0, Ordering::SeqCst);
         let _ = DestroyWindow(pad_hwnd);
         OleUninitialize();
 

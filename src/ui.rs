@@ -408,33 +408,68 @@ pub fn seg(
     current: &str,
     on_pick: Rc<dyn Fn(String, &mut App)>,
 ) -> Div {
+    seg_sized(id, p, options, current, on_pick, false)
+}
+
+pub fn seg_compact(
+    id: &str,
+    p: &Pal,
+    options: &[(&str, &str)],
+    current: &str,
+    on_pick: Rc<dyn Fn(String, &mut App)>,
+) -> Div {
+    seg_sized(id, p, options, current, on_pick, true)
+}
+
+fn seg_sized(
+    id: &str,
+    p: &Pal,
+    options: &[(&str, &str)],
+    current: &str,
+    on_pick: Rc<dyn Fn(String, &mut App)>,
+    compact: bool,
+) -> Div {
     let pp = *p;
+    let item_h = if compact { 22. } else { 26. };
+    let item_px = if compact { 9. } else { 11. };
+    let active_bg = if pp.dark { pp.surface2 } else { pp.surface };
     div()
         .flex()
         .flex_row()
         .flex_wrap()
+        .items_center()
         .p(px(2.))
         .rounded(px(8.))
-        .bg(p.surface2)
+        .bg(p.code)
         .border_1()
         .border_color(p.line)
         .gap(px(2.))
-        .children(options.iter().map(|(value, label)| {
+        .children(options.iter().map(move |(value, label)| {
             let on = *value == current;
             let v = (*value).to_string();
             let pick = on_pick.clone();
             div()
                 .id(sid(format!("{id}-{value}")))
                 .cursor_pointer()
-                .h(px(27.))
-                .px(px(11.))
+                .h(px(item_h))
+                .px(px(item_px))
                 .rounded(px(6.))
+                .border_1()
+                .border_color(if on {
+                    pp.line2
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .flex()
                 .items_center()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if on { pp.text } else { pp.text2 })
-                .when(on, |d| d.bg(pp.surface).shadow_sm())
+                .text_size(px(if compact { 12. } else { 12.5 }))
+                .font_weight(if on {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if on { pp.text } else { pp.text3 })
+                .when(on, |d| d.bg(active_bg).shadow_sm())
                 .hover(move |s| s.text_color(pp.text))
                 .child((*label).to_string())
                 .on_click(move |_, _, cx| pick(v.clone(), cx))

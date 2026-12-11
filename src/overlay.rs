@@ -180,8 +180,14 @@ pub fn sync_glow_overlay(cx: &mut App, active: Option<&ActiveGlow>, accent: Glow
         return;
     };
 
-    let thickness = if glow.flash { 8 } else { 5 };
     let m = glow.monitor;
+    // Always sample DPI at monitor center (not an outer edge pixel that can touch an adjacent
+    // display) and scale thickness in logical DIP so every monitor on both laptops renders the
+    // exact same sleek bar width regardless of 100% / 125% / 150% / 200% Windows scaling!
+    let scale = (win_input::monitor_dpi_at(m.x + m.width / 2, m.y + m.height / 2) as f32 / 96.0)
+        .clamp(1.0, 3.5);
+    let logical_dip = if glow.flash { 6.0 } else { 4.0 };
+    let thickness = (logical_dip * scale).round().max(4.0) as i32;
     let (x, y, w, h) = match glow.side {
         Side::Left => (m.x, m.y, thickness, m.height),
         Side::Right => (m.right() - thickness + 1, m.y, thickness, m.height),
@@ -209,7 +215,6 @@ pub fn sync_glow_overlay(cx: &mut App, active: Option<&ActiveGlow>, accent: Glow
 
     close_glow_overlay(cx);
 
-    let scale = (win_input::monitor_dpi_at(x, y) as f32 / 96.0).clamp(1.0, 3.5);
     let bounds = Bounds::new(
         point(px(x as f32 / scale), px(y as f32 / scale)),
         size(

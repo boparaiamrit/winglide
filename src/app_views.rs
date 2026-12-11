@@ -170,6 +170,8 @@ fn titlebar(p: &Pal, cx: &App) -> Div {
         div()
             .id("tb-drag")
             .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
             .h_full()
             .flex()
             .items_center()
@@ -528,6 +530,20 @@ struct DeviceChoice {
     badge: Option<String>,
 }
 
+fn clean_short_peer(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    let clean = head.trim_end_matches(|c: char| matches!(c, '-' | '_' | ' ' | '.'));
+    if clean.is_empty() {
+        format!("{head}…")
+    } else {
+        format!("{clean}…")
+    }
+}
+
 fn is_bluetooth_audio_name(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     l.contains("bluetooth")
@@ -595,7 +611,7 @@ fn device_picker_row(
                 .cursor_pointer()
                 .flex_1()
                 .min_w(px(220.))
-                .h(px(34.))
+                .h(px(32.))
                 .px(px(11.))
                 .rounded(px(8.))
                 .bg(p.surface2)
@@ -647,7 +663,7 @@ fn device_picker_row(
             div()
                 .id(sid(id_ref))
                 .cursor_pointer()
-                .size(px(34.))
+                .size(px(32.))
                 .flex_none()
                 .rounded(px(8.))
                 .bg(p.surface2)
@@ -742,7 +758,8 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
         .map(|pr| pr.display_name().to_string())
         .unwrap_or_else(|| "Other Laptop".into());
     let peer_id = peer_entry.map(|pr| pr.id.clone()).unwrap_or_default();
-    let short_peer: String = peer_name.chars().take(16).collect();
+    let short_peer = clean_short_peer(&peer_name, 22);
+    let active_tab_bg = if p.dark { p.surface2 } else { p.surface };
 
     let remote_sending = peer_entry
         .and_then(|pr| snap.peer_diags.get(&pr.id))
@@ -1069,12 +1086,12 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                 ),
         )
         .child(
-            // Full-width 3-column icon segmented bar: zero clipping, crisp SVG directional icons!
+            // Full-width 3-column icon segmented bar: recessed track + crisp elevated active pill
             div()
                 .w_full()
                 .p(px(3.))
                 .rounded(px(9.))
-                .bg(p.surface2)
+                .bg(p.code)
                 .border_1()
                 .border_color(p.line)
                 .flex()
@@ -1085,18 +1102,28 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                         .id(sid(format!("{id_prefix}-mic-off")))
                         .cursor_pointer()
                         .flex_none()
-                        .h(px(32.))
-                        .px(px(14.))
+                        .w(px(74.))
+                        .h(px(30.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_off {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_off { pp.text } else { pp.text2 })
-                        .when(is_off, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_off {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_off { pp.text } else { pp.text3 })
+                        .when(is_off, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "mic-off",
@@ -1124,18 +1151,28 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .px(px(12.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_send {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_send { pp.text } else { pp.text2 })
-                        .when(is_send, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_send {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_send { pp.text } else { pp.text3 })
+                        .when(is_send, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "mic",
@@ -1169,18 +1206,28 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .px(px(12.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_recv {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_recv { pp.text } else { pp.text2 })
-                        .when(is_recv, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_recv {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_recv { pp.text } else { pp.text3 })
+                        .when(is_recv, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "headphones",
@@ -1208,9 +1255,10 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
         )
         .child(mic_picker)
         .child(
-            // Smooth full-width live microphone level bar
+            // Smooth full-width live microphone level bar (unified 6px track in 38px strip)
             div()
-                .p(px(10.))
+                .h(px(38.))
+                .px(px(12.))
                 .rounded(px(9.))
                 .bg(p.surface2)
                 .border_1()
@@ -1221,13 +1269,13 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                 .gap(px(12.))
                 .child(icon(
                     "audio-lines",
-                    15.,
+                    14.5,
                     if level_pct > 2 { p.green } else { p.text3 },
                 ))
                 .child(
                     div()
                         .flex_1()
-                        .h(px(10.))
+                        .h(px(6.))
                         .rounded_full()
                         .bg(p.code)
                         .overflow_hidden()
@@ -1241,7 +1289,9 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                 )
                 .child(
                     div()
-                        .w(px(42.))
+                        .w(px(38.))
+                        .flex()
+                        .justify_end()
                         .font_family(MONO)
                         .text_size(px(11.5))
                         .text_color(p.text2)
@@ -1275,7 +1325,8 @@ fn shared_camera_card(
         .map(|pr| pr.display_name().to_string())
         .unwrap_or_else(|| "Other Laptop".into());
     let peer_id = peer_entry.map(|pr| pr.id.clone()).unwrap_or_default();
-    let short_peer: String = peer_name.chars().take(16).collect();
+    let short_peer = clean_short_peer(&peer_name, 22);
+    let active_tab_bg = if p.dark { p.surface2 } else { p.surface };
 
     let current_choice = if snap.config.cam_share_mode == CamShareMode::OnDemand {
         "send_mine"
@@ -1681,7 +1732,7 @@ fn shared_camera_card(
                 .w_full()
                 .p(px(3.))
                 .rounded(px(9.))
-                .bg(p.surface2)
+                .bg(p.code)
                 .border_1()
                 .border_color(p.line)
                 .flex()
@@ -1692,18 +1743,28 @@ fn shared_camera_card(
                         .id(sid(format!("{id_prefix}-cam-off")))
                         .cursor_pointer()
                         .flex_none()
-                        .h(px(32.))
-                        .px(px(14.))
+                        .w(px(74.))
+                        .h(px(30.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_off {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_off { pp.text } else { pp.text2 })
-                        .when(is_off, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_off {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_off { pp.text } else { pp.text3 })
+                        .when(is_off, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "webcam-off",
@@ -1728,18 +1789,28 @@ fn shared_camera_card(
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .px(px(12.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_send {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_send { pp.text } else { pp.text2 })
-                        .when(is_send, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_send {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_send { pp.text } else { pp.text3 })
+                        .when(is_send, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "webcam",
@@ -1776,18 +1847,28 @@ fn shared_camera_card(
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .px(px(12.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_recv {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_recv { pp.text } else { pp.text2 })
-                        .when(is_recv, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_recv {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_recv { pp.text } else { pp.text3 })
+                        .when(is_recv, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "video",
@@ -1816,8 +1897,8 @@ fn shared_camera_card(
         .child(cam_picker)
         .child(
             div()
-                .px(px(11.))
-                .py(px(8.))
+                .h(px(38.))
+                .px(px(12.))
                 .rounded(px(9.))
                 .bg(p.surface2)
                 .border_1()
@@ -1873,7 +1954,8 @@ fn shared_speaker_card(
         .map(|pr| pr.display_name().to_string())
         .unwrap_or_else(|| "Other Laptop".into());
     let peer_id = peer_entry.map(|pr| pr.id.clone()).unwrap_or_default();
-    let short_peer: String = peer_name.chars().take(15).collect();
+    let short_peer = clean_short_peer(&peer_name, 22);
+    let active_tab_bg = if p.dark { p.surface2 } else { p.surface };
 
     let current_choice = if snap.config.speaker_share_mode == SpeakerShareMode::StreamToPeer
         || snap.speaker_tx_active
@@ -2168,7 +2250,7 @@ fn shared_speaker_card(
                         .items_center()
                         .gap(px(6.))
                         .when(is_share, |d| {
-                            d.child(seg(
+                            d.child(seg_compact(
                                 &format!("{id_prefix}-spk-gain"),
                                 p,
                                 &[("75", "75%"), ("100", "100%"), ("125", "125%")],
@@ -2197,7 +2279,7 @@ fn shared_speaker_card(
                 .w_full()
                 .p(px(3.))
                 .rounded(px(9.))
-                .bg(p.surface2)
+                .bg(p.code)
                 .border_1()
                 .border_color(p.line)
                 .flex()
@@ -2208,18 +2290,28 @@ fn shared_speaker_card(
                         .id(sid(format!("{id_prefix}-spk-off")))
                         .cursor_pointer()
                         .flex_none()
-                        .h(px(32.))
-                        .px(px(14.))
+                        .w(px(74.))
+                        .h(px(30.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_off {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_off { pp.text } else { pp.text2 })
-                        .when(is_off, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_off {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_off { pp.text } else { pp.text3 })
+                        .when(is_off, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "volume-x",
@@ -2244,18 +2336,28 @@ fn shared_speaker_card(
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .px(px(12.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_share {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_share { pp.text } else { pp.text2 })
-                        .when(is_share, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_share {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_share { pp.text } else { pp.text3 })
+                        .when(is_share, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "speaker",
@@ -2286,18 +2388,28 @@ fn shared_speaker_card(
                         .cursor_pointer()
                         .flex_1()
                         .min_w(px(0.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .px(px(12.))
                         .rounded(px(7.))
+                        .border_1()
+                        .border_color(if is_use {
+                            pp.line2
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.))
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_use { pp.text } else { pp.text2 })
-                        .when(is_use, |d| d.bg(pp.surface).shadow_sm())
+                        .font_weight(if is_use {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_use { pp.text } else { pp.text3 })
+                        .when(is_use, |d| d.bg(active_tab_bg).shadow_sm())
                         .hover(move |s| s.text_color(pp.text))
                         .child(icon(
                             "volume-2",
@@ -2326,7 +2438,8 @@ fn shared_speaker_card(
         .child(spk_picker)
         .child(
             div()
-                .p(px(10.))
+                .h(px(38.))
+                .px(px(12.))
                 .rounded(px(9.))
                 .bg(p.surface2)
                 .border_1()
@@ -2337,13 +2450,13 @@ fn shared_speaker_card(
                 .gap(px(12.))
                 .child(icon(
                     if is_off { "volume-x" } else { "volume-2" },
-                    15.,
+                    14.5,
                     if level_pct > 2 { p.green } else { p.text3 },
                 ))
                 .child(
                     div()
                         .flex_1()
-                        .h(px(10.))
+                        .h(px(6.))
                         .rounded_full()
                         .bg(p.code)
                         .overflow_hidden()
@@ -2357,7 +2470,9 @@ fn shared_speaker_card(
                 )
                 .child(
                     div()
-                        .w(px(42.))
+                        .w(px(38.))
+                        .flex()
+                        .justify_end()
                         .font_family(MONO)
                         .text_size(px(11.5))
                         .text_color(p.text2)
@@ -3172,8 +3287,10 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
         } else {
             let addr_copy = format!("{}:{}", snap.lan_ip, snap.bound_port);
             div()
+                .flex_1()
                 .flex()
                 .flex_col()
+                .justify_between()
                 .gap(px(12.))
                 .child(
                     div()
@@ -3341,26 +3458,52 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(muted(p, "6-Digit Code"))
                 .child(input_el(&pin_in, true)),
         )
-        .child(
-            button("btn-do-join", p, Kind::Primary, false, Some("check"), Some("Connect Laptop"))
-                .when(!can_join, |d| d.opacity(0.45))
-                .when(can_join, |d| {
-                    d.on_click(|_, _, cx| {
-                        let (host, port_s, raw_pin) = {
-                            let s = app(cx);
-                            (
-                                s.join_host.trim().to_string(),
-                                s.join_port.trim().to_string(),
-                                s.join_pin.clone(),
-                            )
-                        };
-                        let digits: String = raw_pin.chars().filter(|c| c.is_ascii_digit()).collect();
-                        let port: u16 = port_s.parse().unwrap_or(config::DEFAULT_PORT);
-                        cx.global_mut::<AppState>().join_pin.clear();
-                        send_cmd(cx, MeshCommand::JoinPair { host, port, pin: digits });
-                    })
-                }),
-        );
+        .child(if can_join {
+            button(
+                "btn-do-join",
+                p,
+                Kind::Primary,
+                false,
+                Some("check"),
+                Some("Connect Laptop"),
+            )
+            .on_click(|_, _, cx| {
+                let (host, port_s, raw_pin) = {
+                    let s = app(cx);
+                    (
+                        s.join_host.trim().to_string(),
+                        s.join_port.trim().to_string(),
+                        s.join_pin.clone(),
+                    )
+                };
+                let digits: String = raw_pin.chars().filter(|c| c.is_ascii_digit()).collect();
+                let port: u16 = port_s.parse().unwrap_or(config::DEFAULT_PORT);
+                cx.global_mut::<AppState>().join_pin.clear();
+                send_cmd(cx, MeshCommand::JoinPair { host, port, pin: digits });
+            })
+            .into_any_element()
+        } else {
+            div()
+                .id("btn-do-join-disabled")
+                .cursor_default()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .h(px(32.))
+                .px(px(14.))
+                .rounded(px(7.))
+                .bg(p.surface2)
+                .border_1()
+                .border_color(p.line)
+                .text_color(p.text3)
+                .text_size(px(BODY))
+                .font_weight(FontWeight::MEDIUM)
+                .child(icon("check", 14., p.text3))
+                .child("Enter 6-Digit Code to Connect")
+                .into_any_element()
+        });
 
     div()
         .flex()
@@ -3372,7 +3515,7 @@ fn pair_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 .flex_col()
                 .gap(px(2.))
                 .child(h1(p, "Pair a Laptop"))
-                .child(sub(p, "Connect up to 3 Windows laptops over Wi-Fi or Ethernet.")),
+                .child(sub(p, "Connect up to 3 Windows laptops over USB-C, Ethernet, Wi-Fi Direct, or Wi-Fi.")),
         )
         .when_some(snap.pair_notice.clone(), |d, (ok, msg)| {
             d.child(banner(
@@ -4096,11 +4239,13 @@ fn connection_paths_card(p: &Pal, snap: &MeshSnapshot) -> Div {
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .gap(px(10.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(260.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -4241,12 +4386,12 @@ fn input_helper_field(p: &Pal) -> AnyElement {
     use crate::secure_input::{HelperStatus, helper_connected, helper_status_cached};
     let status = helper_status_cached();
     let installed = matches!(status, HelperStatus::Running | HelperStatus::Stopped);
-    let label = match status {
-        HelperStatus::NotInstalled => "Off",
-        HelperStatus::Running if helper_connected() => "On · connected",
-        HelperStatus::Running => "On · connecting…",
-        HelperStatus::Stopped => "Installed · stopped",
-        HelperStatus::Unknown => "Unknown",
+    let (status_tone, status_label, show_dot) = match status {
+        HelperStatus::NotInstalled => (Tone::Neutral, "Off", false),
+        HelperStatus::Running if helper_connected() => (Tone::Ok, "Active", true),
+        HelperStatus::Running => (Tone::Info, "Connecting…", true),
+        HelperStatus::Stopped => (Tone::Warn, "Stopped", true),
+        HelperStatus::Unknown => (Tone::Neutral, "Unknown", false),
     };
     let action = if installed {
         button("btn-input-helper", p, Kind::Ghost, true, Some("x"), Some("Remove"))
@@ -4283,7 +4428,7 @@ fn input_helper_field(p: &Pal) -> AnyElement {
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .child(muted(p, label))
+            .child(pill(p, status_tone, status_label, show_dot))
             .child(action),
     )
     .into_any_element()

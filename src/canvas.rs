@@ -14,14 +14,14 @@ use crate::{AppState, Page, app, go, notify, send_cmd};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-pub const CANVAS_W: f32 = 780.0;
-pub const CANVAS_H: f32 = 440.0;
-pub const PEER_TILE_W: f32 = 208.0;
-pub const PEER_TILE_H: f32 = 120.0;
+pub const CANVAS_W: f32 = 800.0;
+pub const CANVAS_H: f32 = 356.0;
+pub const PEER_TILE_W: f32 = 218.0;
+pub const PEER_TILE_H: f32 = 112.0;
 /// Height of the proportional mini-map of a paired laptop's own screens inside its tile.
-const SCREENS_AREA_H: f32 = 52.0;
-const SNAP_GAP_X: f32 = 40.0;
-const SNAP_GAP_Y: f32 = 30.0;
+const SCREENS_AREA_H: f32 = 46.0;
+const SNAP_GAP_X: f32 = 36.0;
+const SNAP_GAP_Y: f32 = 24.0;
 const MAGNET_RADIUS: f32 = 140.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -100,9 +100,9 @@ pub fn layout_center_monitors(monitors: &[MonitorRect]) -> Vec<ScreenBox> {
     let mons = if monitors.is_empty() { &fallback } else { monitors };
     let union = MonitorRect::union(mons);
 
-    // Center safe box: max 252 x 104 px so Top/Bottom/Left/Right peer tiles + cables fit cleanly!
-    let max_w = if mons.len() > 1 { 252.0 } else { 168.0 };
-    let max_h = 104.0;
+    // Center safe box: max 246 x 96 px so Top/Bottom/Left/Right peer tiles + cables fit cleanly!
+    let max_w = if mons.len() > 1 { 246.0 } else { 164.0 };
+    let max_h = 96.0;
     let scale = (max_w / union.width.max(1) as f32)
         .min(max_h / union.height.max(1) as f32)
         .clamp(0.015, 0.12);
@@ -540,7 +540,9 @@ fn render_connector_cable(
         }
     }
 
-    // Endpoint port pins
+    // Endpoint port pins (RTT is already displayed cleanly in the tile's green transport pill,
+    // avoiding cramped badge overlap across short connector wires).
+    let _ = rtt_ms;
     for (px_x, px_y) in [(ax, ay), (bx, by)] {
         els.push(
             div()
@@ -552,30 +554,6 @@ fn render_connector_cable(
                 .bg(wire_col)
                 .border_2()
                 .border_color(p.bg)
-                .into_any_element(),
-        );
-    }
-
-    if let Some(ms) = rtt_ms {
-        let (mx, my) = match side {
-            Side::Left | Side::Right => ((ax + bx) * 0.5 - 20.0, (ay + by) * 0.5 - 22.0),
-            Side::Top | Side::Bottom => ((ax + bx) * 0.5 + 8.0, (ay + by) * 0.5 - 9.0),
-        };
-        els.push(
-            div()
-                .absolute()
-                .left(px(mx))
-                .top(px(my))
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(5.0))
-                .bg(p.code)
-                .border_1()
-                .border_color(p.line2)
-                .font_family(MONO)
-                .text_size(px(10.5))
-                .text_color(p.accent_text)
-                .child(format!("{ms:.1}ms"))
                 .into_any_element(),
         );
     }
@@ -757,45 +735,51 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
         );
     }
 
-    // 2. Compass edge labels on outer canvas frame (`UP · TOP`, `DOWN · BOTTOM`, `LEFT`, `RIGHT`)
+    // 2. Compass edge labels placed in non-colliding frame zones (never clipped behind Left/Right tiles)
     stage = stage
         .child(
             div()
                 .absolute()
-                .top(px(6.))
-                .left(px(CANVAS_W * 0.5 - 32.))
+                .top(px(7.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
                 .font_family(MONO)
-                .text_size(px(10.5))
+                .text_size(px(10.))
                 .text_color(p.text3)
                 .child("UP · TOP"),
         )
         .child(
             div()
                 .absolute()
-                .bottom(px(5.))
-                .left(px(CANVAS_W * 0.5 - 44.))
+                .bottom(px(6.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
                 .font_family(MONO)
-                .text_size(px(10.5))
+                .text_size(px(10.))
                 .text_color(p.text3)
                 .child("DOWN · BOTTOM"),
         )
         .child(
             div()
                 .absolute()
-                .left(px(10.))
-                .top(px(CANVAS_H * 0.5 - 8.))
+                .left(px(12.))
+                .top(px(7.))
                 .font_family(MONO)
-                .text_size(px(10.5))
+                .text_size(px(10.))
                 .text_color(p.text3)
                 .child("LEFT"),
         )
         .child(
             div()
                 .absolute()
-                .right(px(10.))
-                .top(px(CANVAS_H * 0.5 - 8.))
+                .right(px(12.))
+                .top(px(7.))
                 .font_family(MONO)
-                .text_size(px(10.5))
+                .text_size(px(10.))
                 .text_color(p.text3)
                 .child("RIGHT"),
         );
@@ -810,10 +794,10 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             .id("undock-zone")
             .cursor_pointer()
             .absolute()
-            .right(px(12.))
-            .bottom(px(10.))
-            .w(px(176.))
-            .h(px(54.))
+            .right(px(10.))
+            .bottom(px(8.))
+            .w(px(166.))
+            .h(px(44.))
             .rounded(px(8.))
             .border_1()
             .border_color(if undock_hi { p.amber } else { p.line2 })
@@ -825,14 +809,14 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             .gap(px(1.))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if undock_hi { p.amber } else { p.text2 })
                     .child("Shortcut-Only Dock"),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(10.))
                     .text_color(p.text3)
                     .child("Drop here to detach edge"),
             )
@@ -1085,10 +1069,7 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                 st.rtt_ms,
             )
         });
-        let screens_lbl = match st.monitors.len() {
-            0 | 1 => "1 screen".to_string(),
-            n => format!("{n} screens"),
-        };
+        let _ = st.monitors.len();
 
         let pid_down = peer.id.clone();
         let pid_glide = peer.id.clone();
@@ -1233,35 +1214,20 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .flex()
-                                .flex_row()
-                                .items_baseline()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text)
-                                        .truncate()
-                                        .child(peer.display_name().to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_family(MONO)
-                                        .text_size(px(9.5))
-                                        .text_color(p.text3)
-                                        .child(screens_lbl),
-                                ),
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text)
+                                .truncate()
+                                .child(peer.display_name().to_string()),
                         )
                         .when(can_glide, |d| {
                             d.child(
                                 div()
                                     .id(sid(format!("tile-go-{}", peer.id)))
                                     .flex_none()
+                                    .h(px(20.))
                                     .px(px(6.))
-                                    .py(px(1.5))
-                                    .rounded(px(4.))
+                                    .rounded(px(5.))
                                     .bg(pp.surface3)
                                     .hover(move |s| s.bg(pp.accent).text_color(pp.accent_fg))
                                     .flex()
@@ -1316,13 +1282,15 @@ pub fn spatial_layout_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                 .gap(px(10.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(260.))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(h2(p, "Spatial Layout & Multi-Monitor Connector Map"))
+                        .child(h2(p, "Desk & Multi-Monitor Map"))
                         .child(muted(
                             p,
-                            "Drag and drop any laptop onto Up, Down, Left, or Right connectors (or click a preset below)",
+                            "Drag any laptop onto Up, Down, Left, or Right connectors, or pick a layout preset",
                         )),
                 )
                 .child(

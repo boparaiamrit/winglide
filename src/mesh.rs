@@ -40,7 +40,7 @@ use crate::win_input::{
     CaptureControl, CapturedEvent, InputDriver, LIVE_GHOST_OFFSET_X, LIVE_GHOST_OFFSET_Y,
     elevate_input_thread_priority, monotonic_ms, move_live_drag_ghost,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -656,9 +656,21 @@ pub fn start_mesh(
         let driver_d = Arc::clone(&driver);
         let shutdown_d = Arc::clone(&shutdown);
         let dial_set: Arc<Mutex<BTreeMap<String, Instant>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let in_flight: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
         thread::Builder::new()
             .name("winglide-dialer".into())
             .spawn(move || {
+                struct DialFlightGuard {
+                    set: Arc<Mutex<BTreeSet<String>>>,
+                    peer_id: String,
+                }
+                impl Drop for DialFlightGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = self.set.lock() {
+                            g.remove(&self.peer_id);
+                        }
+                    }
+                }
                 while !shutdown_d.load(Ordering::Relaxed) {
                     #[allow(clippy::type_complexity)]
                     let to_dial: Vec<(PeerEntry, String, String, u16, Vec<String>, Vec<(String, String)>)> = {
@@ -693,20 +705,32 @@ pub fn start_mesh(
                     };
                     for (peer, my_id, my_name, my_port, paired_ids, hosts) in to_dial {
                         let should_dial = {
-                            let mut map = dial_set.lock().unwrap();
-                            let ok = map
-                                .get(&peer.id)
-                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1400));
-                            if ok {
-                                map.insert(peer.id.clone(), Instant::now());
+                            let mut active = in_flight.lock().unwrap();
+                            if active.contains(&peer.id) {
+                                false
+                            } else {
+                                let mut map = dial_set.lock().unwrap();
+                                let ok = map
+                                    .get(&peer.id)
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1400));
+                                if ok {
+                                    map.insert(peer.id.clone(), Instant::now());
+                                    active.insert(peer.id.clone());
+                                }
+                                ok
                             }
-                            ok
                         };
                         if should_dial {
                             let tx_c = ev_tx_d.clone();
                             let drv_c = Arc::clone(&driver_d);
                             let sht_c = Arc::clone(&shutdown_d);
+                            let fl_c = Arc::clone(&in_flight);
+                            let pid_g = peer.id.clone();
                             thread::spawn(move || {
+                                let _guard = DialFlightGuard {
+                                    set: fl_c,
+                                    peer_id: pid_g,
+                                };
                                 run_outbound_link(
                                     peer, hosts, my_id, my_name, my_port, paired_ids, drv_c, tx_c,
                                     sht_c,
@@ -3436,31 +3460,35 @@ fn run_coordinator_loop(
                                 DecodedFastPacket::Pong { sent_us, kind } => {
                                     let now_us = qpc_origin.elapsed().as_micros() as u64;
                                     let rtt_us = now_us.saturating_sub(sent_us).max(50);
-                                    let prev_kind = sess.active_fast_path.map(|x| x.1);
-                                    sess.record_pong(src, kind, rtt_us);
-                                    if let Some((_, best_kind, best_rtt)) = sess.active_fast_path {
-                                        if let Some(l) = st.out_links.get_mut(&peer_id) {
-                                            let old = l.rtt_us.unwrap_or(0);
-                                            l.rtt_us = Some(best_rtt);
-                                            if prev_kind != Some(best_kind)
-                                                || best_rtt.abs_diff(old) >= 200
-                                            {
-                                                dirty = true;
+                                    // Drop stale sleep/wake pongs (> 1.5 s) so a laptop wake cycle never
+                                    // poisons RTT with 56,000 ms spikes or logs spurious upgrades.
+                                    if rtt_us <= 1_500_000 {
+                                        let prev_kind = sess.active_fast_path.map(|x| x.1);
+                                        sess.record_pong(src, kind, rtt_us);
+                                        if let Some((_, best_kind, best_rtt)) = sess.active_fast_path {
+                                            if let Some(l) = st.out_links.get_mut(&peer_id) {
+                                                let old = l.rtt_us.unwrap_or(0);
+                                                l.rtt_us = Some(best_rtt);
+                                                if prev_kind != Some(best_kind)
+                                                    || best_rtt.abs_diff(old) >= 200
+                                                {
+                                                    dirty = true;
+                                                }
                                             }
-                                        }
-                                        if prev_kind != Some(best_kind) {
-                                            let peer_name = st
-                                                .config
-                                                .peers
-                                                .iter()
-                                                .find(|p| p.id == peer_id)
-                                                .map(|p| p.display_name().to_string())
-                                                .unwrap_or_else(|| "peer".into());
-                                            st.log(format!(
-                                                "Fast-lane upgraded -> {} ({:.2} ms to {peer_name})",
-                                                best_kind.badge_label(),
-                                                best_rtt as f32 / 1000.0
-                                            ));
+                                            if prev_kind != Some(best_kind) {
+                                                let peer_name = st
+                                                    .config
+                                                    .peers
+                                                    .iter()
+                                                    .find(|p| p.id == peer_id)
+                                                    .map(|p| p.display_name().to_string())
+                                                    .unwrap_or_else(|| "peer".into());
+                                                st.log(format!(
+                                                    "Fast-lane active: {} ({:.2} ms to {peer_name})",
+                                                    best_kind.badge_label(),
+                                                    best_rtt as f32 / 1000.0
+                                                ));
+                                            }
                                         }
                                     }
                                     if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
@@ -3468,6 +3496,11 @@ fn run_coordinator_loop(
                                     }
                                 }
                                 DecodedFastPacket::Wire(msg) => {
+                                    if matches!(msg, WireMsg::MouseMove { .. })
+                                        && let Some(ref mut ole) = rx_ole_drag
+                                    {
+                                        ole.touch();
+                                    }
                                     handle_inbound_peer_msg(
                                         &mut st,
                                         &peer_id,
@@ -3506,6 +3539,7 @@ fn run_coordinator_loop(
                             hash: payload.hash,
                             text: payload.text,
                             image_zlib_b64: payload.image_b64,
+                            image_file_b64: payload.image_file_b64,
                             width: payload.width,
                             height: payload.height,
                         };
@@ -3551,6 +3585,9 @@ fn run_coordinator_loop(
                             }
                             Err(_) => break,
                         }
+                    }
+                    if let Some(ref mut ole) = rx_ole_drag {
+                        ole.touch();
                     }
                     let mut st = shared.lock().unwrap();
                     handle_inbound_peer_msg(
@@ -3705,7 +3742,11 @@ fn run_coordinator_loop(
                                 st.last_link_migration
                                     .insert(peer_id.clone(), Instant::now() + Duration::from_secs(300));
                             }
-                            st.out_links.insert(
+                            let prev_same_link = st
+                                .out_links
+                                .get(&peer_id)
+                                .is_some_and(|old| old.via_ip == via_ip && old.via_tag == via_tag);
+                            if let Some(old_link) = st.out_links.insert(
                                 peer_id.clone(),
                                 OutLinkEntry {
                                     tx,
@@ -3718,16 +3759,16 @@ fn run_coordinator_loop(
                                     via_tag,
                                     ctl,
                                 },
-                            );
+                            ) && let Some(old_ctl) = old_link.ctl
+                            {
+                                let _ = old_ctl.shutdown(std::net::Shutdown::Both);
+                            }
                             sync_udp_sessions(&st, &mut udp_sessions);
-                            st.log(format!(
-                                "Connected to {name} via {via_label} ({via_ip}){}",
-                                if (peer_caps & PROTO_CAPS_V050) != 0 {
-                                    " (v0.5+ LiveDrag & MicDiag)"
-                                } else {
-                                    ""
-                                }
-                            ));
+                            if !prev_same_link {
+                                st.log(format!(
+                                    "Connected to {name} via {via_label} ({via_ip})"
+                                ));
+                            }
                             refresh_driven_reach(&mut st, local_dpi_cache.0);
                         }
                         InternalEvent::OutLinkDown { peer_id, reason } => {
@@ -3888,6 +3929,7 @@ fn run_coordinator_loop(
                                 hash,
                                 text,
                                 image_zlib_b64,
+                                image_file_b64,
                                 width,
                                 height,
                             } => {
@@ -3897,6 +3939,7 @@ fn run_coordinator_loop(
                                         hash,
                                         text,
                                         image_b64: image_zlib_b64,
+                                        image_file_b64,
                                         width,
                                         height,
                                     });
@@ -4526,15 +4569,17 @@ fn run_coordinator_loop(
                                     if let Some(ref mut ole) = rx_ole_drag
                                         && ole.transfer_id == transfer_id
                                     {
+                                        ole.touch();
                                         ole.drop_requested_at = Some(cur);
                                         if beam_rx_hub.is_stream_ready(&peer_id, transfer_id) {
                                             ole.trigger_drop(cur);
                                         } else {
                                             ole.drop_pending_at = Some(cur);
+                                            ole.drop_pending_since = Some(Instant::now());
                                             if let Some((ref mut g, _, _)) = rx_live_drag
                                                 && g.transfer_id == transfer_id
                                             {
-                                                g.target_label = "Finishing transfer -> dropping…".into();
+                                                g.target_label = "Finishing transfer…".into();
                                             }
                                         }
                                         dirty = true;
@@ -4583,7 +4628,7 @@ fn run_coordinator_loop(
                                         rx_live_drag
                                         && g.transfer_id == transfer_id
                                     {
-                                        g.target_label = format!("Finishing -> {target_label}…");
+                                        g.target_label = format!("Saving to {target_label}…");
                                         *clear_at =
                                             Some(Instant::now() + Duration::from_millis(900));
                                     }
@@ -4658,6 +4703,11 @@ fn run_coordinator_loop(
                                         &rel_path,
                                         &data,
                                     ) {
+                                        if let Some(ref mut ole) = rx_ole_drag
+                                            && ole.transfer_id == transfer_id
+                                        {
+                                            ole.touch();
+                                        }
                                         if let Some((ref mut g, _, _)) = rx_live_drag
                                             && g.transfer_id == transfer_id
                                         {
@@ -4775,6 +4825,15 @@ fn run_coordinator_loop(
                                     let cur_ghost_lbl = rx_live_drag
                                         .as_ref()
                                         .map(|(g, _, _)| g.target_label.clone());
+                                    if was_driven.is_some()
+                                        && st.driven_by.is_none()
+                                        && rx_ole_drag
+                                            .as_ref()
+                                            .is_some_and(|o| o.drop_requested_at.is_none())
+                                        && let Some(mut ole) = rx_ole_drag.take()
+                                    {
+                                        ole.cancel();
+                                    }
                                     if st.driven_by != was_driven || cur_ghost_lbl != prev_ghost_lbl
                                     {
                                         dirty = true;
@@ -5086,6 +5145,10 @@ fn run_coordinator_loop(
                     match other_cev {
                         CapturedEvent::PanicHome => {
                             cancel_tx_live_drag(&st, &mut tx_live_drag);
+                            if let Some(mut ole) = rx_ole_drag.take() {
+                                ole.cancel();
+                            }
+                            rx_live_drag = None;
                             local_drag_paths.clear();
                             end_driving(&mut st, &capture_ctl);
                             end_driven(&mut st, &driver, true);
@@ -5095,6 +5158,9 @@ fn run_coordinator_loop(
                         }
                         CapturedEvent::TriggerToggle => {
                             dirty = true;
+                            if let Some(mut ole) = rx_ole_drag.take() {
+                                ole.cancel();
+                            }
                             if st.driving_peer.is_some() {
                                 cancel_tx_live_drag(&st, &mut tx_live_drag);
                                 end_driving(&mut st, &capture_ctl);
@@ -5146,8 +5212,12 @@ fn run_coordinator_loop(
                             extended,
                             down,
                         } => {
-                            if down && vk == 0x1B && tx_live_drag.is_some() {
+                            if down && vk == 0x1B && (tx_live_drag.is_some() || rx_ole_drag.is_some()) {
                                 cancel_tx_live_drag(&st, &mut tx_live_drag);
+                                if let Some(mut ole) = rx_ole_drag.take() {
+                                    ole.cancel();
+                                }
+                                rx_live_drag = None;
                                 st.log("Cancelled cross-screen live drag (Escape)");
                             } else if let Some(peer_id) = st.driving_peer.clone() {
                                 st.seq_counter += 1;
@@ -5197,11 +5267,13 @@ fn run_coordinator_loop(
                                 if let Some(ref mut ole) = rx_ole_drag {
                                     let pid = ole.peer_id.clone();
                                     let tid = ole.transfer_id;
+                                    ole.touch();
                                     ole.drop_requested_at = Some((x, y));
                                     if beam_rx_hub.is_stream_ready(&pid, tid) {
                                         ole.trigger_drop((x, y));
                                     } else {
                                         ole.drop_pending_at = Some((x, y));
+                                        ole.drop_pending_since = Some(Instant::now());
                                     }
                                     dirty = true;
                                 }
@@ -5388,6 +5460,96 @@ fn run_coordinator_loop(
         {
             rx_live_drag = None;
             dirty = true;
+        }
+
+        // Watchdog for native Windows Shell `SHDoDragDrop`: guarantees no white drag thumbnail
+        // or `+ Copy` badge can ever freeze on screen during huge multi-second transfers or stalls!
+        if let Some(ref ole) = rx_ole_drag {
+            if ole.is_finished() {
+                rx_ole_drag = None;
+                dirty = true;
+            } else if ole
+                .drop_pending_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(800))
+            {
+                // User already released the mouse button on a large file (e.g. 90 MB .mp4) that is
+                // still streaming: immediately dismiss the Windows Shell drag thumbnail and commit
+                // cleanly into the exact hovered folder / Desktop as soon as BeamComplete arrives!
+                if let Some(mut old_ole) = rx_ole_drag.take() {
+                    let drop_pt = old_ole.drop_pending_at.unwrap_or_else(|| driver.cursor_pos());
+                    let pid = old_ole.peer_id.clone();
+                    let tid = old_ole.transfer_id;
+                    old_ole.cancel();
+                    let (target_dir, target_label) = {
+                        let st = shared.lock().unwrap();
+                        let fb = st
+                            .beam_dest_override
+                            .clone()
+                            .unwrap_or_else(|| config::resolve_beam_destination_dir(st.config.beam_dest));
+                        if enable_live_io {
+                            file_beam::resolve_drop_target_at(
+                                drop_pt.0,
+                                drop_pt.1,
+                                &fb,
+                                st.config.beam_dest.label(),
+                            )
+                        } else {
+                            (fb, st.config.beam_dest.label().to_string())
+                        }
+                    };
+                    if let Some((done, committed, is_cb)) =
+                        beam_rx_hub.commit_live_drag_drop(&pid, tid, target_dir)
+                    {
+                        let mut st = shared.lock().unwrap();
+                        active_beam = None;
+                        finalize_received_transfer(
+                            &mut st,
+                            &pid,
+                            done,
+                            committed,
+                            is_cb,
+                            enable_live_io,
+                            &mut recent_transfers,
+                            Some(&target_label),
+                        );
+                        if let Some((ref mut g, ref mut clear_at, _)) = rx_live_drag
+                            && g.transfer_id == tid
+                        {
+                            g.done_bytes = g.total_bytes;
+                            g.dropped_flash = true;
+                            g.target_label = format!("Dropped into {target_label}");
+                            *clear_at = Some(Instant::now() + Duration::from_millis(280));
+                        }
+                    } else if let Some((ref mut g, _, _)) = rx_live_drag
+                        && g.transfer_id == tid
+                    {
+                        g.target_label = format!("Saving to {target_label}…");
+                    }
+                    dirty = true;
+                }
+            } else if ole.drop_requested_at.is_none()
+                && (ole.last_activity_at.elapsed() >= Duration::from_secs(12)
+                    || ole.started_at.elapsed() >= Duration::from_secs(90))
+            {
+                if let Some(mut old_ole) = rx_ole_drag.take() {
+                    let pid = old_ole.peer_id.clone();
+                    let tid = old_ole.transfer_id;
+                    old_ole.cancel();
+                    beam_rx_hub.cancel_transfer(&pid, tid);
+                    if rx_live_drag
+                        .as_ref()
+                        .is_some_and(|(g, _, _)| g.transfer_id == tid)
+                    {
+                        rx_live_drag = None;
+                        active_beam = None;
+                    }
+                    shared
+                        .lock()
+                        .unwrap()
+                        .log("Cleared idle Windows Shell drag overlay cleanly");
+                    dirty = true;
+                }
+            }
         }
 
         // Native Windows 11 On-Demand Shared Webcam Lifecycle (Receiver Virtual Camera + Sender Capture)
@@ -6099,7 +6261,18 @@ fn run_coordinator_loop(
                     snap.ble_radio_active = ble_radio_active;
                     snap.wfd_radio_active = wfd_radio_active;
                     snap.wfd_ssid = wfd_ssid.clone();
-                    snap.wfd_status = wfd_status_text.clone();
+                    let any_cable_live = snap.peer_status.values().any(|ps| {
+                        ps.connected_out
+                            && (ps.fast_kind.is_some_and(|k| k.is_cable()) || ps.link_kind.is_cable())
+                    });
+                    snap.wfd_status = if any_cable_live
+                        && !wfd_status_text.starts_with("Connected")
+                        && !wfd_status_text.is_empty()
+                    {
+                        "Standby (faster cable link active)".into()
+                    } else {
+                        wfd_status_text.clone()
+                    };
                     snap.fast_udp_port = fast_udp_port;
                     snap.pointer_calib_x1000 =
                         capture_ctl.calibrated_gain_x1000.load(Ordering::Relaxed);
@@ -6923,6 +7096,7 @@ fn handle_inbound_peer_msg(
             hash,
             text,
             image_zlib_b64,
+            image_file_b64,
             width,
             height,
         } => {
@@ -6935,6 +7109,7 @@ fn handle_inbound_peer_msg(
                     hash,
                     text,
                     image_b64: image_zlib_b64,
+                    image_file_b64,
                     width,
                     height,
                 });

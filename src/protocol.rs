@@ -314,8 +314,12 @@ pub enum WireMsg {
         hash: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// Raw RGBA from v0.10.3 and older senders (base64); only received now.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image_zlib_b64: Option<String>,
+        /// PNG or JPEG file bytes (base64), v0.10.4+. Older peers ignore the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_file_b64: Option<String>,
         #[serde(default)]
         width: u32,
         #[serde(default)]

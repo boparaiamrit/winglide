@@ -1442,19 +1442,30 @@ pub fn flush_pending_popup_hwnds() {
                 4,
             );
 
-            let (px_x, px_y, flags) = match op.phys_rect {
-                Some((x, y, _)) => (
+            let (px_x, px_y, px_w, px_h, flags) = match op.phys_rect {
+                Some((x, y, Some((w, h)))) => (
                     x,
                     y,
+                    w.max(1),
+                    h.max(1),
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                ),
+                Some((x, y, None)) => (
+                    x,
+                    y,
+                    0,
+                    0,
                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 ),
                 None => (
                     0,
                     0,
+                    0,
+                    0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 ),
             };
-            SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, 0, 0, flags);
+            SetWindowPos(hwnd, HWND_TOPMOST, px_x, px_y, px_w, px_h, flags);
         }
     }
 }

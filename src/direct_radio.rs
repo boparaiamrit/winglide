@@ -422,6 +422,11 @@ impl UdpPeerSession {
     }
 
     pub fn record_pong(&mut self, from: SocketAddr, kind: DirectPathKind, rtt_us: u64) {
+        // Reject bogus wake-from-sleep / queued-buffer RTT outliers (> 1.5 s) so a laptop sleep
+        // cycle can never poison LAN latency with 56,000 ms spikes or trigger Ethernet <-> Wi-Fi flapping.
+        if rtt_us > 1_500_000 {
+            return;
+        }
         let now = Instant::now();
         if let Some(entry) = self.candidates.iter_mut().find(|(sa, _, _, _)| *sa == from) {
             // Preserve the authoritative candidate kind from `DirectLinkOffer` so an in-flight
@@ -429,7 +434,17 @@ impl UdpPeerSession {
             if entry.1 == DirectPathKind::TcpLan {
                 entry.1 = kind;
             }
-            entry.2 = Some(rtt_us);
+            let smoothed = match (entry.2, entry.3) {
+                (Some(prev), Some(at)) if at.elapsed().as_millis() <= 4000 => {
+                    if rtt_us <= prev {
+                        (prev + rtt_us) / 2
+                    } else {
+                        (prev.saturating_mul(3).saturating_add(rtt_us)) / 4
+                    }
+                }
+                _ => rtt_us,
+            };
+            entry.2 = Some(smoothed);
             entry.3 = Some(now);
         } else {
             self.candidates.push((from, kind, Some(rtt_us), Some(now)));
@@ -1233,10 +1248,16 @@ fn connect_wfd_device(
                     let ok = st == DevicePairingResultStatus::Paired
                         || st == DevicePairingResultStatus::AlreadyPaired;
                     if !ok {
-                        set_wfd_status(
-                            status,
-                            format!("Wi-Fi Direct pairing with {peer_label}: {st:?}"),
-                        );
+                        let friendly = match st {
+                            DevicePairingResultStatus::NotReadyToPair => "Standby — peer not ready yet",
+                            DevicePairingResultStatus::OperationAlreadyInProgress => "Pairing already in progress…",
+                            DevicePairingResultStatus::RejectedByHandler => "Waiting for peer confirmation",
+                            DevicePairingResultStatus::AccessDenied => "Standby — ready when needed",
+                            DevicePairingResultStatus::AuthenticationTimeout => "Timed out — will retry automatically",
+                            DevicePairingResultStatus::ConnectionRejected => "Standby — peer busy",
+                            _ => "Standby — ready when needed",
+                        };
+                        set_wfd_status(status, format!("Wi-Fi Direct ({peer_label}): {friendly}"));
                     }
                     ok
                 })
@@ -1596,5 +1617,15 @@ mod tests {
         let (sa, kind, _) = sess.live_fast_target().expect("eth path");
         assert_eq!(kind, DirectPathKind::DirectWired);
         assert_eq!(sa.ip().to_string(), "192.168.0.164");
+
+        // Sleep/wake bogus 56-second RTT outlier MUST be ignored without poisoning Ethernet RTT!
+        let before_rtt = sess.live_fast_target().unwrap().2;
+        sess.record_pong(
+            "192.168.0.164:24841".parse().unwrap(),
+            DirectPathKind::DirectWired,
+            56_484_490,
+        );
+        let after_rtt = sess.live_fast_target().unwrap().2;
+        assert_eq!(after_rtt, before_rtt);
     }
 }
