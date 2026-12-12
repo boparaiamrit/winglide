@@ -13,6 +13,7 @@ mod crypto;
 mod direct_radio;
 mod edge;
 mod file_beam;
+mod key_router;
 mod mesh;
 mod overlay;
 mod protocol;

@@ -699,6 +699,8 @@ struct HookContext {
     trigger_down: AtomicBool,
     trigger_last_tap_ms: AtomicU64,
     swallow_trigger_up: AtomicBool,
+    /// Sends each key's release wherever its press went, so no key stays held on either PC.
+    keys: crate::key_router::KeyRouter,
 }
 
 #[cfg(windows)]
@@ -956,6 +958,7 @@ pub fn start_win32_capture_thread(
         trigger_down: AtomicBool::new(false),
         trigger_last_tap_ms: AtomicU64::new(0),
         swallow_trigger_up: AtomicBool::new(false),
+        keys: crate::key_router::KeyRouter::new(),
     });
 
     unsafe extern "system" fn raw_wnd_proc(
@@ -1076,22 +1079,29 @@ pub fn start_win32_capture_thread(
                         return 1;
                     }
                     if redirecting {
+                        // Swallowed while driving the peer, except the release of a press
+                        // this PC already saw: without it Right Ctrl stays held here.
+                        if up && ctx.keys.route(vk, false, true).to_local() {
+                            return CallNextHookEx(null_mut(), code, wparam, lparam);
+                        }
                         return 1;
                     }
                 }
             }
 
-            if redirecting {
+            let route = ctx.keys.route(vk, down, redirecting);
+            if route.to_remote() {
                 let _ = ctx.tx.send(CapturedEvent::Key {
                     vk,
                     scan,
                     extended,
                     down,
                 });
-                return 1;
             }
-
-            CallNextHookEx(null_mut(), code, wparam, lparam)
+            if route.to_local() {
+                return CallNextHookEx(null_mut(), code, wparam, lparam);
+            }
+            1
         }
     }
 
