@@ -29,7 +29,7 @@ pub enum TrayAction {
 
 pub struct Tray {
     icon: TrayIcon,
-    last_mood: Option<TrayMood>,
+    last_mood: Option<(TrayMood, bool)>,
     last_tip: String,
     last_paused: bool,
     last_autostart: bool,
@@ -49,8 +49,9 @@ pub struct Tray {
     last_update_label: String,
 }
 
-/// Generate a crisp 32x32 RGBA tray icon depicting three linked widescreen laptops.
-fn make_icon(mood: TrayMood) -> Icon {
+/// Generate a crisp 32x32 RGBA tray icon depicting three linked widescreen laptops. live adds a
+/// red dot while this laptop's microphone or webcam is being sent to another laptop.
+fn make_icon(mood: TrayMood, live: bool) -> Icon {
     const N: usize = 32;
     let mut rgba = vec![0u8; N * N * 4];
 
@@ -108,7 +109,14 @@ fn make_icon(mood: TrayMood) -> Icon {
             };
 
             let idx = (y * N + x) * 4;
-            if beam {
+            let live_dot = live && (fx - 26.0).hypot(fy - 26.0) <= 5.0;
+            if live_dot {
+                let edge = (fx - 26.0).hypot(fy - 26.0) > 3.8;
+                rgba[idx] = if edge { 255 } else { 235 };
+                rgba[idx + 1] = if edge { 255 } else { 48 };
+                rgba[idx + 2] = if edge { 255 } else { 48 };
+                rgba[idx + 3] = 255;
+            } else if beam {
                 rgba[idx] = 255;
                 rgba[idx + 1] = 255;
                 rgba[idx + 2] = 255;
@@ -168,13 +176,13 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_tooltip("WinGlide · Ready")
-            .with_icon(make_icon(TrayMood::Idle))
+            .with_icon(make_icon(TrayMood::Idle, false))
             .build()
             .ok()?;
 
         Some(Self {
             icon,
-            last_mood: Some(TrayMood::Idle),
+            last_mood: Some((TrayMood::Idle, false)),
             last_tip: "WinGlide · Ready".to_string(),
             last_paused: paused,
             last_autostart: autostart_on,
@@ -211,6 +219,7 @@ impl Tray {
         autostart_on: bool,
         latest_rx: Option<&str>,
         peers: &[(String, String, bool)],
+        live: bool,
     ) {
         if paused != self.last_paused {
             self.pause_item.set_checked(paused);
@@ -232,9 +241,9 @@ impl Tray {
             }
             self.last_rx_label = next_rx.to_string();
         }
-        if self.last_mood != Some(mood) {
-            let _ = self.icon.set_icon(Some(make_icon(mood)));
-            self.last_mood = Some(mood);
+        if self.last_mood != Some((mood, live)) {
+            let _ = self.icon.set_icon(Some(make_icon(mood, live)));
+            self.last_mood = Some((mood, live));
         }
         if tip != self.last_tip {
             let _ = self.icon.set_tooltip(Some(tip));

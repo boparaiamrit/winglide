@@ -330,10 +330,21 @@ pub struct AppConfig {
     pub mic_input_source: String,
     #[serde(default = "default_true")]
     pub allow_remote_mic: bool,
+    /// Whether a paired laptop may turn this laptop's microphone sharing on (`privacy`).
+    /// `None` until first decided at load.
+    #[serde(default)]
+    pub allow_peer_start_mic: Option<bool>,
+    /// Whether a paired laptop may turn this laptop's webcam sharing on (`privacy`).
+    #[serde(default)]
+    pub allow_peer_start_cam: Option<bool>,
     #[serde(default = "default_mic_target")]
     pub mic_output_target: String,
     #[serde(default = "default_true")]
     pub auto_default_remote_mic: bool,
+    /// Windows' own default mics (console, multimedia, communications) while the WinGlide mic is
+    /// selected, so a crash or reload can still give them back (see `mic_default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_default_mics: Option<[Option<String>; 3]>,
     #[serde(default)]
     pub cam_share_mode: CamShareMode,
     #[serde(default = "default_mic_source")]
@@ -402,8 +413,11 @@ impl Default for AppConfig {
             mic_share_mode: MicShareMode::Off,
             mic_input_source: "default".into(),
             allow_remote_mic: true,
+            allow_peer_start_mic: None,
+            allow_peer_start_cam: None,
             mic_output_target: "auto".into(),
             auto_default_remote_mic: true,
+            saved_default_mics: None,
             cam_share_mode: CamShareMode::Off,
             cam_input_source: "default".into(),
             allow_remote_cam: true,
@@ -454,6 +468,15 @@ impl AppConfig {
     }
 
     pub fn normalize(&mut self) {
+        // First run with these settings: keep an existing sharing setup working, else start closed.
+        self.allow_peer_start_mic = Some(crate::privacy::initial_allow(
+            self.allow_peer_start_mic,
+            self.mic_share_mode != MicShareMode::Off,
+        ));
+        self.allow_peer_start_cam = Some(crate::privacy::initial_allow(
+            self.allow_peer_start_cam,
+            self.cam_share_mode != CamShareMode::Off,
+        ));
         if !crypto::is_valid_machine_id(&self.machine_id) {
             self.machine_id = crypto::generate_machine_id();
         }

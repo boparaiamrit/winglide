@@ -289,7 +289,6 @@ pub struct FrameWriter {
     file: windows::Win32::Foundation::HANDLE,
     mapping: windows::Win32::Foundation::HANDLE,
     view: windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
-    nv12_scratch: Vec<u8>,
 }
 
 #[cfg(windows)]
@@ -355,25 +354,22 @@ impl FrameWriter {
                 file,
                 mapping,
                 view,
-                nv12_scratch: vec![0u8; NV12_BYTES],
             })
         }
     }
 
-    /// Decode a received JPEG frame into 1280x720 NV12 and publish atomically to the virtual camera.
-    pub fn push_jpeg(&mut self, jpeg: &[u8]) -> bool {
-        if decode_jpeg_to_nv12(jpeg, &mut self.nv12_scratch) {
-            let shm = unsafe { &mut *(self.view.Value as *mut FrameShm) };
-            let cur = (shm.active_slot.load(Ordering::Acquire) as usize) & 1;
-            let next = cur ^ 1;
-            shm.slots[next].copy_from_slice(&self.nv12_scratch[..NV12_BYTES]);
-            shm.active_slot.store(next as u32, Ordering::Release);
-            shm.timestamp_ms.store(unix_ms(), Ordering::Release);
-            shm.seq.fetch_add(1, Ordering::AcqRel);
-            true
-        } else {
-            false
+    /// Publishes an already decoded 1280x720 NV12 frame (a memcpy into the idle slot).
+    pub fn publish_nv12(&mut self, nv12: &[u8]) {
+        if nv12.len() < NV12_BYTES {
+            return;
         }
+        let shm = unsafe { &mut *(self.view.Value as *mut FrameShm) };
+        let cur = (shm.active_slot.load(Ordering::Acquire) as usize) & 1;
+        let next = cur ^ 1;
+        shm.slots[next].copy_from_slice(&nv12[..NV12_BYTES]);
+        shm.active_slot.store(next as u32, Ordering::Release);
+        shm.timestamp_ms.store(unix_ms(), Ordering::Release);
+        shm.seq.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -465,16 +461,15 @@ impl DemandReader {
         }
     }
 
-    /// True whenever Zoom / Teams / Meet / Chrome / Windows Camera is actively reading our virtual camera.
+    /// True while Zoom / Teams / Meet / Chrome / Windows Camera is pulling frames from our virtual
+    /// camera. Judged from the last frame pulled only: the stream counter never falls if the
+    /// camera service dies mid-stream, which left the sender's webcam light on.
     pub fn is_in_demand(&self) -> bool {
         let shm = unsafe { &*(self.view.Value as *const DemandShm) };
         if shm.magic.load(Ordering::Acquire) != DEMAND_MAGIC {
             return false;
         }
-        let streams = shm.active_streams.load(Ordering::Acquire);
-        let last = shm.last_sample_ms.load(Ordering::Acquire);
-        let fresh = last > 0 && unix_ms().saturating_sub(last) <= 2500;
-        streams > 0 || fresh
+        crate::cam_pacing::watched(shm.last_sample_ms.load(Ordering::Acquire), unix_ms())
     }
 }
 
@@ -573,10 +568,10 @@ impl VirtualCameraSession {
         self.demand.as_ref().is_some_and(|d| d.is_in_demand())
     }
 
-    pub fn push_jpeg(&mut self, jpeg: &[u8]) {
-        if self.writer.push_jpeg(jpeg) {
-            self.rx_frames = self.rx_frames.wrapping_add(1);
-        }
+    /// Publishes a frame the caller already decoded, so the decode runs outside any lock.
+    pub fn publish_nv12(&mut self, nv12: &[u8]) {
+        self.writer.publish_nv12(nv12);
+        self.rx_frames = self.rx_frames.wrapping_add(1);
     }
 }
 
@@ -604,7 +599,7 @@ impl VirtualCameraSession {
     pub fn is_in_demand(&self) -> bool {
         false
     }
-    pub fn push_jpeg(&mut self, _jpeg: &[u8]) {}
+    pub fn publish_nv12(&mut self, _nv12: &[u8]) {}
 }
 
 // =========================================================================
@@ -615,6 +610,8 @@ pub struct CamCaptureStream {
     pub device_name: String,
     stop: Arc<AtomicBool>,
     pub tx_fps_x10: Arc<AtomicU32>,
+    /// Set when the camera was unplugged or kept failing; the owner restarts the capture.
+    failed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -640,6 +637,8 @@ impl CamCaptureStream {
         let stop_t = Arc::clone(&stop);
         let fps_x10 = Arc::new(AtomicU32::new(0));
         let fps_t = Arc::clone(&fps_x10);
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_t = Arc::clone(&failed);
         let dev_name = chosen.friendly_name.clone();
         let sym = chosen.symbolic_link.clone();
 
@@ -647,7 +646,7 @@ impl CamCaptureStream {
         let handle = std::thread::Builder::new()
             .name("winglide-cam-tx".into())
             .spawn(move || {
-                capture_thread_main(&sym, stop_t, fps_t, ready_tx, on_frame);
+                capture_thread_main(&sym, stop_t, fps_t, failed_t, ready_tx, on_frame);
             })
             .map_err(|e| format!("spawn camera thread: {e}"))?;
 
@@ -656,6 +655,7 @@ impl CamCaptureStream {
                 device_name: dev_name,
                 stop,
                 tx_fps_x10: fps_x10,
+                failed,
                 thread: Some(handle),
             }),
             Ok(Err(e)) => {
@@ -678,6 +678,11 @@ impl CamCaptureStream {
     {
         Err("Webcam capture is supported on Windows only.".into())
     }
+
+    /// The camera was unplugged or kept failing: drop this capture and start a new one.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for CamCaptureStream {
@@ -694,6 +699,7 @@ fn capture_thread_main<F>(
     symbolic_link: &str,
     stop: Arc<AtomicBool>,
     fps_x10: Arc<AtomicU32>,
+    failed: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::Sender<Result<(), String>>,
     on_frame: F,
 ) where
@@ -839,11 +845,17 @@ fn capture_thread_main<F>(
     };
     let mut rgb_buf = vec![0u8; (enc_w as usize) * (enc_h as usize) * 3];
     let mut jpeg_buf = Vec::with_capacity(96 * 1024);
-    let mut last_send = Instant::now() - Duration::from_millis(50);
+    let clock = Instant::now();
+    let now_ms = || clock.elapsed().as_millis() as u64;
+    let mut pacer = crate::cam_pacing::FramePacer::default();
+    let mut watchdog = crate::cam_pacing::CaptureWatchdog::new(now_ms());
     let mut fps_win_start = Instant::now();
     let mut fps_win_frames = 0u32;
 
     while !stop.load(Ordering::Relaxed) {
+        if watchdog.idle(now_ms()) {
+            fps_x10.store(0, Ordering::Relaxed);
+        }
         let mut flags = 0u32;
         let mut sample_opt = None;
         let hr = unsafe {
@@ -856,7 +868,16 @@ fn capture_thread_main<F>(
                 Some(&mut sample_opt),
             )
         };
+        if crate::cam_pacing::stream_ended(flags) {
+            // Unplugged or ended: report it so the owner restarts the capture.
+            failed.store(true, Ordering::Relaxed);
+            break;
+        }
         if hr.is_err() {
+            if watchdog.error() {
+                failed.store(true, Ordering::Relaxed);
+                break;
+            }
             std::thread::sleep(Duration::from_millis(15));
             continue;
         }
@@ -864,8 +885,9 @@ fn capture_thread_main<F>(
             std::thread::sleep(Duration::from_millis(5));
             continue;
         };
-        // Cap encode rate to ~30 fps so high-rate webcams never waste CPU or bandwidth.
-        if last_send.elapsed() < Duration::from_millis(30) {
+        watchdog.frame(now_ms());
+        // About 30 fps, timed from arrival: a 30 fps camera sends every frame.
+        if !pacer.accept(now_ms()) {
             continue;
         }
         let Ok(buf) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
@@ -913,7 +935,6 @@ fn capture_thread_main<F>(
             && !jpeg_buf.is_empty()
         {
             seq = seq.wrapping_add(1);
-            last_send = Instant::now();
             on_frame(seq, enc_w as u16, enc_h as u16, jpeg_buf.clone());
             fps_win_frames += 1;
             if fps_win_start.elapsed() >= Duration::from_secs(1) {

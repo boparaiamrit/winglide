@@ -43,6 +43,8 @@ pub struct CaptureEndpointInfo {
     pub name: String,
     pub is_default: bool,
     pub is_virtual_cable: bool,
+    /// The VB-Cable endpoint WinGlide plays a peer's mic into (not Steam's or VoiceMeeter's).
+    pub is_winglide_cable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +56,8 @@ pub struct AudioInventory {
     pub detected_virtual_cable: Option<String>,
     pub capture_endpoints: Vec<CaptureEndpointInfo>,
     pub default_mic_id: Option<String>,
+    /// Windows' default recording device for each role: console, multimedia, communications.
+    pub default_mic_roles: crate::mic_default::MicRoles,
     pub default_mic_name: String,
     pub virtual_mic_capture_id: Option<String>,
     pub virtual_mic_capture_name: Option<String>,
@@ -149,67 +153,12 @@ pub fn is_virtual_cable_name(name: &str) -> bool {
     VIRTUAL_CABLE_KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-/// Stateful streaming linear resampler from `in_rate` Hz -> `out_rate` Hz mono.
-pub struct LinearResampler {
-    step: f64,
-    pos: f64,
-    last_sample: f32,
-    initialized: bool,
-}
+pub use crate::voice_dsp::LinearResampler;
+use crate::stream_health::{LevelMeter, StreamHealth};
+use crate::voice_dsp::voice_level_pct as compute_level_pct;
 
-impl LinearResampler {
-    pub fn new(in_rate: u32, out_rate: u32) -> Self {
-        Self {
-            step: in_rate.max(1) as f64 / out_rate.max(1) as f64,
-            pos: 0.0,
-            last_sample: 0.0,
-            initialized: false,
-        }
-    }
-
-    pub fn process(&mut self, mono: &[f32], out: &mut Vec<f32>) {
-        out.clear();
-        if mono.is_empty() {
-            return;
-        }
-        if (self.step - 1.0).abs() < 1e-6 {
-            out.extend_from_slice(mono);
-            return;
-        }
-        if !self.initialized {
-            self.last_sample = mono[0];
-            self.initialized = true;
-        }
-        let len = mono.len() as f64;
-        while self.pos < len {
-            let idx = self.pos.floor() as isize;
-            let frac = (self.pos - idx as f64) as f32;
-            let s0 = if idx < 0 {
-                self.last_sample
-            } else {
-                mono[idx as usize]
-            };
-            let s1 = if (idx + 1) as usize >= mono.len() {
-                mono[mono.len() - 1]
-            } else {
-                mono[(idx + 1) as usize]
-            };
-            out.push((s0 + (s1 - s0) * frac).clamp(-1.0, 1.0));
-            self.pos += self.step;
-        }
-        self.pos -= len;
-        self.last_sample = mono[mono.len() - 1];
-    }
-}
-
-fn compute_level_pct(samples: &[f32]) -> u32 {
-    if samples.is_empty() {
-        return 0;
-    }
-    let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
-    let rms = (sum_sq / samples.len() as f32).sqrt();
-    ((rms * 6.5).powf(0.72).clamp(0.0, 1.0) * 100.0).round() as u32
-}
+/// The shared mic's playout buffer (pre-fill, fades, clock-drift correction): see `voice_dsp`.
+pub type PlayoutJitterRing = crate::voice_dsp::VoiceJitterRing;
 
 /// Captures this laptop's microphone and emits 20 ms (`480` samples @ 24 kHz) `i16` frames.
 pub struct MicCaptureStream {
@@ -218,6 +167,7 @@ pub struct MicCaptureStream {
     #[allow(dead_code)]
     pub active_gate: Arc<AtomicBool>,
     pub tx_level_pct: Arc<AtomicU32>,
+    health: StreamHealth,
 }
 
 impl MicCaptureStream {
@@ -303,7 +253,8 @@ impl MicCaptureStream {
             }
         };
 
-        let err_fn = |_e| {};
+        let health = StreamHealth::new();
+        let err_fn = health.error_callback();
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let mut proc = make_processor(on_frame);
@@ -373,57 +324,13 @@ impl MicCaptureStream {
             device_name,
             active_gate,
             tx_level_pct,
+            health,
         })
     }
-}
 
-/// Adaptive drift-capped playout ring buffer at the output device's native sample rate.
-pub struct PlayoutJitterRing {
-    queue: VecDeque<f32>,
-    max_samples: usize,
-    resampler: LinearResampler,
-    scratch_in: Vec<f32>,
-    scratch_out: Vec<f32>,
-}
-
-impl PlayoutJitterRing {
-    pub fn new(in_rate: u32, out_rate: u32) -> Self {
-        // Hard cap at 75 ms so remote voice NEVER drifts or lags behind real time!
-        let max_samples = ((out_rate as usize) * 75) / 1000;
-        Self {
-            queue: VecDeque::with_capacity(max_samples * 2),
-            max_samples: max_samples.max(960),
-            resampler: LinearResampler::new(in_rate, out_rate),
-            scratch_in: Vec::with_capacity(1024),
-            scratch_out: Vec::with_capacity(2048),
-        }
-    }
-
-    pub fn push_pcm_i16(&mut self, in_rate: u32, out_rate: u32, samples: &[i16]) -> u32 {
-        if samples.is_empty() {
-            return 0;
-        }
-        let expected_step = in_rate.max(1) as f64 / out_rate.max(1) as f64;
-        if (self.resampler.step - expected_step).abs() > 1e-4 {
-            self.resampler = LinearResampler::new(in_rate, out_rate);
-        }
-        self.scratch_in.clear();
-        self.scratch_in
-            .extend(samples.iter().map(|&s| s as f32 / 32768.0));
-        let lvl = compute_level_pct(&self.scratch_in);
-        self.resampler
-            .process(&self.scratch_in, &mut self.scratch_out);
-        if self.queue.len() + self.scratch_out.len() > self.max_samples {
-            let excess = (self.queue.len() + self.scratch_out.len()) - self.max_samples;
-            let drop_n = excess.min(self.queue.len());
-            self.queue.drain(..drop_n);
-        }
-        self.queue.extend(self.scratch_out.iter().copied());
-        lvl
-    }
-
-    pub fn pop_mono(&mut self) -> f32 {
-        self.queue.pop_front().unwrap_or(0.0)
+    /// The device went away or Windows Audio restarted: drop this stream and open a new one.
+    pub fn failed(&self) -> bool {
+        self.health.failed()
     }
 }
 
@@ -435,7 +342,9 @@ pub struct MicPlayoutStream {
     pub is_virtual_cable: bool,
     out_rate: u32,
     ring: Arc<Mutex<PlayoutJitterRing>>,
+    /// Level of what is actually played (not of what arrives), so a dead stream reads zero.
     pub rx_level_pct: Arc<AtomicU32>,
+    health: StreamHealth,
 }
 
 impl MicPlayoutStream {
@@ -508,21 +417,27 @@ impl MicPlayoutStream {
             out_rate,
         )));
         let ring_cb = Arc::clone(&ring);
-        let rx_level_pct = Arc::new(AtomicU32::new(0));
+        let meter = LevelMeter::voice();
+        let rx_level_pct = meter.shared();
+        let health = StreamHealth::new();
 
-        let err_fn = |_e| {};
+        let err_fn = health.error_callback();
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
+                    let (mut sum_sq, mut n) = (0.0f32, 0usize);
                     if let Ok(mut r) = ring_cb.lock() {
                         for frame in out.chunks_mut(channels) {
                             let s = r.pop_mono();
+                            sum_sq += s * s;
+                            n += 1;
                             frame.fill(s);
                         }
                     } else {
                         out.fill(0.0);
                     }
+                    meter.observe_sum_sq(sum_sq, n);
                 },
                 err_fn,
                 None,
@@ -530,14 +445,18 @@ impl MicPlayoutStream {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |out: &mut [i16], _| {
+                    let (mut sum_sq, mut n) = (0.0f32, 0usize);
                     if let Ok(mut r) = ring_cb.lock() {
                         for frame in out.chunks_mut(channels) {
-                            let s = (r.pop_mono().clamp(-1.0, 1.0) * 32767.0) as i16;
-                            frame.fill(s);
+                            let f = r.pop_mono().clamp(-1.0, 1.0);
+                            sum_sq += f * f;
+                            n += 1;
+                            frame.fill((f * 32767.0) as i16);
                         }
                     } else {
                         out.fill(0);
                     }
+                    meter.observe_sum_sq(sum_sq, n);
                 },
                 err_fn,
                 None,
@@ -545,14 +464,18 @@ impl MicPlayoutStream {
             SampleFormat::U16 => device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
+                    let (mut sum_sq, mut n) = (0.0f32, 0usize);
                     if let Ok(mut r) = ring_cb.lock() {
                         for frame in out.chunks_mut(channels) {
-                            let s = ((r.pop_mono().clamp(-1.0, 1.0) + 1.0) * 32767.0) as u16;
-                            frame.fill(s);
+                            let f = r.pop_mono().clamp(-1.0, 1.0);
+                            sum_sq += f * f;
+                            n += 1;
+                            frame.fill(((f + 1.0) * 32767.0) as u16);
                         }
                     } else {
                         out.fill(32768);
                     }
+                    meter.observe_sum_sq(sum_sq, n);
                 },
                 err_fn,
                 None,
@@ -572,14 +495,19 @@ impl MicPlayoutStream {
             out_rate,
             ring,
             rx_level_pct,
+            health,
         })
     }
 
     pub fn push_remote_frame(&self, sample_rate: u32, samples: &[i16]) {
         if let Ok(mut r) = self.ring.lock() {
-            let lvl = r.push_pcm_i16(sample_rate, self.out_rate, samples);
-            self.rx_level_pct.store(lvl, Ordering::Relaxed);
+            r.push_pcm_i16(sample_rate, self.out_rate, samples);
         }
+    }
+
+    /// The output device went away or Windows Audio restarted: drop this stream and reopen.
+    pub fn failed(&self) -> bool {
+        self.health.failed()
     }
 }
 
@@ -1231,7 +1159,9 @@ pub struct SpeakerPlayoutStream {
     out_rate: u32,
     ring: Arc<Mutex<StereoPlayoutJitterRing>>,
     pub gain_pct: Arc<AtomicU32>,
+    /// Level of what is actually played (not of what arrives), so a dead stream reads zero.
     pub rx_level_pct: Arc<AtomicU32>,
+    health: StreamHealth,
 }
 
 impl SpeakerPlayoutStream {
@@ -1288,17 +1218,23 @@ impl SpeakerPlayoutStream {
         let ring_cb = Arc::clone(&ring);
         let gain_pct = Arc::new(AtomicU32::new(initial_gain_pct.clamp(25, 150) as u32));
         let gain_cb = Arc::clone(&gain_pct);
-        let rx_level_pct = Arc::new(AtomicU32::new(0));
+        let meter = LevelMeter::speaker();
+        let rx_level_pct = meter.shared();
+        let health = StreamHealth::new();
 
-        let err_fn = |_e| {};
+        let err_fn = health.error_callback();
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
                     let g = gain_cb.load(Ordering::Relaxed) as f32 / 100.0;
+                    let (mut sum_sq, mut n) = (0.0f32, 0usize);
                     if let Ok(mut r) = ring_cb.lock() {
                         for frame in out.chunks_mut(channels) {
                             let (l, rr) = r.pop_stereo();
+                            let (lf, rf) = ((l * g).clamp(-1.0, 1.0), (rr * g).clamp(-1.0, 1.0));
+                            sum_sq += lf * lf + rf * rf;
+                            n += 2;
                             let lg = (l * g).clamp(-1.0, 1.0);
                             let rg = (rr * g).clamp(-1.0, 1.0);
                             if channels == 1 {
@@ -1314,6 +1250,7 @@ impl SpeakerPlayoutStream {
                     } else {
                         out.fill(0.0);
                     }
+                    meter.observe_sum_sq(sum_sq, n);
                 },
                 err_fn,
                 None,
@@ -1322,9 +1259,13 @@ impl SpeakerPlayoutStream {
                 &config,
                 move |out: &mut [i16], _| {
                     let g = gain_cb.load(Ordering::Relaxed) as f32 / 100.0;
+                    let (mut sum_sq, mut n) = (0.0f32, 0usize);
                     if let Ok(mut r) = ring_cb.lock() {
                         for frame in out.chunks_mut(channels) {
                             let (l, rr) = r.pop_stereo();
+                            let (lf, rf) = ((l * g).clamp(-1.0, 1.0), (rr * g).clamp(-1.0, 1.0));
+                            sum_sq += lf * lf + rf * rf;
+                            n += 2;
                             let lg = ((l * g).clamp(-1.0, 1.0) * 32767.0) as i16;
                             let rg = ((rr * g).clamp(-1.0, 1.0) * 32767.0) as i16;
                             if channels == 1 {
@@ -1340,6 +1281,7 @@ impl SpeakerPlayoutStream {
                     } else {
                         out.fill(0);
                     }
+                    meter.observe_sum_sq(sum_sq, n);
                 },
                 err_fn,
                 None,
@@ -1348,9 +1290,13 @@ impl SpeakerPlayoutStream {
                 &config,
                 move |out: &mut [u16], _| {
                     let g = gain_cb.load(Ordering::Relaxed) as f32 / 100.0;
+                    let (mut sum_sq, mut n) = (0.0f32, 0usize);
                     if let Ok(mut r) = ring_cb.lock() {
                         for frame in out.chunks_mut(channels) {
                             let (l, rr) = r.pop_stereo();
+                            let (lf, rf) = ((l * g).clamp(-1.0, 1.0), (rr * g).clamp(-1.0, 1.0));
+                            sum_sq += lf * lf + rf * rf;
+                            n += 2;
                             let lg = (((l * g).clamp(-1.0, 1.0) + 1.0) * 32767.0) as u16;
                             let rg = (((rr * g).clamp(-1.0, 1.0) + 1.0) * 32767.0) as u16;
                             if channels == 1 {
@@ -1366,6 +1312,7 @@ impl SpeakerPlayoutStream {
                     } else {
                         out.fill(32768);
                     }
+                    meter.observe_sum_sq(sum_sq, n);
                 },
                 err_fn,
                 None,
@@ -1385,14 +1332,19 @@ impl SpeakerPlayoutStream {
             ring,
             gain_pct,
             rx_level_pct,
+            health,
         })
     }
 
     pub fn push_remote_frame(&self, sample_rate: u32, channels: u8, samples: &[i16]) {
         if let Ok(mut r) = self.ring.lock() {
-            let lvl = r.push_pcm_i16(sample_rate, channels, self.out_rate, samples);
-            self.rx_level_pct.store(lvl, Ordering::Relaxed);
+            r.push_pcm_i16(sample_rate, channels, self.out_rate, samples);
         }
+    }
+
+    /// The speaker went away or Windows Audio restarted: drop this stream and reopen.
+    pub fn failed(&self) -> bool {
+        self.health.failed()
     }
 
     pub fn set_gain_pct(&self, pct: u16) {
@@ -1424,11 +1376,20 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
             None,
             CLSCTX_INPROC_SERVER,
         ) {
-            if let Ok(def_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, eConsole)
-                && let Ok(pwstr) = def_dev.GetId()
+            for (idx, role) in [eConsole, eMultimedia, eCommunications]
+                .into_iter()
+                .enumerate()
             {
-                default_id = pwstr.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(pwstr.0 as *const _));
+                if let Ok(def_dev) = enumerator.GetDefaultAudioEndpoint(eCapture, role)
+                    && let Ok(pwstr) = def_dev.GetId()
+                {
+                    let id = pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    if idx == 0 {
+                        default_id = id.clone();
+                    }
+                    inv.default_mic_roles[idx] = (!id.is_empty()).then_some(id);
+                }
             }
             for (idx, role) in [eConsole, eMultimedia, eCommunications]
                 .into_iter()
@@ -1458,8 +1419,10 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
         .unwrap_or_else(|| "WinGlide Shared Mic".to_string());
 
     let mut endpoints = read_active_mmdevice_captures_from_registry(&default_id);
-    for ep in &mut endpoints {
-        if ep.is_virtual_cable {
+    // Rename only WinGlide's own cable endpoint, and only when the caller knows the peer's name:
+    // scans without one used to rename it back to "WinGlide Shared Mic" every time.
+    if peer_name.is_some() {
+        for ep in endpoints.iter_mut().filter(|ep| ep.is_winglide_cable) {
             let expected_full = format!("{desired_title} (Shared Laptop Microphone)");
             if ep.name != expected_full
                 && try_rename_endpoint_via_policy_config(
@@ -1487,11 +1450,16 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
             inv.default_mic_id = Some(ep.id.clone());
             inv.default_mic_name = ep.name.clone();
         }
-        if ep.is_virtual_cable && inv.virtual_mic_capture_id.is_none() {
-            inv.virtual_mic_capture_id = Some(ep.id.clone());
-            inv.virtual_mic_capture_name = Some(ep.name.clone());
-            inv.virtual_mic_is_default = ep.is_default;
-        }
+    }
+    // The WinGlide mic is WinGlide's own cable endpoint, the default one first if there are two.
+    if let Some(ep) = endpoints
+        .iter()
+        .filter(|ep| ep.is_winglide_cable)
+        .max_by_key(|ep| ep.is_default)
+    {
+        inv.virtual_mic_capture_id = Some(ep.id.clone());
+        inv.virtual_mic_capture_name = Some(ep.name.clone());
+        inv.virtual_mic_is_default = ep.is_default;
     }
     // Also union ALL active Windows Core Audio Render endpoints (Bluetooth A2DP/HFP, USB DAC,
     // HDMI monitors, speakers) so `cpal` never silently hides a Bluetooth speaker like Poly Sync!
@@ -1765,11 +1733,14 @@ fn read_active_mmdevice_branch_from_registry(
                         let is_default = !default_id.is_empty()
                             && full_id.eq_ignore_ascii_case(default_id);
                         let is_virtual_cable = is_virtual_cable_name(&full_name);
+                        let is_winglide_cable =
+                            crate::mic_default::is_winglide_cable_capture(&desc, &iface);
                         out.push(CaptureEndpointInfo {
                             id: full_id,
                             name: full_name,
                             is_default,
                             is_virtual_cable,
+                            is_winglide_cable,
                         });
                     }
                 }
@@ -1977,6 +1948,31 @@ pub fn try_set_endpoint_visibility(_endpoint_id: &str, _visible: bool) -> bool {
 /// via COM `CPolicyConfigClient` (`IPolicyConfig::SetDefaultEndpoint`).
 #[cfg(windows)]
 pub fn set_windows_default_microphone(endpoint_id: &str) -> Result<(), String> {
+    set_default_endpoint_for_roles(endpoint_id, &[0, 1, 2])
+}
+
+/// Puts back Windows' default mic per role (console, multimedia, communications); a `None` role
+/// is left alone.
+#[cfg(windows)]
+pub fn set_windows_default_mic_roles(roles: &crate::mic_default::MicRoles) -> Result<(), String> {
+    let mut first_err = None;
+    for (role, id) in roles.iter().enumerate() {
+        if let Some(id) = id
+            && let Err(e) = set_default_endpoint_for_roles(id, &[role as i32])
+        {
+            first_err.get_or_insert(e);
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_default_mic_roles(_roles: &crate::mic_default::MicRoles) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_default_endpoint_for_roles(endpoint_id: &str, roles: &[i32]) -> Result<(), String> {
     use std::ffi::c_void;
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -2026,7 +2022,7 @@ pub fn set_windows_default_microphone(endpoint_id: &str) -> Result<(), String> {
         }
 
         let vtbl = &**(raw_ifc as *const *const IPolicyConfigVtbl);
-        for role in [0i32, 1i32, 2i32] {
+        for &role in roles {
             let _ = (vtbl.set_default_endpoint)(raw_ifc, PCWSTR(wide_id.as_ptr()), role);
         }
         (vtbl.release)(raw_ifc);
@@ -2321,7 +2317,12 @@ mod tests {
         }
         // 75 ms @ 48 kHz = 3600 samples max — proves zero unbounded voice lag!
         assert!(ring.queue.len() <= 3600);
-        assert!((ring.pop_mono() - (12000.0 / 32768.0)).abs() < 0.02);
+        // Playback fades in over 5 ms (240 samples at 48 kHz) so starting never clicks.
+        let mut s = 0.0;
+        for _ in 0..240 {
+            s = ring.pop_mono();
+        }
+        assert!((s - (12000.0 / 32768.0)).abs() < 0.02, "full level after the fade-in, got {s}");
     }
 
     #[test]

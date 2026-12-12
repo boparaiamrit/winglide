@@ -6,6 +6,7 @@
 mod app_views;
 mod audio_bridge;
 mod cam_bridge;
+mod cam_pacing;
 mod canvas;
 mod clipboard_sync;
 mod config;
@@ -15,13 +16,17 @@ mod edge;
 mod file_beam;
 mod key_router;
 mod mesh;
+mod mic_default;
 mod overlay;
+mod privacy;
 mod protocol;
 mod secure_input;
 mod speaker_mute;
+mod stream_health;
 mod tray;
 mod ui;
 mod updater;
+mod voice_dsp;
 mod win_input;
 
 // GPUI's `actions!` macro expands `gpui::`; alias `gpui_kit` as `gpui` just like `tez-app` & `voicebar`.
@@ -496,6 +501,12 @@ fn start_ui_loop(cx: &mut App) {
                         .iter()
                         .find(|t| !t.sent_by_me)
                         .map(|t| t.title.clone());
+                    // Say so in the tray whenever this laptop's mic or webcam is being sent.
+                    let live_tip = privacy::live_tip(snap.mic_tx_active, snap.cam_tx_active);
+                    let tip = match live_tip {
+                        Some(line) => format!("{tip}\n{line}"),
+                        None => tip,
+                    };
                     if let Some(tray) = cx.global_mut::<TrayGlobal>().0.as_mut() {
                         tray.sync(
                             mood,
@@ -504,6 +515,7 @@ fn start_ui_loop(cx: &mut App) {
                             autostart,
                             latest_rx_title.as_deref(),
                             &peer_menu_rows,
+                            live_tip.is_some(),
                         );
                     }
 
@@ -760,7 +772,7 @@ fn main() {
     if args.iter().any(|a| a == "--reload") {
         use std::io::{Read, Write};
         if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
-            let _ = c.write_all(b"reload-all\n");
+            let _ = c.write_all(ipc_command("reload-all").as_bytes());
             let mut resp = String::new();
             let _ = c.read_to_string(&mut resp);
             println!("{resp}");
@@ -773,7 +785,7 @@ fn main() {
     if let Some(mode_arg) = args.iter().find_map(|a| a.strip_prefix("--pull-mic=")) {
         use std::io::{Read, Write};
         if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
-            let _ = c.write_all(format!("pull-mic {mode_arg}").as_bytes());
+            let _ = c.write_all(ipc_command(&format!("pull-mic {mode_arg}")).as_bytes());
             let mut resp = String::new();
             let _ = c.read_to_string(&mut resp);
             println!("{resp}");
@@ -890,6 +902,13 @@ fn main() {
     {
         let snap_ipc = Arc::clone(&mesh.snapshot);
         let cmd_ipc = mesh.cmd_tx.clone();
+        // A fresh token each run, readable by this user only: commands that change state or read
+        // logs must carry it, so other programs cannot drive WinGlide through this port (privacy).
+        let ipc_token: String = crypto::random_bytes::<16>()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let _ = std::fs::write(ipc_token_path(), &ipc_token);
         std::thread::spawn(move || {
             use std::io::{Read, Write};
             for mut conn in instance_listener.incoming().flatten() {
@@ -897,7 +916,10 @@ fn main() {
                 let mut buf = [0u8; 256];
                 let n = conn.read(&mut buf).unwrap_or(0);
                 let msg = String::from_utf8_lossy(&buf[..n]).to_string();
-                let trimmed = msg.trim();
+                let Some(trimmed) = privacy::authorize(&msg, &ipc_token) else {
+                    let _ = conn.write_all(b"error: missing or wrong control token\n");
+                    continue;
+                };
                 if trimmed == "diag" {
                     let body = format_live_diag(&snap_ipc);
                     let _ = conn.write_all(body.as_bytes());
@@ -957,6 +979,7 @@ fn main() {
     }
 
     let initial_snap = mesh.snapshot.read().unwrap().clone();
+    let mesh_stopped = Arc::clone(&mesh.stopped);
     let autostart = if demo_mode {
         true
     } else {
@@ -1048,6 +1071,10 @@ fn main() {
             show_main_window(cx);
         }
     });
+
+    // Quit sends `Shutdown` and returns at once: let the coordinator finish restoring the
+    // default mic and releasing keys before the process ends.
+    mesh::MeshHandle::wait_stopped(&mesh_stopped, Duration::from_secs(2));
 }
 
 fn build_demo_config() -> AppConfig {
@@ -1243,6 +1270,7 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
         detected_virtual_cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
         capture_endpoints: Vec::new(),
         default_mic_id: Some("{0.0.1.00000000}.{demo-mic}".into()),
+        default_mic_roles: std::array::from_fn(|_| Some("{0.0.1.00000000}.{demo-mic}".into())),
         default_mic_name: "Microphone Array".into(),
         virtual_mic_capture_id: Some("{0.0.1.00000000}.{demo-vmic}".into()),
         virtual_mic_capture_name: Some("WinGlide Mic (Surface-Laptop-Left)".into()),
@@ -1508,11 +1536,22 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
     out
 }
 
+/// This run's control-port token, in the user's own data folder.
+fn ipc_token_path() -> std::path::PathBuf {
+    config::data_dir().join("ipc.token")
+}
+
+/// A control-port command with the running instance's token in front.
+fn ipc_command(cmd: &str) -> String {
+    let token = std::fs::read_to_string(ipc_token_path()).unwrap_or_default();
+    format!("{} {cmd}\n", token.trim())
+}
+
 fn run_cli_diagnostics(ipc_port: u16) {
     use std::io::{Read, Write};
     if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = stream.write_all(b"diag\n");
+        let _ = stream.write_all(ipc_command("diag").as_bytes());
         let mut resp = String::new();
         let _ = stream.read_to_string(&mut resp);
         if !resp.trim().is_empty() {

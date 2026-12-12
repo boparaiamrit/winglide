@@ -3587,6 +3587,8 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
     let glow_on = cfg.edge_glow;
     let dpi_on = cfg.dpi_aware_pointer;
     let spk_mute_on = cfg.speaker_mute_local;
+    let peer_mic_on = cfg.allow_peer_start_mic.unwrap_or(false);
+    let peer_cam_on = cfg.allow_peer_start_cam.unwrap_or(false);
     let spk_gain_str = cfg.speaker_rx_gain_pct.to_string();
     let open_menu = app(cx).device_menu_open.clone();
 
@@ -3618,6 +3620,24 @@ fn crossing_page(p: &Pal, cx: &App) -> AnyElement {
                         Some("Keeps this laptop's own speakers silent while using the other laptop's speaker (auto-restores on stop)"),
                         switch("sw-spk-mute", p, spk_mute_on).on_click(move |_, _, cx| {
                             update_cfg(cx, move |c| c.speaker_mute_local = !spk_mute_on);
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Let Paired Laptops Turn On My Microphone",
+                        Some("When off, another laptop can ask but this laptop's microphone stays off until you share it here"),
+                        switch("sw-peer-mic", p, peer_mic_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.allow_peer_start_mic = Some(!peer_mic_on));
+                        }),
+                    )
+                    .into_any_element(),
+                    field(
+                        p,
+                        "Let Paired Laptops Turn On My Webcam",
+                        Some("When off, another laptop can ask but this laptop's webcam stays off until you share it here"),
+                        switch("sw-peer-cam", p, peer_cam_on).on_click(move |_, _, cx| {
+                            update_cfg(cx, move |c| c.allow_peer_start_cam = Some(!peer_cam_on));
                         }),
                     )
                     .into_any_element(),
