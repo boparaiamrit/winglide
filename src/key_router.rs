@@ -81,6 +81,85 @@ impl KeyRouter {
     }
 }
 
+/// `VK_VOLUME_MUTE`, `VK_VOLUME_DOWN` and `VK_VOLUME_UP`.
+pub fn is_volume_key(vk: u16) -> bool {
+    matches!(vk, 0xAD..=0xAF)
+}
+
+/// Where a volume key should act while a speaker is shared, so it always changes the speaker
+/// you are actually hearing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeKeyTarget {
+    /// Not a volume key, or no shared speaker: route it like any other key.
+    AsUsual,
+    /// This PC plays a peer's shared sound: the key stays here, even while driving that peer.
+    ThisPc,
+    /// This PC's sound plays on a peer's speaker: send the key to that peer.
+    SpeakerPeer,
+}
+
+pub fn volume_key_target(
+    vk: u16,
+    plays_peer_sound: bool,
+    streams_sound_to_peer: bool,
+) -> VolumeKeyTarget {
+    if !is_volume_key(vk) {
+        VolumeKeyTarget::AsUsual
+    } else if plays_peer_sound {
+        VolumeKeyTarget::ThisPc
+    } else if streams_sound_to_peer {
+        VolumeKeyTarget::SpeakerPeer
+    } else {
+        VolumeKeyTarget::AsUsual
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    const VK_VOLUME_MUTE: u16 = 0xAD;
+    const VK_VOLUME_DOWN: u16 = 0xAE;
+    const VK_VOLUME_UP: u16 = 0xAF;
+    const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+
+    #[test]
+    fn volume_keys_stay_on_the_pc_playing_the_shared_sound() {
+        for vk in [VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP] {
+            assert_eq!(volume_key_target(vk, true, false), VolumeKeyTarget::ThisPc, "vk {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn volume_keys_on_the_sending_pc_go_to_the_playing_peer() {
+        for vk in [VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP] {
+            assert_eq!(
+                volume_key_target(vk, false, true),
+                VolumeKeyTarget::SpeakerPeer,
+                "vk {vk:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_shared_speaker_volume_keys_route_as_usual() {
+        assert_eq!(volume_key_target(VK_VOLUME_UP, false, false), VolumeKeyTarget::AsUsual);
+    }
+
+    #[test]
+    fn other_keys_are_never_redirected_by_speaker_sharing() {
+        for vk in [VK_MEDIA_PLAY_PAUSE, 0x41, 0xA4, 0xAC, 0xB0] {
+            assert_eq!(volume_key_target(vk, true, false), VolumeKeyTarget::AsUsual, "vk {vk:#x}");
+            assert_eq!(volume_key_target(vk, false, true), VolumeKeyTarget::AsUsual, "vk {vk:#x}");
+        }
+    }
+
+    #[test]
+    fn playing_here_wins_if_both_are_reported() {
+        assert_eq!(volume_key_target(VK_VOLUME_DOWN, true, true), VolumeKeyTarget::ThisPc);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -64,14 +64,37 @@ pub fn probe_audio_inventory() -> AudioInventory {
     probe_audio_inventory_for_peer(None)
 }
 
+/// Capture devices, found without cpal's `input_devices()`: that asks Windows
+/// `IsFormatSupported` about 65 times per device, and on Windows 11 build 26300 each call leaks
+/// about two handles inside audiodg.exe for good (see `nothing_asks_windows_for_supported_formats`).
+/// The default config is a single `GetMixFormat`, and it fails for a playback device.
+pub fn input_devices_cheap(
+    host: &cpal::Host,
+) -> Result<std::vec::IntoIter<Device>, cpal::DevicesError> {
+    Ok(host
+        .devices()?
+        .filter(|d| d.default_input_config().is_ok())
+        .collect::<Vec<_>>()
+        .into_iter())
+}
+
+/// Playback devices, found without cpal's `output_devices()` (see `input_devices_cheap`).
+pub fn output_devices_cheap(
+    host: &cpal::Host,
+) -> Result<std::vec::IntoIter<Device>, cpal::DevicesError> {
+    Ok(host
+        .devices()?
+        .filter(|d| d.default_output_config().is_ok())
+        .collect::<Vec<_>>()
+        .into_iter())
+}
+
 pub fn probe_audio_inventory_for_peer(peer_name: Option<&str>) -> AudioInventory {
     let host = cpal::default_host();
-    let mut input_devices: Vec<String> = host
-        .input_devices()
+    let mut input_devices: Vec<String> = input_devices_cheap(&host)
         .map(|it| it.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default();
-    let output_devices: Vec<String> = host
-        .output_devices()
+    let output_devices: Vec<String> = output_devices_cheap(&host)
         .map(|it| it.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default();
     let detected_virtual_cable = output_devices
@@ -204,14 +227,13 @@ impl MicCaptureStream {
     {
         let host = cpal::default_host();
         let pick_physical_input = || {
-            host.input_devices().ok().and_then(|mut it| {
+            input_devices_cheap(&host).ok().and_then(|mut it| {
                 it.find(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
             })
         };
         let device: Device = if !preferred_device.is_empty() && preferred_device != "default" {
             let want_l = preferred_device.to_ascii_lowercase();
-            let all_in: Vec<Device> = host
-                .input_devices()
+            let all_in: Vec<Device> = input_devices_cheap(&host)
                 .map(|it| {
                     it.filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
                         .collect()
@@ -426,8 +448,7 @@ impl MicPlayoutStream {
         let chosen: Option<Device> = match target_mode {
             "headphones_monitor" => host.default_output_device(),
             "" | "auto" | "virtual" | "speakers" => {
-                let all_out: Vec<Device> = host
-                    .output_devices()
+                let all_out: Vec<Device> = output_devices_cheap(&host)
                     .map(|it| it.collect())
                     .unwrap_or_default();
                 // Prefer the primary `CABLE Input` / `WinGlide Audio Bridge` stereo pipe over `CABLE In 16ch`
@@ -461,7 +482,7 @@ impl MicPlayoutStream {
                             .find(|d| d.name().ok().is_some_and(|n| is_virtual_cable_name(&n)))
                     })
             }
-            exact => host.output_devices().ok().and_then(|mut it| {
+            exact => output_devices_cheap(&host).ok().and_then(|mut it| {
                 it.find(|d| d.name().ok().as_deref() == Some(exact))
             }),
         };
@@ -577,13 +598,16 @@ pub fn open_sound_control_panel_playback() {
     }
 }
 
-/// Temporarily mutes the sending laptop's default physical speaker so you don't hear double
-/// out-of-sync audio while streaming to the other laptop's attached speaker.
-/// Always restores the exact prior mute state on Drop (off / disconnect / pause / exit).
+/// Keeps the sending laptop's default speaker muted while it streams to the other laptop's
+/// speaker, so the sound is not heard twice, out of sync. `enforce` is called a few times a
+/// second: a volume key or the Sound settings unmuting the speaker, or a new default speaker
+/// (headphones plugged in), is muted again (see `speaker_mute::plan`). Only a speaker WinGlide
+/// muted itself is unmuted, on stop or Drop (off / disconnect / pause / exit).
 #[cfg(windows)]
 pub struct LocalSpeakerMuteGuard {
+    /// The speaker WinGlide muted and must restore.
     endpoint_id: Option<String>,
-    we_muted: bool,
+    enumerator: Option<windows::Win32::Media::Audio::IMMDeviceEnumerator>,
 }
 
 #[cfg(windows)]
@@ -591,19 +615,20 @@ impl LocalSpeakerMuteGuard {
     pub fn new(mute_now: bool) -> Self {
         let mut g = Self {
             endpoint_id: None,
-            we_muted: false,
+            enumerator: None,
         };
         if mute_now {
-            g.set_muted(true);
+            g.enforce(true);
         }
         g
     }
 
     pub fn is_muted_by_us(&self) -> bool {
-        self.we_muted
+        self.endpoint_id.is_some()
     }
 
-    pub fn set_muted(&mut self, want_mute: bool) {
+    /// Re-checks the default speaker and mutes, re-mutes or restores as the plan says.
+    pub fn enforce(&mut self, want_mute: bool) {
         use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
         use windows::Win32::Media::Audio::{
             IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
@@ -615,52 +640,52 @@ impl LocalSpeakerMuteGuard {
         use windows_core::{GUID, PCWSTR};
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(
-                &MMDeviceEnumerator,
-                None,
-                CLSCTX_INPROC_SERVER,
-            ) else {
+            if self.enumerator.is_none() {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                self.enumerator = CoCreateInstance::<_, IMMDeviceEnumerator>(
+                    &MMDeviceEnumerator,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .ok();
+            }
+            let Some(enumerator) = self.enumerator.clone() else {
                 return;
             };
 
-            if want_mute {
-                if self.we_muted {
-                    return;
-                }
-                let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-                    return;
-                };
-                let Ok(pwstr) = dev.GetId() else {
-                    return;
-                };
-                let id = pwstr.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(pwstr.0 as *const _));
-                if id.is_empty() {
-                    return;
-                }
-                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-                    && let Ok(already_muted) = vol.GetMute()
-                    && !already_muted.as_bool()
-                    && vol.SetMute(true, &GUID::zeroed()).is_ok()
+            let default = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .ok()
+                .and_then(|dev| {
+                    let pwstr = dev.GetId().ok()?;
+                    let id = pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    let vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+                    let muted = vol.GetMute().ok()?.as_bool();
+                    (!id.is_empty()).then_some((id, vol, muted))
+                });
+
+            let plan = crate::speaker_mute::plan(
+                self.endpoint_id.as_deref(),
+                default.as_ref().map(|(id, _, muted)| (id.as_str(), *muted)),
+                want_mute,
+            );
+
+            if let Some(id) = plan.unmute {
+                let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                if let Ok(dev) = enumerator.GetDevice(PCWSTR(wide.as_ptr()))
+                    && let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
                 {
-                    self.endpoint_id = Some(id);
-                    self.we_muted = true;
+                    let _ = vol.SetMute(false, &GUID::zeroed());
                 }
-            } else if self.we_muted {
-                if let Some(ref id) = self.endpoint_id {
-                    let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-                    let dev_res = enumerator
-                        .GetDevice(PCWSTR(wide.as_ptr()))
-                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eRender, eConsole));
-                    if let Ok(dev) = dev_res
-                        && let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-                    {
-                        let _ = vol.SetMute(false, &GUID::zeroed());
-                    }
-                }
-                self.we_muted = false;
                 self.endpoint_id = None;
+            }
+            if let Some(id) = plan.mute
+                && let Some((default_id, vol, _)) = default.as_ref()
+                && *default_id == id
+                && vol.SetMute(true, &GUID::zeroed()).is_ok()
+            {
+                self.endpoint_id = Some(id);
             }
         }
     }
@@ -669,7 +694,7 @@ impl LocalSpeakerMuteGuard {
 #[cfg(windows)]
 impl Drop for LocalSpeakerMuteGuard {
     fn drop(&mut self) {
-        self.set_muted(false);
+        self.enforce(false);
     }
 }
 
@@ -999,11 +1024,18 @@ fn speaker_loopback_thread<F>(
     let mut seq = 0u32;
     let mut silent_packets = 0u32;
 
+    let mut last_want = mute_want.load(Ordering::Relaxed);
+    let mut last_enforce = std::time::Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        // Sync live mute toggle without restarting capture.
+        // Apply the live mute toggle at once, and re-check the local speaker 4x a second so a
+        // volume key, the Sound settings or a new default speaker never plays in parallel.
         let want_mute = mute_want.load(Ordering::Relaxed);
-        if want_mute != mute_guard.is_muted_by_us() {
-            mute_guard.set_muted(want_mute);
+        if want_mute != last_want
+            || last_enforce.elapsed() >= std::time::Duration::from_millis(250)
+        {
+            mute_guard.enforce(want_mute);
+            last_want = want_mute;
+            last_enforce = std::time::Instant::now();
             local_muted.store(mute_guard.is_muted_by_us(), Ordering::Relaxed);
         }
 
@@ -1205,8 +1237,7 @@ pub struct SpeakerPlayoutStream {
 impl SpeakerPlayoutStream {
     pub fn start(preferred_speaker: &str, initial_gain_pct: u16) -> Result<Self, String> {
         let host = cpal::default_host();
-        let all_physical: Vec<Device> = host
-            .output_devices()
+        let all_physical: Vec<Device> = output_devices_cheap(&host)
             .map(|it| {
                 it.filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
                     .collect()
@@ -2236,6 +2267,44 @@ pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cpal's device lists and supported-config queries ask Windows `IsFormatSupported` about 65
+    /// times per device. On Windows 11 build 26300 every call leaks about two handles inside
+    /// audiodg.exe for good: the 2.5 s device scan left 1.17 million handles, 3 GB of kernel
+    /// pool and a hanging PC (AMRITPAL-SCAR16, 12 Dec 2026). Use `input_devices_cheap` and
+    /// `output_devices_cheap`, which ask for the default format only.
+    #[test]
+    fn nothing_asks_windows_for_supported_formats() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let banned: Vec<String> = [
+            "input_devices",
+            "output_devices",
+            "supported_input_configs",
+            "supported_output_configs",
+        ]
+        .iter()
+        .map(|f| format!(".{f}()"))
+        .collect();
+        let mut hits = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (i, line) in text.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if banned.iter().any(|b| code.contains(b.as_str())) {
+                    hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "these calls make audiodg.exe leak handles:\n{}",
+            hits.join("\n")
+        );
+    }
 
     #[test]
     fn resampler_and_jitter_ring_bound_latency_to_75ms() {

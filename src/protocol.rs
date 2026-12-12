@@ -25,6 +25,9 @@ pub const PROTO_CAPS_V070: u32 = 0x0008;
 pub const PROTO_CAPS_V090_WEBCAM: u32 = 0x0010;
 /// Advertises `v0.10.0+` 48 kHz stereo WASAPI loopback shared speaker.
 pub const PROTO_CAPS_V010_SPEAKER: u32 = 0x0020;
+/// Advertises `v0.10.7+` `SpeakerVolumeKey`: volume keys pressed on the sending PC act on the
+/// receiving PC's speaker.
+pub const PROTO_CAPS_V0107_SPEAKER_KEYS: u32 = 0x0040;
 
 const BIN_MOUSE_MOVE: u8 = 0xB1;
 const BIN_KEY: u8 = 0xB2;
@@ -309,6 +312,14 @@ pub enum WireMsg {
         channels: u8,
         seq: u32,
         samples: Vec<i16>,
+    },
+    /// A volume key (mute, down, up) pressed on the PC whose sound is shared, applied on the PC
+    /// playing it (`v0.10.7+`). Receivers accept only volume keys, only from the peer they play.
+    SpeakerVolumeKey {
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        down: bool,
     },
     Clipboard {
         hash: u64,

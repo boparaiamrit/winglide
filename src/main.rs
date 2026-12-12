@@ -18,6 +18,7 @@ mod mesh;
 mod overlay;
 mod protocol;
 mod secure_input;
+mod speaker_mute;
 mod tray;
 mod ui;
 mod updater;

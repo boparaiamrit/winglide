@@ -31,7 +31,7 @@ use crate::file_beam::{
 };
 use crate::protocol::{
     DiscoveryBeacon, MAX_CLIPBOARD_FRAME, MouseBtn, PROTO_CAPS_NO_SPEAKER_ECHO, PROTO_CAPS_V010_SPEAKER,
-    PROTO_CAPS_V050, PROTO_CAPS_V060, PROTO_CAPS_V070, PROTO_CAPS_V090_WEBCAM, PairWireMsg,
+    PROTO_CAPS_V0107_SPEAKER_KEYS, PROTO_CAPS_V050, PROTO_CAPS_V060, PROTO_CAPS_V070, PROTO_CAPS_V090_WEBCAM, PairWireMsg,
     PeerDiagReport, WireMsg, read_encrypted_msg,
     read_encrypted_msg_reuse, read_pair_msg, write_encrypted_msg, write_encrypted_msg_reuse,
     write_pair_msg,
@@ -1342,7 +1342,8 @@ fn run_inbound_link(
                     | PROTO_CAPS_V060
                     | PROTO_CAPS_V070
                     | PROTO_CAPS_V090_WEBCAM
-                    | PROTO_CAPS_V010_SPEAKER,
+                    | PROTO_CAPS_V010_SPEAKER
+                    | PROTO_CAPS_V0107_SPEAKER_KEYS,
             },
         );
         return;
@@ -1361,7 +1362,8 @@ fn run_inbound_link(
             | PROTO_CAPS_V060
             | PROTO_CAPS_V070
             | PROTO_CAPS_V090_WEBCAM
-            | PROTO_CAPS_V010_SPEAKER,
+            | PROTO_CAPS_V010_SPEAKER
+            | PROTO_CAPS_V0107_SPEAKER_KEYS,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &welcome).is_err() {
         return;
@@ -1604,7 +1606,8 @@ fn run_outbound_link(
             | PROTO_CAPS_V060
             | PROTO_CAPS_V070
             | PROTO_CAPS_V090_WEBCAM
-            | PROTO_CAPS_V010_SPEAKER,
+            | PROTO_CAPS_V010_SPEAKER
+            | PROTO_CAPS_V0107_SPEAKER_KEYS,
     };
     if write_encrypted_msg(&mut stream, &mut sealer, &hello).is_err() {
         return;
@@ -5233,6 +5236,37 @@ fn run_coordinator_loop(
                                 }
                             }
                         }
+                        CapturedEvent::SpeakerVolumeKey {
+                            vk,
+                            scan,
+                            extended,
+                            down,
+                        } => {
+                            // A volume key pressed here while this PC's sound plays on a peer's
+                            // speaker: the peer playing it applies it (others ignore it).
+                            let msg = WireMsg::SpeakerVolumeKey {
+                                vk,
+                                scan,
+                                extended,
+                                down,
+                            };
+                            for (pid, l) in &st.out_links {
+                                if (l.peer_caps & PROTO_CAPS_V0107_SPEAKER_KEYS) != 0 {
+                                    let _ = l.tx.send(msg.clone());
+                                } else if let Some(in_l) = st.in_links.get(pid)
+                                    && (in_l.peer_caps & PROTO_CAPS_V0107_SPEAKER_KEYS) != 0
+                                {
+                                    let _ = in_l.tx.send(msg.clone());
+                                }
+                            }
+                            for (pid, l) in &st.in_links {
+                                if !st.out_links.contains_key(pid)
+                                    && (l.peer_caps & PROTO_CAPS_V0107_SPEAKER_KEYS) != 0
+                                {
+                                    let _ = l.tx.send(msg.clone());
+                                }
+                            }
+                        }
                         CapturedEvent::LocalLeftButton { down, x, y } => {
                             if down {
                                 local_drag_paths.clear();
@@ -5711,7 +5745,7 @@ fn run_coordinator_loop(
             }
 
             // 3. Shared Speaker Lifecycle (48 kHz Stereo WASAPI Process Loopback <-> Attached Speaker)
-            let (spk_mode, spk_mute_local, spk_rx_peer, spk_target, spk_gain, spk_paused, has_spk_peer) = {
+            let (spk_mode, spk_mute_local, spk_rx_peer, spk_target, spk_gain, spk_paused, has_spk_peer, has_spk_key_peer) = {
                 let st = shared.lock().unwrap();
                 let has_peer = st
                     .out_links
@@ -5721,6 +5755,14 @@ fn run_coordinator_loop(
                         .in_links
                         .values()
                         .any(|l| (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0);
+                let has_key_peer = st
+                    .out_links
+                    .values()
+                    .any(|l| (l.peer_caps & PROTO_CAPS_V0107_SPEAKER_KEYS) != 0)
+                    || st
+                        .in_links
+                        .values()
+                        .any(|l| (l.peer_caps & PROTO_CAPS_V0107_SPEAKER_KEYS) != 0);
                 let rx_peer = if st.config.allow_remote_speaker
                     && st.config.speaker_share_mode == SpeakerShareMode::Off
                     && !st.config.paused
@@ -5739,6 +5781,7 @@ fn run_coordinator_loop(
                     st.config.speaker_rx_gain_pct,
                     st.config.paused,
                     has_peer,
+                    has_key_peer,
                 )
             };
 
@@ -5833,6 +5876,15 @@ fn run_coordinator_loop(
                 speaker_rx = None;
                 dirty = true;
             }
+
+            // 3c. Volume keys act on the speaker you are hearing: kept here while this PC plays
+            // a peer's sound, sent to the playing peer while this PC's sound plays there.
+            capture_ctl
+                .plays_peer_speaker
+                .store(speaker_rx.is_some(), Ordering::Relaxed);
+            capture_ctl
+                .streams_speaker_to_peer
+                .store(speaker_tx.is_some() && has_spk_key_peer, Ordering::Relaxed);
         }
 
         // Periodic Dual-Computer Live Log, Mic, Speaker & Webcam Inventory Sync (every 2.0 s)
@@ -7155,6 +7207,23 @@ fn handle_inbound_peer_msg(
                     speaker_rx,
                     speaker_rx_last_attempt,
                 );
+            }
+        }
+        WireMsg::SpeakerVolumeKey {
+            vk,
+            scan,
+            extended,
+            down,
+        } => {
+            // Only volume keys, and only from the peer whose sound this PC is playing.
+            if enable_live_io
+                && crate::key_router::is_volume_key(vk)
+                && st.config.allow_remote_speaker
+                && !st.config.paused
+                && st.config.speaker_share_mode == SpeakerShareMode::Off
+                && st.config.speaker_receive_from_peer.as_deref() == Some(peer_id)
+            {
+                driver.inject_key(vk, scan, extended, down);
             }
         }
         WireMsg::Key {

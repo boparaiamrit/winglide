@@ -47,6 +47,10 @@ pub struct CaptureControl {
     pub held_buttons_mask: AtomicU8,
     /// Live empirical calibration gain (`1000` = `1.000×`) matching this PC's exact OS cursor speed (including Logitech G HUB / DPI).
     pub calibrated_gain_x1000: AtomicU32,
+    /// This PC plays a peer's shared sound: volume keys stay here even while driving the peer.
+    pub plays_peer_speaker: AtomicBool,
+    /// This PC's sound plays on a peer's speaker: volume keys pressed here go to that peer.
+    pub streams_speaker_to_peer: AtomicBool,
 }
 
 impl Default for CaptureControl {
@@ -62,6 +66,8 @@ impl Default for CaptureControl {
             double_tap_ms: AtomicU32::new(300),
             held_buttons_mask: AtomicU8::new(0),
             calibrated_gain_x1000: AtomicU32::new(1000),
+            plays_peer_speaker: AtomicBool::new(false),
+            streams_speaker_to_peer: AtomicBool::new(false),
         }
     }
 }
@@ -135,6 +141,13 @@ pub enum CapturedEvent {
     MouseWheel {
         horizontal: bool,
         delta: i32,
+    },
+    /// A volume key pressed here while this PC's sound plays on a peer's speaker.
+    SpeakerVolumeKey {
+        vk: u16,
+        scan: u16,
+        extended: bool,
+        down: bool,
     },
     TriggerToggle,
     TriggerHold(bool),
@@ -1088,6 +1101,25 @@ pub fn start_win32_capture_thread(
                     }
                 }
             }
+
+            // Volume keys act on the shared speaker you are hearing, wherever the cursor is.
+            let redirecting = match crate::key_router::volume_key_target(
+                vk,
+                ctx.ctl.plays_peer_speaker.load(Ordering::Relaxed),
+                ctx.ctl.streams_speaker_to_peer.load(Ordering::Relaxed),
+            ) {
+                crate::key_router::VolumeKeyTarget::SpeakerPeer => {
+                    let _ = ctx.tx.send(CapturedEvent::SpeakerVolumeKey {
+                        vk,
+                        scan,
+                        extended,
+                        down,
+                    });
+                    return 1;
+                }
+                crate::key_router::VolumeKeyTarget::ThisPc => false,
+                crate::key_router::VolumeKeyTarget::AsUsual => redirecting,
+            };
 
             let route = ctx.keys.route(vk, down, redirecting);
             if route.to_remote() {
