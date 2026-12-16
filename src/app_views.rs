@@ -1092,7 +1092,7 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                                     p,
                                     Kind::Ghost,
                                     true,
-                                    Some("trash-2"),
+                                    Some("trash"),
                                     Some("Uninstall Mic"),
                                 )
                                 .on_click(|_, _, cx| {
@@ -1747,7 +1747,7 @@ fn shared_camera_card(
                                     p,
                                     Kind::Ghost,
                                     true,
-                                    Some("trash-2"),
+                                    Some("trash"),
                                     Some("Uninstall Cam"),
                                 )
                                 .on_click(|_, _, cx| {
@@ -3117,7 +3117,7 @@ fn paired_laptops_section(p: &Pal, snap: &MeshSnapshot) -> Div {
                                         &pp,
                                         Kind::Danger,
                                         true,
-                                        Some("trash-2"),
+                                        Some("trash"),
                                         Some("Remove"),
                                     )
                                     .on_click(move |_, _, cx| {
@@ -4457,7 +4457,9 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
     };
     let has_input = matches!(input_status, HelperStatus::Running | HelperStatus::Stopped)
         || inv.input_helper_files_present;
-    let has_vmic = inv.has_virtual_mic(&snap.audio_inventory);
+    let has_vmic_driver = inv.has_virtual_mic_driver();
+    let has_vmic_ghost = inv.has_virtual_mic_ghost(&snap.audio_inventory);
+    let has_vmic = has_vmic_driver || has_vmic_ghost;
     let has_vcam = inv.has_virtual_cam(snap.camera_inventory.vcam_registered);
     let fw_count = inv.firewall_rule_count;
     let has_fw = fw_count > 0;
@@ -4475,8 +4477,10 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
         HelperStatus::Unknown => (Tone::Neutral, "Checking…", false),
     };
 
-    let (vmic_tone, vmic_lbl, vmic_dot) = if has_vmic {
+    let (vmic_tone, vmic_lbl, vmic_dot) = if has_vmic_driver {
         (Tone::Ok, "Installed", true)
+    } else if has_vmic_ghost {
+        (Tone::Warn, "Stale Entry", true)
     } else if !inv.probed {
         (Tone::Neutral, "Checking…", false)
     } else {
@@ -4532,7 +4536,7 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             Kind::Secondary
         },
         true,
-        Some("trash-2"),
+        Some("trash"),
         Some(if busy {
             "Uninstalling…"
         } else if installed_total > 0 {
@@ -4563,7 +4567,7 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             .gap(px(8.))
             .child(pill(p, input_tone, input_lbl, input_dot))
             .child(if has_input {
-                button("btn-helper-uninstall-input", p, Kind::Danger, true, Some("trash-2"), Some("Uninstall"))
+                button("btn-helper-uninstall-input", p, Kind::Danger, true, Some("trash"), Some("Uninstall"))
                     .on_click(move |_, _, cx| {
                         if !helpers_cleanup::is_running() {
                             start_helper_uninstall(cx, HelperScope::input_helper());
@@ -4599,7 +4603,8 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             .gap(px(8.))
             .child(pill(p, vmic_tone, vmic_lbl, vmic_dot))
             .child(if has_vmic {
-                button("btn-helper-uninstall-mic", p, Kind::Danger, true, Some("trash-2"), Some("Uninstall"))
+                let lbl = if has_vmic_driver { "Uninstall" } else { "Clean Up" };
+                button("btn-helper-uninstall-mic", p, Kind::Danger, true, Some("trash"), Some(lbl))
                     .on_click(move |_, _, cx| {
                         if !helpers_cleanup::is_running() {
                             start_helper_uninstall(cx, HelperScope::virtual_mic());
@@ -4633,7 +4638,7 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             .gap(px(8.))
             .child(pill(p, vcam_tone, vcam_lbl, vcam_dot))
             .child(if has_vcam {
-                button("btn-helper-uninstall-cam", p, Kind::Danger, true, Some("trash-2"), Some("Uninstall"))
+                button("btn-helper-uninstall-cam", p, Kind::Danger, true, Some("trash"), Some("Uninstall"))
                     .on_click(move |_, _, cx| {
                         if !helpers_cleanup::is_running() {
                             start_helper_uninstall(cx, HelperScope::virtual_cam());
@@ -4664,7 +4669,7 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
             .gap(px(8.))
             .child(pill(p, fw_tone, fw_lbl, fw_dot))
             .child(if has_fw {
-                button("btn-helper-uninstall-fw", p, Kind::Ghost, true, Some("trash-2"), Some("Remove"))
+                button("btn-helper-uninstall-fw", p, Kind::Ghost, true, Some("trash"), Some("Remove"))
                     .on_click(move |_, _, cx| {
                         if !helpers_cleanup::is_running() {
                             start_helper_uninstall(cx, HelperScope::firewall_rules());
@@ -4801,7 +4806,7 @@ fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
                                 p,
                                 Kind::Danger,
                                 true,
-                                Some("trash-2"),
+                                Some("trash"),
                                 Some("Confirm Uninstall All"),
                             )
                             .on_click(|_, _, cx| {

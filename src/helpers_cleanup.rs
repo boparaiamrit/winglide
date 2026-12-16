@@ -162,6 +162,10 @@ pub struct HelperInventory {
     pub input_helper_files_present: bool,
     pub virtual_mic_driver_infs: Vec<String>,
     pub virtual_mic_pnp_devices: Vec<String>,
+    /// Active (`DeviceState == 1`) VB-Audio / WinGlide `MMDevices` registry endpoints.
+    /// When `virtual_mic_driver_infs` and `virtual_mic_pnp_devices` are empty, these are stale
+    /// Windows Audio ghost entries left behind after driver removal.
+    pub virtual_mic_ghost_endpoints: Vec<String>,
     pub virtual_cam_registered: bool,
     pub virtual_cam_dir_exists: bool,
     pub firewall_rule_count: usize,
@@ -175,6 +179,7 @@ impl Default for HelperInventory {
             input_helper_files_present: false,
             virtual_mic_driver_infs: Vec::new(),
             virtual_mic_pnp_devices: Vec::new(),
+            virtual_mic_ghost_endpoints: Vec::new(),
             virtual_cam_registered: false,
             virtual_cam_dir_exists: false,
             firewall_rule_count: 0,
@@ -183,10 +188,14 @@ impl Default for HelperInventory {
 }
 
 impl HelperInventory {
-    pub fn has_virtual_mic(&self, audio_inv: &AudioInventory) -> bool {
-        !self.virtual_mic_driver_infs.is_empty()
-            || !self.virtual_mic_pnp_devices.is_empty()
-            || audio_inventory_has_vbcable(audio_inv)
+    pub fn has_virtual_mic_driver(&self) -> bool {
+        !self.virtual_mic_driver_infs.is_empty() || !self.virtual_mic_pnp_devices.is_empty()
+    }
+
+    pub fn has_virtual_mic_ghost(&self, audio_inv: &AudioInventory) -> bool {
+        !self.has_virtual_mic_driver()
+            && (!self.virtual_mic_ghost_endpoints.is_empty()
+                || audio_inventory_has_vbcable(audio_inv))
     }
 
     pub fn has_virtual_cam(&self, vcam_registered_snap: bool) -> bool {
@@ -316,6 +325,67 @@ pub fn take_needs_inventory_sync() -> bool {
 
 pub fn uninstall_log_path() -> PathBuf {
     crate::config::data_dir().join("helper-uninstall.log")
+}
+
+/// Strictly identifies a `HKLM\...\MMDevices\Audio\{Capture|Render}\{GUID}` entry belonging
+/// to VB-Audio Virtual Cable or WinGlide's renamed virtual mic/pipe endpoints.
+/// Explicitly refuses any physical hardware or third-party virtual audio device.
+pub fn is_vbaudio_or_winglide_mmdevice_entry(desc: &str, iface: &str) -> bool {
+    let d = desc.trim().to_ascii_lowercase();
+    let i = iface.trim().to_ascii_lowercase();
+    let combined = format!("{d} {i}");
+
+    // Hardware & third-party virtual-audio deny-list: NEVER touch these!
+    const NEVER_TOUCH: &[&str] = &[
+        "realtek",
+        "intel",
+        "smart sound",
+        "poly ",
+        "pd200x",
+        "razer",
+        "lenovo",
+        "bluetooth",
+        "nvidia",
+        "amd ",
+        "high definition audio",
+        "usb audio",
+        "steam streaming",
+        "voicemeeter",
+    ];
+    if NEVER_TOUCH.iter().any(|kw| combined.contains(kw)) {
+        return false;
+    }
+
+    let desc_match = d.starts_with("winglide mic")
+        || d.contains("winglide shared mic")
+        || d.contains("winglide internal audio pipe")
+        || d.contains("winglide audio bridge")
+        || d.contains("vb-audio");
+
+    let iface_match = i.contains("vb-audio")
+        || i == "shared laptop microphone"
+        || i.contains("keep real speakers selected");
+
+    let cable_pair_match = (d == "cable output"
+        || d == "cable input"
+        || d.starts_with("cable in 16ch"))
+        && (i.is_empty()
+            || i.contains("vb-audio")
+            || i.contains("virtual cable")
+            || i == "shared laptop microphone"
+            || i.contains("keep real speakers selected"));
+
+    desc_match || iface_match || cable_pair_match
+}
+
+fn is_valid_reg_guid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 38
+        && b[0] == b'{'
+        && b[37] == b'}'
+        && b[1..37]
+            .iter()
+            .all(|c| c.is_ascii_hexdigit() || *c == b'-')
 }
 
 /// Returns true only when `AudioInventory` indicates VB-Audio / WinGlide's own virtual cable
@@ -484,6 +554,7 @@ pub fn probe_helper_inventory() -> HelperInventory {
     let virtual_mic_pnp_devices = query_pnputil(&["/enum-devices", "/class", "MEDIA"])
         .map(|s| parse_vbaudio_root_media_instances(&s))
         .unwrap_or_default();
+    let virtual_mic_ghost_endpoints = find_vbaudio_mmdevice_subkeys(true);
     let virtual_cam_registered = crate::cam_bridge::is_vcam_registered();
     let virtual_cam_dir_exists = Path::new(crate::cam_bridge::VCAM_DIR).exists();
     let firewall_rule_count = count_winglide_firewall_rules();
@@ -494,6 +565,7 @@ pub fn probe_helper_inventory() -> HelperInventory {
         input_helper_files_present,
         virtual_mic_driver_infs,
         virtual_mic_pnp_devices,
+        virtual_mic_ghost_endpoints,
         virtual_cam_registered,
         virtual_cam_dir_exists,
         firewall_rule_count,
@@ -738,7 +810,8 @@ pub fn run_elevated_uninstall(
             temp_candidates.push(own_temp);
         }
 
-        let mut vbaudio_touched = false;
+        let mut vbaudio_driver_touched = false;
+        let mut vbaudio_ghosts_removed = 0usize;
 
         // 2a. Official VB-Audio silent uninstaller (if cached in temp from install).
         for dir in &temp_candidates {
@@ -748,7 +821,7 @@ pub fn run_elevated_uninstall(
                 match run_hidden_cmd_in(&setup, &["-u", "-h"], Some(dir)) {
                     Ok((code, out)) => {
                         push_log(&format!("VBCABLE_Setup_x64.exe -u -h exit={code} {out}"));
-                        vbaudio_touched = true;
+                        vbaudio_driver_touched = true;
                         std::thread::sleep(Duration::from_secs(2));
                     }
                     Err(e) => {
@@ -770,7 +843,7 @@ pub fn run_elevated_uninstall(
                 match run_hidden_cmd(Path::new("pnputil.exe"), &["/remove-device", &inst]) {
                     Ok((code, out)) => {
                         push_log(&format!("  exit={code} {}", out.trim()));
-                        vbaudio_touched = true;
+                        vbaudio_driver_touched = true;
                     }
                     Err(e) => {
                         push_log(&format!("  ERROR: {e}"));
@@ -796,7 +869,7 @@ pub fn run_elevated_uninstall(
                 ) {
                     Ok((code, out)) => {
                         push_log(&format!("  exit={code} {}", out.trim()));
-                        vbaudio_touched = true;
+                        vbaudio_driver_touched = true;
                         if code != 0 && code != 3010 {
                             report
                                 .warnings
@@ -827,40 +900,94 @@ pub fn run_elevated_uninstall(
             }
         }
 
-        if vbaudio_touched {
-            push_log("Restarting Windows Audio service (Audiosrv)...");
-            let _ = run_hidden_cmd(
-                Path::new("powershell.exe"),
-                &[
-                    "-NoProfile",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    "Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue",
-                ],
-            );
-            std::thread::sleep(Duration::from_millis(900));
+        // 2e. Purge stale VB-Audio / WinGlide ghost endpoints in `MMDevices\Audio\{Capture|Render}`
+        // once 0 VB-Audio driver packages remain (clears lingering "WinGlide Mic" immediately
+        // without requiring a Windows restart).
+        let remaining_infs = query_pnputil(&["/enum-drivers"])
+            .map(|s| parse_vbaudio_oem_infs(&s))
+            .unwrap_or_default();
+        if remaining_infs.is_empty() {
+            let stale_keys = find_vbaudio_mmdevice_subkeys(false);
+            if !stale_keys.is_empty() {
+                push_log(&format!(
+                    "Purging {} stale WinGlide/VB-Audio MMDevices endpoint key(s)...",
+                    stale_keys.len()
+                ));
+                match purge_mmdevice_subkeys(&stale_keys) {
+                    Ok((removed_n, details)) => {
+                        vbaudio_ghosts_removed = removed_n;
+                        push_log(&format!(
+                            "Purged {removed_n}/{} stale MMDevices key(s): {}",
+                            stale_keys.len(),
+                            details.trim()
+                        ));
+                    }
+                    Err(e) => {
+                        push_log(&format!("WARN: stale MMDevices purge error: {e}"));
+                        report.warnings.push(format!(
+                            "Restart Windows to clear leftover WinGlide Mic entry ({e})"
+                        ));
+                        report.reboot_recommended = true;
+                    }
+                }
+            } else {
+                push_log("No stale WinGlide/VB-Audio MMDevices endpoint keys found.");
+            }
+        }
 
-            // Verify zero VB-Audio driver packages remain.
-            let remaining = query_pnputil(&["/enum-drivers"])
+        if vbaudio_driver_touched || vbaudio_ghosts_removed > 0 {
+            if vbaudio_ghosts_removed == 0 {
+                // `purge_mmdevice_subkeys` already restarted AudioEndpointBuilder + Audiosrv;
+                // if only the driver was removed, restart Audiosrv now.
+                push_log("Restarting Windows Audio service (Audiosrv)...");
+                let _ = run_hidden_cmd(
+                    Path::new("powershell.exe"),
+                    &[
+                        "-NoProfile",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        "Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue",
+                    ],
+                );
+                std::thread::sleep(Duration::from_millis(900));
+            }
+
+            let remaining_after = query_pnputil(&["/enum-drivers"])
                 .map(|s| parse_vbaudio_oem_infs(&s))
                 .unwrap_or_default();
-            if remaining.is_empty() {
-                push_log("Verified: 0 VB-Audio driver packages remain.");
+            let active_ghosts_after = find_vbaudio_mmdevice_subkeys(true);
+            if remaining_after.is_empty() && active_ghosts_after.is_empty() {
+                push_log("Verified: 0 VB-Audio driver packages and 0 active ghost endpoints remain.");
             } else {
-                push_log(&format!(
-                    "WARN: VB-Audio driver packages still listed (will finish on reboot): {}",
-                    remaining.join(", ")
-                ));
-                report.warnings.push(format!(
-                    "VB-Audio driver ({}) scheduled for removal on next Windows restart",
-                    remaining.join(", ")
-                ));
+                if !remaining_after.is_empty() {
+                    push_log(&format!(
+                        "WARN: VB-Audio driver packages still listed (will finish on reboot): {}",
+                        remaining_after.join(", ")
+                    ));
+                    report.warnings.push(format!(
+                        "VB-Audio driver ({}) scheduled for removal on next Windows restart",
+                        remaining_after.join(", ")
+                    ));
+                    report.reboot_recommended = true;
+                }
+                if !active_ghosts_after.is_empty() {
+                    push_log(&format!(
+                        "WARN: {} active WinGlide Mic ghost endpoint(s) still present until reboot.",
+                        active_ghosts_after.len()
+                    ));
+                    report.reboot_recommended = true;
+                }
             }
-            report.reboot_recommended = true;
-            report
-                .removed
-                .push("Virtual Microphone (VB-Audio Virtual Cable)".into());
+            if vbaudio_driver_touched {
+                report
+                    .removed
+                    .push("Virtual Microphone (VB-Audio Virtual Cable)".into());
+            } else {
+                report
+                    .removed
+                    .push("Virtual Microphone (stale WinGlide Mic entry)".into());
+            }
         } else {
             report.already_absent.push("Virtual Microphone".into());
         }
@@ -1094,6 +1221,278 @@ fn delete_vcam_clsid_registry() {
     }
 }
 
+/// Scans `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{Capture|Render}` and
+/// returns relative HKLM subkey paths matching `is_vbaudio_or_winglide_mmdevice_entry`.
+/// When `active_only` is true, returns only `DeviceState == 1` entries (currently visible in
+/// Windows Sound); when false, returns all states so stale disabled/ghost keys are purged cleanly.
+#[cfg(windows)]
+fn find_vbaudio_mmdevice_subkeys(active_only: bool) -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey, RegEnumKeyExW,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    unsafe fn query_sz(hkey: HKEY, val_name: &str) -> Option<String> {
+        let vn = wide(val_name);
+        let mut ty: u32 = 0;
+        let mut cb: u32 = 0;
+        if unsafe {
+            RegQueryValueExW(
+                hkey,
+                vn.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut cb,
+            )
+        } != 0
+            || ty != REG_SZ
+            || !(2..=1024).contains(&cb)
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; (cb as usize) / 2 + 1];
+        if unsafe {
+            RegQueryValueExW(
+                hkey,
+                vn.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    let mut out = Vec::new();
+    for branch in ["Capture", "Render"] {
+        let base = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{branch}");
+        let base_w = wide(&base);
+        let mut root_key: HKEY = std::ptr::null_mut();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                base_w.as_ptr(),
+                0,
+                KEY_READ,
+                &mut root_key,
+            )
+        } != 0
+        {
+            continue;
+        }
+        let mut idx = 0u32;
+        loop {
+            let mut sub_buf = [0u16; 96];
+            let mut sub_len = sub_buf.len() as u32;
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    root_key,
+                    idx,
+                    sub_buf.as_mut_ptr(),
+                    &mut sub_len,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                break;
+            }
+            idx += 1;
+            let guid = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
+            if !is_valid_reg_guid(&guid) {
+                continue;
+            }
+            let sub_w = wide(&guid);
+            let mut ep_key: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(root_key, sub_w.as_ptr(), 0, KEY_READ, &mut ep_key) } == 0 {
+                let mut state: u32 = 0;
+                let mut st_ty: u32 = 0;
+                let mut st_cb = std::mem::size_of::<u32>() as u32;
+                let st_name = wide("DeviceState");
+                let has_state = unsafe {
+                    RegQueryValueExW(
+                        ep_key,
+                        st_name.as_ptr(),
+                        std::ptr::null(),
+                        &mut st_ty,
+                        &mut state as *mut u32 as *mut u8,
+                        &mut st_cb,
+                    )
+                } == 0
+                    && st_ty == REG_DWORD;
+                if !active_only || (has_state && state == 1) {
+                    let mut prop_key: HKEY = std::ptr::null_mut();
+                    let prop_w = wide("Properties");
+                    if unsafe { RegOpenKeyExW(ep_key, prop_w.as_ptr(), 0, KEY_READ, &mut prop_key) }
+                        == 0
+                    {
+                        let desc =
+                            unsafe { query_sz(prop_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},2") }
+                                .unwrap_or_default();
+                        let iface26 =
+                            unsafe { query_sz(prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},26") };
+                        let iface6 =
+                            unsafe { query_sz(prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6") };
+                        unsafe { RegCloseKey(prop_key) };
+                        let iface = iface26.or(iface6).unwrap_or_default();
+                        if is_vbaudio_or_winglide_mmdevice_entry(&desc, &iface) {
+                            out.push(format!(r"{base}\{guid}"));
+                        }
+                    }
+                }
+                unsafe { RegCloseKey(ep_key) };
+            }
+        }
+        unsafe { RegCloseKey(root_key) };
+    }
+    out
+}
+
+/// Takes ownership of and deletes ONLY the pre-validated VB-Audio / WinGlide `MMDevices` subkeys
+/// while `Audiosrv` & `AudioEndpointBuilder` are paused, then restarts both services in `finally`.
+#[cfg(windows)]
+fn purge_mmdevice_subkeys(subkeys: &[String]) -> Result<(usize, String), String> {
+    if subkeys.is_empty() {
+        return Ok((0, String::new()));
+    }
+    // Defense-in-depth: validate every single path is an exact MMDevices\Audio\{Capture|Render}\{GUID}.
+    let mut safe_keys = Vec::new();
+    for k in subkeys {
+        let valid_prefix = k.starts_with(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\{")
+            || k.starts_with(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{");
+        let guid_ok = k.rsplit('\\').next().is_some_and(is_valid_reg_guid);
+        if valid_prefix && guid_ok && !k.contains('\'') && !k.contains('"') {
+            safe_keys.push(k.as_str());
+        }
+    }
+    if safe_keys.is_empty() {
+        return Ok((0, String::new()));
+    }
+
+    let ps_array = safe_keys
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let script = format!(
+        r#"$ErrorActionPreference = 'Continue'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WinGlidePurgePriv {{
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out long lpLuid);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr hObject);
+    [StructLayout(LayoutKind.Sequential, Pack=4)]
+    struct TOKEN_PRIVILEGES {{ public int PrivilegeCount; public long Luid; public int Attributes; }}
+    public static void Enable(string name) {{
+        IntPtr hTok;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out hTok)) return;
+        try {{
+            long luid;
+            if (LookupPrivilegeValue(null, name, out luid)) {{
+                TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES {{ PrivilegeCount = 1, Luid = luid, Attributes = 0x00000002 }};
+                AdjustTokenPrivileges(hTok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+            }}
+        }} finally {{ CloseHandle(hTok); }}
+    }}
+}}
+"@
+[WinGlidePurgePriv]::Enable('SeTakeOwnershipPrivilege')
+[WinGlidePurgePriv]::Enable('SeRestorePrivilege')
+[WinGlidePurgePriv]::Enable('SeSecurityPrivilege')
+
+function Grant-Tree([string]$subPath) {{
+    $admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $rule = New-Object System.Security.AccessControl.RegistryAccessRule($admins, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    foreach ($p in @($subPath, "$subPath\Properties", "$subPath\FxProperties")) {{
+        $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($p, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::TakeOwnership)
+        if ($rk) {{
+            $acl = $rk.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+            $acl.SetOwner($admins)
+            $rk.SetAccessControl($acl)
+            $rk.Close()
+        }}
+        $rk2 = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($p, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [System.Security.AccessControl.RegistryRights]::ChangePermissions -bor [System.Security.AccessControl.RegistryRights]::ReadKey)
+        if ($rk2) {{
+            $acl2 = $rk2.GetAccessControl()
+            $acl2.SetAccessRule($rule)
+            $rk2.SetAccessControl($acl2)
+            $rk2.Close()
+        }}
+    }}
+}}
+
+$targets = @({ps_array})
+$removed = 0
+try {{
+    Stop-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
+    Stop-Service -Name AudioEndpointBuilder -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 350
+    foreach ($sub in $targets) {{
+        Grant-Tree $sub
+        $psPath = "HKLM:\$sub"
+        if (Test-Path $psPath) {{
+            Remove-Item -LiteralPath $psPath -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path $psPath)) {{
+                $removed++
+                Write-Output "DELETED:$sub"
+            }} else {{
+                Write-Output "LOCKED:$sub"
+            }}
+        }}
+    }}
+}} finally {{
+    Start-Service -Name AudioEndpointBuilder -ErrorAction SilentlyContinue
+    Start-Service -Name Audiosrv -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 700
+}}
+Write-Output "PURGED_COUNT=$removed"
+"#
+    );
+
+    let utf16: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = crate::crypto::b64_encode(&utf16);
+    let (_code, out) = run_hidden_cmd(
+        Path::new("powershell.exe"),
+        &[
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &encoded,
+        ],
+    )?;
+    let count = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("PURGED_COUNT="))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    Ok((count, out))
+}
+
 #[cfg(windows)]
 fn count_winglide_firewall_rules() -> usize {
     use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
@@ -1314,5 +1713,69 @@ Manufacturer Name:          VB-Audio Software\r\n";
     fn probe_helper_inventory_completes_cleanly() {
         let inv = probe_helper_inventory();
         assert!(inv.probed);
+    }
+
+    #[test]
+    fn mmdevice_ghost_matcher_only_matches_vbaudio_and_winglide_endpoints() {
+        assert!(is_vbaudio_or_winglide_mmdevice_entry(
+            "WinGlide Mic (AMRITPAL-SCAR16)",
+            "Shared Laptop Microphone"
+        ));
+        assert!(is_vbaudio_or_winglide_mmdevice_entry(
+            "WinGlide Internal Audio Pipe",
+            "Internal — Keep Real Speakers Selected"
+        ));
+        assert!(is_vbaudio_or_winglide_mmdevice_entry(
+            "CABLE Output",
+            "VB-Audio Virtual Cable"
+        ));
+        assert!(is_vbaudio_or_winglide_mmdevice_entry(
+            "CABLE In 16ch",
+            "VB-Audio Virtual Cable"
+        ));
+
+        // Real hardware & unrelated virtual devices must NEVER match!
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "Microphone Array",
+            "Intel® Smart Sound Technology for Digital Microphones"
+        ));
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "Microphone",
+            "PD200X Podcast Microphone"
+        ));
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "Speakers",
+            "Poly Sync 20-M"
+        ));
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "Speakers",
+            "Realtek(R) Audio"
+        ));
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "Microphone",
+            "Razer Seiren V3 Mini"
+        ));
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "Steam Streaming Microphone",
+            "Steam Streaming Speakers"
+        ));
+        assert!(!is_vbaudio_or_winglide_mmdevice_entry(
+            "VoiceMeeter Output",
+            "VB-Audio VoiceMeeter VAIO"
+        ));
+    }
+
+    #[test]
+    fn app_views_never_references_missing_trash_2_icon() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("app_views.rs"),
+        )
+        .expect("read app_views.rs");
+        assert!(
+            !src.contains("\"trash-2\""),
+            "gpui-kit-assets 0.10.0 uses 'trash', not 'trash-2'"
+        );
     }
 }
