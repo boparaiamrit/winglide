@@ -14,6 +14,7 @@ mod crypto;
 mod direct_radio;
 mod edge;
 mod file_beam;
+mod helpers_cleanup;
 mod key_router;
 mod mesh;
 mod mic_default;
@@ -82,6 +83,8 @@ pub struct AppState {
     pub toast: Option<Toast>,
     pub toast_seq: u64,
     pub update_label: String,
+    pub helper_cleanup_rev: u64,
+    pub confirm_uninstall_all_helpers: bool,
 }
 impl Global for AppState {}
 
@@ -119,6 +122,21 @@ pub fn send_cmd(cx: &App, cmd: MeshCommand) {
     let _ = cx.global::<MeshGlobal>().0.cmd_tx.send(cmd);
 }
 
+pub fn start_helper_uninstall(cx: &mut App, scope: helpers_cleanup::HelperScope) {
+    let tx = cx.global::<MeshGlobal>().0.cmd_tx.clone();
+    match helpers_cleanup::spawn_elevated_uninstall(scope, tx) {
+        Ok(()) => {
+            cx.global_mut::<AppState>().confirm_uninstall_all_helpers = false;
+            notify(
+                cx,
+                ui::Tone::Info,
+                format!("Approve the Windows admin prompt to uninstall {}", scope.label()),
+            );
+        }
+        Err(e) => notify(cx, ui::Tone::Err, e),
+    }
+}
+
 pub fn update_cfg(cx: &mut App, f: impl FnOnce(&mut AppConfig)) {
     let mut cfg = cx.global::<AppState>().snap.config.clone();
     f(&mut cfg);
@@ -152,6 +170,9 @@ pub fn go(cx: &mut App, target: Page) {
     }
     s.menu_open = None;
     s.device_menu_open = None;
+    if target == Page::System && !std::env::args().any(|a| a == "--demo-state") {
+        helpers_cleanup::refresh_inventory_async();
+    }
     cx.refresh_windows();
 }
 
@@ -542,6 +563,25 @@ fn start_ui_loop(cx: &mut App) {
                     apply_theme(cx, false);
                 }
 
+                if tick == 0 && !std::env::args().any(|a| a == "--demo-state") {
+                    helpers_cleanup::refresh_inventory_async();
+                }
+
+                // Sync background helper-cleanup probes & uninstall completion back into GPUI.
+                let hrev = helpers_cleanup::revision();
+                if hrev != app(cx).helper_cleanup_rev {
+                    cx.global_mut::<AppState>().helper_cleanup_rev = hrev;
+                    if helpers_cleanup::take_needs_inventory_sync() {
+                        cx.global_mut::<AppState>().confirm_uninstall_all_helpers = false;
+                        send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                        send_cmd(cx, MeshCommand::RefreshCameraInventory);
+                    }
+                    if let Some((tone, msg)) = helpers_cleanup::take_pending_toast() {
+                        notify(cx, tone, msg);
+                    }
+                    cx.refresh_windows();
+                }
+
                 // Automatic GitHub updates: refresh status text and install silently when idle.
                 if tick % 12 == 0 && !std::env::args().any(|a| a == "--demo-state") {
                     let lbl = updater::status().label();
@@ -627,6 +667,32 @@ fn install_panic_logger() {
     }));
 }
 
+fn cli_flag_value(args: &[String], prefix: &str) -> Option<String> {
+    args.iter()
+        .find_map(|a| a.strip_prefix(prefix))
+        .map(|v| v.trim_matches('"').trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_helper_uninstall_cli(args: &[String]) -> Option<helpers_cleanup::HelperScope> {
+    if let Some(raw) = cli_flag_value(args, "--uninstall-helpers=") {
+        return helpers_cleanup::HelperScope::from_cli_arg(&raw);
+    }
+    if args.iter().any(|a| a == "--uninstall-all-helpers") {
+        return Some(helpers_cleanup::HelperScope::all());
+    }
+    if args.iter().any(|a| a == "--uninstall-virtual-mic") {
+        return Some(helpers_cleanup::HelperScope::virtual_mic());
+    }
+    if args.iter().any(|a| a == "--uninstall-virtual-cam") {
+        return Some(helpers_cleanup::HelperScope::virtual_cam());
+    }
+    if args.iter().any(|a| a == "--uninstall-firewall-rules") {
+        return Some(helpers_cleanup::HelperScope::firewall_rules());
+    }
+    None
+}
+
 fn main() {
     install_panic_logger();
     win_input::enable_per_monitor_dpi_awareness();
@@ -661,6 +727,27 @@ fn main() {
                     secure_input::app_log(format!("{flag} failed: {e}"));
                     std::process::exit(1);
                 }
+            }
+        }
+    }
+    if let Some(scope) = parse_helper_uninstall_cli(&args) {
+        let report_file = cli_flag_value(&args, "--report-file=").map(std::path::PathBuf::from);
+        let log_file = cli_flag_value(&args, "--log-file=").map(std::path::PathBuf::from);
+        let vbcable_temp = cli_flag_value(&args, "--vbcable-temp=").map(std::path::PathBuf::from);
+        match helpers_cleanup::run_elevated_uninstall(
+            scope,
+            report_file.as_deref(),
+            log_file.as_deref(),
+            vbcable_temp.as_deref(),
+        ) {
+            Ok(report) => {
+                println!("{}", report.summary_line());
+                std::process::exit(if report.ok { 0 } else { 1 });
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                secure_input::app_log(format!("helper uninstall failed: {e}"));
+                std::process::exit(1);
             }
         }
     }
@@ -1028,6 +1115,8 @@ fn main() {
             toast: None,
             toast_seq: 0,
             update_label: updater::status().label(),
+            helper_cleanup_rev: helpers_cleanup::revision(),
+            confirm_uninstall_all_helpers: false,
         });
         cx.set_global(GlowWindowState {
             handle: None,

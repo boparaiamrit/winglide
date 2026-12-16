@@ -245,6 +245,10 @@ pub enum MeshCommand {
     RefreshAudioInventory,
     RefreshCameraInventory,
     SetWindowsDefaultMic(String),
+    PrepareHelperUninstall {
+        scope: crate::helpers_cleanup::HelperScope,
+        done: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    },
     RestartSelf,
     ReloadAll,
     ReconnectPaths,
@@ -2557,6 +2561,57 @@ fn run_coordinator_loop(
                         let inv = cam_bridge::enumerate_cameras();
                         let _ = tx_inv.send(InternalEvent::CameraInventoryReady(inv));
                     });
+                }
+                MeshCommand::PrepareHelperUninstall { scope, done } => {
+                    if scope.virtual_mic {
+                        // Drop live mic/speaker streams first so VB-Audio endpoints are released
+                        // and `LocalSpeakerMuteGuard::drop` restores any speaker we muted.
+                        drop(mic_tx.take());
+                        drop(mic_rx.take());
+                        drop(speaker_tx.take());
+                        drop(speaker_rx.take());
+                        mic_rx_last_attempt = None;
+                        speaker_rx_last_attempt = None;
+                        mic_tx_error.clear();
+                        speaker_error.clear();
+                        if enable_live_io {
+                            mic_policy.unpin();
+                            restore_mics_on_exit(&mut mic_policy, &audio_inventory, &shared);
+                        }
+                        let mut st = shared.lock().unwrap();
+                        st.config.mic_share_mode = MicShareMode::Off;
+                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                        st.config.speaker_receive_from_peer = None;
+                        let _ = st.config.save_to(&st.settings_path);
+                        for l in st.out_links.values() {
+                            if (l.peer_caps & PROTO_CAPS_V050) != 0 {
+                                let _ = l.tx.send(WireMsg::RequestPeerMic {
+                                    mode: MicShareMode::Off,
+                                });
+                            }
+                        }
+                        st.log("Stopped audio sharing & restored Windows default mic before helper removal");
+                    }
+                    if scope.virtual_cam {
+                        // Synchronously stop & remove MF virtual camera + close shared-memory
+                        // files before `regsvr32 /u` deletes `C:\ProgramData\WinGlide`.
+                        drop(cam_tx.take());
+                        let old_vcam = cam_vcam.lock().ok().and_then(|mut g| g.take());
+                        drop(old_vcam);
+                        cam_rx_in_demand = false;
+                        cam_remote_demand = None;
+                        cam_error.clear();
+                        let mut st = shared.lock().unwrap();
+                        st.config.cam_share_mode = CamShareMode::Off;
+                        st.config.cam_receive_from_peer = None;
+                        let _ = st.config.save_to(&st.settings_path);
+                        st.log("Stopped virtual camera session before helper removal");
+                    }
+                    let (lock, cv) = &*done;
+                    if let Ok(mut ready) = lock.lock() {
+                        *ready = true;
+                        cv.notify_all();
+                    }
                 }
                 MeshCommand::RequestRemoteCam { peer_id, enable } => {
                     let mut st = shared.lock().unwrap();

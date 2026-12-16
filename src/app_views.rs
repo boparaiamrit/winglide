@@ -16,11 +16,12 @@ use crate::config::{
 use crate::direct_radio::BleNearbySighting;
 use crate::edge::Side;
 use crate::file_beam::{format_bytes, spawn_pick_folder_dialog};
+use crate::helpers_cleanup::{self, CleanupPhase, HelperScope};
 use crate::mesh::{MeshCommand, MeshSnapshot};
 use crate::ui::*;
 use crate::{
     AppState, Page, app, go, go_back, go_forward, hide_main_window, notify, send_cmd, set_theme,
-    update_cfg,
+    start_helper_uninstall, update_cfg,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -273,6 +274,7 @@ fn menu_dropdown(p: &Pal, key: &str, cx: &App) -> Div {
                 Rc::new(move |_, cx| send_cmd(cx, MeshCommand::SetPaused(!paused))),
             ),
             item("Open Data Folder", None, false, Rc::new(|_, _| config::open_folder(&config::data_dir()))),
+            item("Uninstall Helpers…", None, false, Rc::new(|_, cx| go(cx, Page::System))),
             item("Hide to System Tray", Some("Ctrl+Q"), false, Rc::new(|_, cx| hide_main_window(cx))),
         ],
         "view" => vec![
@@ -1082,7 +1084,22 @@ fn shared_mic_card(p: &Pal, snap: &MeshSnapshot, id_prefix: &str, open_menu: Opt
                                 Some("Sound Panel"),
                             )
                             .on_click(|_, _, _| open_sound_control_panel_recording()),
-                        ),
+                        )
+                        .when(helpers_cleanup::audio_inventory_has_vbcable(&snap.audio_inventory), |d| {
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-uninstall-vmic")),
+                                    p,
+                                    Kind::Ghost,
+                                    true,
+                                    Some("trash-2"),
+                                    Some("Uninstall Mic"),
+                                )
+                                .on_click(|_, _, cx| {
+                                    start_helper_uninstall(cx, HelperScope::virtual_mic());
+                                }),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -1723,6 +1740,19 @@ fn shared_camera_card(
                                     Some("Camera App"),
                                 )
                                 .on_click(|_, _, _| open_windows_camera_app()),
+                            )
+                            .child(
+                                button(
+                                    sid(format!("{id_prefix}-uninstall-vcam")),
+                                    p,
+                                    Kind::Ghost,
+                                    true,
+                                    Some("trash-2"),
+                                    Some("Uninstall Cam"),
+                                )
+                                .on_click(|_, _, cx| {
+                                    start_helper_uninstall(cx, HelperScope::virtual_cam());
+                                }),
                             )
                         }),
                 ),
@@ -4400,58 +4430,462 @@ fn update_field(p: &Pal, auto_on: bool, status_label: &str) -> AnyElement {
     .into_any_element()
 }
 
-/// Install or remove the Admin Input Helper, the SYSTEM service that lets the driving laptop
-/// reach UAC prompts, the lock screen and admin windows on this PC.
-fn input_helper_field(p: &Pal) -> AnyElement {
+/// Unified "Installed Helpers & Cleanup" card: shows every optional Windows service, virtual
+/// driver, and firewall rule WinGlide can install, with per-helper Install/Uninstall actions and a
+/// one-click "Uninstall All Helpers" button (one UAC prompt, never touches real hardware devices).
+fn installed_helpers_card(p: &Pal, snap: &MeshSnapshot, cx: &App) -> Div {
     use crate::secure_input::{HelperStatus, helper_connected, helper_status_cached};
-    let status = helper_status_cached();
-    let installed = matches!(status, HelperStatus::Running | HelperStatus::Stopped);
-    let (status_tone, status_label, show_dot) = match status {
-        HelperStatus::NotInstalled => (Tone::Neutral, "Off", false),
+
+    let inv = helpers_cleanup::inventory();
+    let phase = helpers_cleanup::phase();
+    let busy = matches!(phase, CleanupPhase::Running { .. });
+    let confirm_all = app(cx).confirm_uninstall_all_helpers;
+    let port = snap.bound_port;
+
+    let peer_name_for_mic = snap
+        .config
+        .peers
+        .first()
+        .map(|pr| pr.display_name().to_string())
+        .unwrap_or_else(|| "Other Laptop".into());
+
+    // Combine instant SCM cache with background probe so the card is live immediately on open.
+    let input_status = if inv.probed {
+        inv.input_helper_status
+    } else {
+        helper_status_cached()
+    };
+    let has_input = matches!(input_status, HelperStatus::Running | HelperStatus::Stopped)
+        || inv.input_helper_files_present;
+    let has_vmic = inv.has_virtual_mic(&snap.audio_inventory);
+    let has_vcam = inv.has_virtual_cam(snap.camera_inventory.vcam_registered);
+    let fw_count = inv.firewall_rule_count;
+    let has_fw = fw_count > 0;
+    let installed_total = usize::from(has_input)
+        + usize::from(has_vmic)
+        + usize::from(has_vcam)
+        + usize::from(has_fw);
+
+    let (input_tone, input_lbl, input_dot) = match input_status {
+        HelperStatus::NotInstalled if inv.input_helper_files_present => (Tone::Warn, "Leftover Files", true),
+        HelperStatus::NotInstalled => (Tone::Neutral, "Not installed", false),
         HelperStatus::Running if helper_connected() => (Tone::Ok, "Active", true),
         HelperStatus::Running => (Tone::Info, "Connecting…", true),
         HelperStatus::Stopped => (Tone::Warn, "Stopped", true),
-        HelperStatus::Unknown => (Tone::Neutral, "Unknown", false),
+        HelperStatus::Unknown => (Tone::Neutral, "Checking…", false),
     };
-    let action = if installed {
-        button("btn-input-helper", p, Kind::Ghost, true, Some("x"), Some("Remove"))
+
+    let (vmic_tone, vmic_lbl, vmic_dot) = if has_vmic {
+        (Tone::Ok, "Installed", true)
+    } else if !inv.probed {
+        (Tone::Neutral, "Checking…", false)
     } else {
-        button(
-            "btn-input-helper",
-            p,
-            Kind::Primary,
+        (Tone::Neutral, "Not installed", false)
+    };
+
+    let (vcam_tone, vcam_lbl, vcam_dot) = if inv.virtual_cam_registered || snap.camera_inventory.vcam_registered {
+        (Tone::Ok, "Registered", true)
+    } else if inv.virtual_cam_dir_exists {
+        (Tone::Warn, "Files Present", true)
+    } else if !inv.probed {
+        (Tone::Neutral, "Checking…", false)
+    } else {
+        (Tone::Neutral, "Not installed", false)
+    };
+
+    let (fw_tone, fw_lbl, fw_dot) = if fw_count > 0 {
+        (
+            Tone::Ok,
+            format!("{fw_count} rule{}", if fw_count == 1 { "" } else { "s" }),
             true,
-            Some("shield-check"),
-            Some("Install Helper"),
         )
-    }
-    .on_click(move |_, _, cx| match crate::secure_input::spawn_elevated_helper_action(!installed) {
-        Ok(()) => notify(
-            cx,
-            Tone::Info,
-            if installed {
-                "Approve the Windows prompt to remove the Admin Input Helper"
-            } else {
-                "Approve the Windows prompt to install the Admin Input Helper"
-            },
-        ),
-        Err(e) => notify(cx, Tone::Err, e),
-    });
-    field(
+    } else if !inv.probed {
+        (Tone::Neutral, "Checking…".to_string(), false)
+    } else {
+        (Tone::Neutral, "None".to_string(), false)
+    };
+
+    let header_badge = if let CleanupPhase::Running { ref label } = phase {
+        pill(p, Tone::Info, format!("Removing {label}…"), true)
+    } else if !inv.probed {
+        pill(p, Tone::Neutral, "Checking…", false)
+    } else if installed_total > 0 {
+        pill(
+            p,
+            Tone::Warn,
+            format!(
+                "{installed_total} helper{} installed",
+                if installed_total == 1 { "" } else { "s" }
+            ),
+            true,
+        )
+    } else {
+        pill(p, Tone::Ok, "All clean", true)
+    };
+
+    let uninstall_all_btn = button(
+        "btn-uninstall-all-helpers",
         p,
-        "Admin Prompts & Lock Screen",
+        if installed_total > 0 {
+            Kind::Danger
+        } else {
+            Kind::Secondary
+        },
+        true,
+        Some("trash-2"),
+        Some(if busy {
+            "Uninstalling…"
+        } else if installed_total > 0 {
+            "Uninstall All Helpers"
+        } else {
+            "Clean Up All"
+        }),
+    )
+    .on_click(move |_, _, cx| {
+        if helpers_cleanup::is_running() {
+            return;
+        }
+        let st = cx.global_mut::<AppState>();
+        st.confirm_uninstall_all_helpers = !st.confirm_uninstall_all_helpers;
+        cx.refresh_windows();
+    });
+
+    let input_row = field(
+        p,
+        "Admin Input Helper (WinGlideInput)",
         Some(
-            "Lets your other laptop's mouse & keyboard click UAC Yes/No prompts, type at the lock screen and use apps running as administrator on this PC. Installs the WinGlide Input Helper service (one Windows admin prompt); install it on each laptop you control.",
+            "LocalSystem service in %ProgramFiles%\\WinGlide so your other laptop can click UAC prompts, type at the lock screen and use admin apps.",
         ),
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.))
-            .child(pill(p, status_tone, status_label, show_dot))
-            .child(action),
+            .gap(px(8.))
+            .child(pill(p, input_tone, input_lbl, input_dot))
+            .child(if has_input {
+                button("btn-helper-uninstall-input", p, Kind::Danger, true, Some("trash-2"), Some("Uninstall"))
+                    .on_click(move |_, _, cx| {
+                        if !helpers_cleanup::is_running() {
+                            start_helper_uninstall(cx, HelperScope::input_helper());
+                        }
+                    })
+            } else {
+                button("btn-helper-install-input", p, Kind::Secondary, true, Some("shield-check"), Some("Install"))
+                    .on_click(move |_, _, cx| match crate::secure_input::spawn_elevated_helper_action(true) {
+                        Ok(()) => {
+                            helpers_cleanup::refresh_inventory_async();
+                            notify(
+                                cx,
+                                Tone::Info,
+                                "Approve the Windows prompt to install the Admin Input Helper",
+                            );
+                        }
+                        Err(e) => notify(cx, Tone::Err, e),
+                    })
+            }),
     )
-    .into_any_element()
+    .into_any_element();
+
+    let vmic_row = field(
+        p,
+        "Virtual Microphone (VB-Audio Virtual Cable)",
+        Some(
+            "Virtual audio cable used by Shared Microphone. Uninstalling removes only VB-Audio and never touches Realtek, Bluetooth, USB mics or speakers.",
+        ),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(pill(p, vmic_tone, vmic_lbl, vmic_dot))
+            .child(if has_vmic {
+                button("btn-helper-uninstall-mic", p, Kind::Danger, true, Some("trash-2"), Some("Uninstall"))
+                    .on_click(move |_, _, cx| {
+                        if !helpers_cleanup::is_running() {
+                            start_helper_uninstall(cx, HelperScope::virtual_mic());
+                        }
+                    })
+            } else {
+                let pnm = peer_name_for_mic.clone();
+                button("btn-helper-install-mic", p, Kind::Secondary, true, Some("download"), Some("Install"))
+                    .on_click(move |_, _, cx| match provision_named_control_panel_mic(&pnm) {
+                        Ok(lbl) => {
+                            send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                            helpers_cleanup::refresh_inventory_async();
+                            notify(cx, Tone::Ok, format!("Installing '{lbl}'…"));
+                        }
+                        Err(e) => notify(cx, Tone::Err, e),
+                    })
+            }),
+    )
+    .into_any_element();
+
+    let vcam_row = field(
+        p,
+        "Virtual Webcam (WinGlide Camera)",
+        Some(
+            "Windows 11 Media Foundation COM source (C:\\ProgramData\\WinGlide\\winglide_vcam.dll) for Shared Webcam.",
+        ),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(pill(p, vcam_tone, vcam_lbl, vcam_dot))
+            .child(if has_vcam {
+                button("btn-helper-uninstall-cam", p, Kind::Danger, true, Some("trash-2"), Some("Uninstall"))
+                    .on_click(move |_, _, cx| {
+                        if !helpers_cleanup::is_running() {
+                            start_helper_uninstall(cx, HelperScope::virtual_cam());
+                        }
+                    })
+            } else {
+                button("btn-helper-install-cam", p, Kind::Secondary, true, Some("shield-check"), Some("Enable"))
+                    .on_click(|_, _, cx| match run_vcam_register_elevated() {
+                        Ok(()) => {
+                            send_cmd(cx, MeshCommand::RefreshCameraInventory);
+                            helpers_cleanup::refresh_inventory_async();
+                            notify(cx, Tone::Ok, "Approve the Windows prompt to register WinGlide Camera");
+                        }
+                        Err(e) => notify(cx, Tone::Err, e),
+                    })
+            }),
+    )
+    .into_any_element();
+
+    let fw_row = field(
+        p,
+        "Windows Firewall Rules (WinGlide)",
+        Some("Inbound allow rules for USB-C, Ethernet and LAN discovery on Private & Public networks."),
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .child(pill(p, fw_tone, fw_lbl, fw_dot))
+            .child(if has_fw {
+                button("btn-helper-uninstall-fw", p, Kind::Ghost, true, Some("trash-2"), Some("Remove"))
+                    .on_click(move |_, _, cx| {
+                        if !helpers_cleanup::is_running() {
+                            start_helper_uninstall(cx, HelperScope::firewall_rules());
+                        }
+                    })
+            } else {
+                button("btn-helper-install-fw", p, Kind::Secondary, true, Some("shield-check"), Some("Allow"))
+                    .on_click(move |_, _, cx| match config::run_firewall_fix_elevated(port) {
+                        Ok(()) => {
+                            helpers_cleanup::refresh_inventory_async();
+                            notify(
+                                cx,
+                                Tone::Ok,
+                                "Approve the Windows prompt to allow WinGlide on cable & LAN networks",
+                            );
+                        }
+                        Err(e) => notify(cx, Tone::Err, e),
+                    })
+            }),
+    )
+    .into_any_element();
+
+    let mut card = cardbox(p).child(
+        div()
+            .px(px(18.))
+            .py(px(14.))
+            .border_b_1()
+            .border_color(p.line)
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_start()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(260.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(h2(p, "Installed Helpers & Cleanup"))
+                            .child(header_badge),
+                    )
+                    .child(muted(
+                        p,
+                        "Cleanly uninstall individual helpers or remove every Windows service, virtual driver and firewall rule WinGlide installed in one admin prompt. Never touches real microphones, speakers or webcams.",
+                    )),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        button("btn-refresh-helpers", p, Kind::Ghost, true, Some("refresh-cw"), Some("Refresh"))
+                            .on_click(|_, _, cx| {
+                                helpers_cleanup::refresh_inventory_async();
+                                send_cmd(cx, MeshCommand::RefreshAudioInventory);
+                                send_cmd(cx, MeshCommand::RefreshCameraInventory);
+                                notify(cx, Tone::Info, "Checked installed helpers");
+                            }),
+                    )
+                    .child(uninstall_all_btn),
+            ),
+    );
+
+    if confirm_all && !busy {
+        card = card.child(
+            div()
+                .px(px(18.))
+                .py(px(12.))
+                .bg(p.red_soft)
+                .border_b_1()
+                .border_color(p.line2)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(icon("triangle-alert", 16., p.red))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text)
+                                        .child("Uninstall all WinGlide helpers on this PC?"),
+                                )
+                                .child(muted(
+                                    p,
+                                    "Stops active mic/speaker/webcam sharing, restores your Windows default mic, and removes the Admin Input Helper (WinGlideInput), Virtual Mic (VB-Audio), Virtual Webcam (winglide_vcam.dll) and WinGlide firewall rules in one Windows admin prompt. Paired laptops & settings stay intact.",
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            button("btn-cancel-uninstall-all", p, Kind::Ghost, true, None, Some("Cancel"))
+                                .on_click(|_, _, cx| {
+                                    cx.global_mut::<AppState>().confirm_uninstall_all_helpers = false;
+                                    cx.refresh_windows();
+                                }),
+                        )
+                        .child(
+                            button(
+                                "btn-confirm-uninstall-all",
+                                p,
+                                Kind::Danger,
+                                true,
+                                Some("trash-2"),
+                                Some("Confirm Uninstall All"),
+                            )
+                            .on_click(|_, _, cx| {
+                                start_helper_uninstall(cx, HelperScope::all());
+                            }),
+                        ),
+                ),
+        );
+    }
+
+    if let CleanupPhase::Finished(report) = phase {
+        let tone = if !report.errors.is_empty() {
+            Tone::Err
+        } else if report.reboot_recommended || !report.warnings.is_empty() {
+            Tone::Warn
+        } else {
+            Tone::Ok
+        };
+        let (fg, bg) = p.tone(tone);
+        let ic = match tone {
+            Tone::Ok => "circle-check",
+            Tone::Err => "circle-alert",
+            _ => "triangle-alert",
+        };
+        let mut detail = report.summary_line();
+        if !report.warnings.is_empty() {
+            detail.push_str(" · ");
+            detail.push_str(&report.warnings.join(" · "));
+        }
+        let log_target = if report.log_path.is_empty() {
+            helpers_cleanup::uninstall_log_path()
+        } else {
+            std::path::PathBuf::from(&report.log_path)
+        };
+        card = card.child(
+            div()
+                .px(px(18.))
+                .py(px(12.))
+                .bg(bg)
+                .border_b_1()
+                .border_color(p.line)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(icon(ic, 15., fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.5))
+                                .text_color(p.text)
+                                .child(detail),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            button("btn-open-helper-log", p, Kind::Secondary, true, Some("external-link"), Some("View Log"))
+                                .on_click(move |_, _, _| reveal_in_explorer(&log_target)),
+                        )
+                        .child(
+                            button("btn-dismiss-helper-report", p, Kind::Ghost, true, Some("x"), None)
+                                .on_click(|_, _, _| helpers_cleanup::dismiss_report()),
+                        ),
+                ),
+        );
+    }
+
+    card.child(rows(p, vec![input_row, vmic_row, vcam_row, fw_row]))
 }
 
 fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -4554,6 +4988,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 ],
             )),
         )
+        .child(installed_helpers_card(p, &snap, cx))
         .child(connection_paths_card(p, &snap))
         .child(
             cardbox(p).child(rows(
@@ -4603,7 +5038,6 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                         }),
                     )
                     .into_any_element(),
-                    input_helper_field(p),
                     update_field(p, snap.config.auto_update, &app(cx).update_label),
                     field(
                         p,

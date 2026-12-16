@@ -468,6 +468,23 @@ pub fn helper_status_cached() -> HelperStatus {
 static STATUS_DIRTY: AtomicBool = AtomicBool::new(false);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 
+/// Force the next `helper_status_cached()` call to re-query SCM immediately.
+pub fn invalidate_status_cache() {
+    STATUS_DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// True if `%ProgramFiles%\WinGlide` exists on disk (even if the service entry was already deleted).
+pub fn install_dir_exists() -> bool {
+    #[cfg(windows)]
+    {
+        native::install_dir().is_some_and(|d| d.exists())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// True while this WinGlide is connected to the SYSTEM agent.
 pub fn helper_connected() -> bool {
     CONNECTED.load(Ordering::Relaxed)
@@ -1670,6 +1687,7 @@ mod native {
                     Err(e) => app_log(format!("Admin Input Helper was not {what}: {e}")),
                 }
                 STATUS_DIRTY.store(true, Ordering::Relaxed);
+                crate::helpers_cleanup::refresh_inventory_async();
             })
             .map(|_| ())
             .map_err(|e| format!("Could not start the setup thread: {e}"))
