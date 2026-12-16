@@ -3,7 +3,7 @@
 //! - Captures this laptop's microphone via `cpal`, mixes to mono, resamples cleanly to 24 kHz,
 //!   and emits 20 ms (`480`-sample `i16`) frames only while active (`FollowCursor` or `AlwaysStream`).
 //! - On the receiving laptop, automatically detects Virtual Microphone Cables (`VB-Audio Virtual Cable`
-//!   `"CABLE Input"`, `"VoiceMeeter"`, `"Virtual Audio"`, `"Steam Streaming Microphone"`) so Zoom,
+//!   `"CABLE Input"`, `"VoiceMeeter"`, `"Virtual Audio Cable"`, `"Steam Streaming Microphone"`) so Zoom,
 //!   Teams, Discord, Meet, and Voicebar can select the shared mic as a native Windows recording device —
 //!   or falls back cleanly to the default speakers/headphones with a 75 ms drift-capped jitter ring.
 
@@ -32,7 +32,9 @@ const VIRTUAL_CABLE_KEYWORDS: &[&str] = &[
     "winglide shared mic",
     "vb-audio",
     "voicemeeter",
-    "virtual audio",
+    // Not the bare "virtual audio": that is in "SteelSeries Sonar Virtual Audio Device" and
+    // "NVIDIA Virtual Audio Device", which people use as their real speakers (16 Dec 2026).
+    "virtual audio cable",
     "virtual cable",
     "steam streaming microphone",
 ];
@@ -45,6 +47,10 @@ pub struct CaptureEndpointInfo {
     pub is_virtual_cable: bool,
     /// The VB-Cable endpoint WinGlide plays a peer's mic into (not Steam's or VoiceMeeter's).
     pub is_winglide_cable: bool,
+    /// Any endpoint of the VB-Audio Virtual Cable driver WinGlide installs, under any name it
+    /// has had (`audio_check::is_vb_cable_endpoint`). Only these are ever hidden, switched away
+    /// from or set to full volume; `is_virtual_cable` also covers other vendors' devices.
+    pub is_vb_cable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -551,7 +557,9 @@ pub fn open_sound_control_panel_playback() {
 /// speaker, so the sound is not heard twice, out of sync. `enforce` is called a few times a
 /// second: a volume key or the Sound settings unmuting the speaker, or a new default speaker
 /// (headphones plugged in), is muted again (see `speaker_mute::plan`). Only a speaker WinGlide
-/// muted itself is unmuted, on stop or Drop (off / disconnect / pause / exit).
+/// muted itself is unmuted, on stop or Drop (off / disconnect / pause / exit). Which one is also
+/// kept in `speaker_mute::MARKER_FILE`, so a crash or kill mid-share is undone at the next start
+/// (`recover_speaker_left_muted`).
 #[cfg(windows)]
 pub struct LocalSpeakerMuteGuard {
     /// The speaker WinGlide muted and must restore.
@@ -614,7 +622,7 @@ impl LocalSpeakerMuteGuard {
                         CoTaskMemFree(Some(pwstr.0 as *const _));
                         // Never mute a Virtual Cable (`CABLE Input` / `WinGlide Internal Audio Pipe`)
                         // if Windows briefly switches default output to it during VB-Cable setup!
-                        if id.is_empty() || endpoint_is_virtual_cable_by_id(&id) {
+                        if id.is_empty() || endpoint_is_vb_cable_by_id(&id) {
                             return None;
                         }
                         let vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
@@ -635,19 +643,29 @@ impl LocalSpeakerMuteGuard {
 
             if let Some(id) = plan.unmute {
                 let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-                if let Ok(dev) = enumerator.GetDevice(PCWSTR(wide.as_ptr()))
-                    && let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
-                {
-                    let _ = vol.SetMute(false, &GUID::zeroed());
-                }
+                let unmuted = enumerator
+                    .GetDevice(PCWSTR(wide.as_ptr()))
+                    .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+                    .and_then(|vol| vol.SetMute(false, &GUID::zeroed()))
+                    .is_ok();
                 self.endpoint_id = None;
+                // A speaker that is gone (unplugged) keeps its marker, so the next start unmutes
+                // it once it is back, unless another speaker is muted (and marked) below.
+                if unmuted {
+                    remove_speaker_marker();
+                }
             }
             if let Some(id) = plan.mute
                 && let Some((default_id, vol, _)) = default.as_ref()
                 && *default_id == id
-                && vol.SetMute(true, &GUID::zeroed()).is_ok()
             {
-                self.endpoint_id = Some(id);
+                // Marker first: a crash between the two must never leave an unmarked mute.
+                write_speaker_marker(&id);
+                if vol.SetMute(true, &GUID::zeroed()).is_ok() {
+                    self.endpoint_id = Some(id);
+                } else {
+                    remove_speaker_marker();
+                }
             }
         }
     }
@@ -658,6 +676,114 @@ impl Drop for LocalSpeakerMuteGuard {
     fn drop(&mut self) {
         self.enforce(false);
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn speaker_marker_path() -> std::path::PathBuf {
+    crate::config::data_dir().join(crate::speaker_mute::MARKER_FILE)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn write_speaker_marker(endpoint_id: &str) {
+    let path = speaker_marker_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, crate::speaker_mute::marker_text(endpoint_id));
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remove_speaker_marker() {
+    let _ = std::fs::remove_file(speaker_marker_path());
+}
+
+/// The speaker WinGlide has muted for a share right now, or left muted when it last stopped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_speaker_marker() -> Option<String> {
+    std::fs::read_to_string(speaker_marker_path())
+        .ok()
+        .and_then(|t| crate::speaker_mute::parse_marker(&t))
+}
+
+/// Run once at start, before any share: unmutes a speaker WinGlide muted for a share and never
+/// got to unmute (a crash, a kill, an update replacing the exe, Windows shutting down mid-share).
+/// Returns a line for the log when there was a marker. `data_dir` is the mesh's own folder (the
+/// settings file's), so the mesh tests, which run in temp folders, never touch this PC's marker.
+#[cfg(windows)]
+pub fn recover_speaker_left_muted(data_dir: &std::path::Path) -> Option<String> {
+    use crate::speaker_mute::{Recovery, parse_marker, recover};
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows_core::{GUID, PCWSTR};
+
+    let marker = data_dir.join(crate::speaker_mute::MARKER_FILE);
+    let forget = || {
+        let _ = std::fs::remove_file(&marker);
+    };
+    let text = std::fs::read_to_string(&marker).ok()?;
+    let Some(id) = parse_marker(&text) else {
+        forget();
+        return Some("Removed an unreadable speaker marker".into());
+    };
+    let name = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        "",
+    )
+    .into_iter()
+    .find(|e| e.id.eq_ignore_ascii_case(&id))
+    .map(|e| e.name)
+    .unwrap_or_else(|| "a speaker".into());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let vol = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .and_then(|en| en.GetDevice(PCWSTR(wide.as_ptr())))
+        .ok()
+        .filter(|dev| dev.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE))
+        .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
+        let muted_now = vol
+            .as_ref()
+            .and_then(|v| v.GetMute().ok())
+            .map(|m| m.as_bool());
+        match recover(Some(&id), muted_now) {
+            Recovery::Nothing => None,
+            Recovery::Unmute(_) => {
+                let ok = vol
+                    .as_ref()
+                    .is_some_and(|v| v.SetMute(false, &GUID::zeroed()).is_ok());
+                if ok {
+                    forget();
+                    Some(format!(
+                        "Unmuted '{name}': WinGlide had muted it for a share and stopped before unmuting it"
+                    ))
+                } else {
+                    Some(format!(
+                        "Could not unmute '{name}', which WinGlide muted for a share; use Unmute speaker"
+                    ))
+                }
+            }
+            Recovery::ForgetMarker => {
+                forget();
+                None
+            }
+            Recovery::KeepMarker => Some(
+                "The speaker WinGlide muted for its last share is not connected; it is unmuted at the first start after it is back".into(),
+            ),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn recover_speaker_left_muted(_data_dir: &std::path::Path) -> Option<String> {
+    None
 }
 
 #[cfg(windows)]
@@ -1599,9 +1725,11 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
     //    reinstall before reboot), keep ONLY the single stereo endpoint matching the active
     //    `WinGlide Mic` PnP instance and hide any extras!
     // 3. Give `CABLE Input` a clear internal name (`WinGlide Audio Bridge`) so users never mistake it for Speakers!
+    // Only VB-Cable's own endpoints: until 16 Dec 2026 this hid any `is_virtual_cable` device with
+    // more than two channels, which took in SteelSeries Sonar and NVIDIA's virtual devices.
     let mut active_stereo_vcables: Vec<String> = Vec::new();
     for ep in &render_eps {
-        if !ep.is_virtual_cable {
+        if !ep.is_vb_cable {
             continue;
         }
         let lower = ep.name.to_ascii_lowercase();
@@ -1647,15 +1775,20 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
         }
     }
 
+    // Hijacked means Windows plays into VB-Cable's pipe. A user who picked another virtual device
+    // (Sonar, VoiceMeeter) as their speaker chose it, and is left on it.
     let any_role_hijacked = render_roles.iter().any(|rid| {
         !rid.is_empty()
             && render_eps
                 .iter()
-                .any(|ep| ep.id.eq_ignore_ascii_case(rid) && ep.is_virtual_cable)
+                .any(|ep| ep.id.eq_ignore_ascii_case(rid) && ep.is_vb_cable)
     });
     if !any_role_hijacked {
         return;
     }
+    // A renamed pipe (`Speakers (Internal - Keep Real Speakers Selected)`) has no cable keyword in
+    // its name, so it is ruled out by `is_vb_cable` as well.
+    let not_a_speaker = |ep: &CaptureEndpointInfo| ep.is_virtual_cable || ep.is_vb_cable;
 
     // Build candidate physical speaker list:
     // 1. Any non-virtual-cable speaker ALREADY assigned to one of the roles (e.g. `eCommunications` = Realtek Speakers!)
@@ -1665,7 +1798,7 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
     for rid in render_roles {
         if let Some(ep) = render_eps
             .iter()
-            .find(|ep| ep.id.eq_ignore_ascii_case(rid) && !ep.is_virtual_cable)
+            .find(|ep| ep.id.eq_ignore_ascii_case(rid) && !not_a_speaker(ep))
             && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&ep.id))
         {
             candidates.push(ep.id.clone());
@@ -1673,7 +1806,7 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
     }
     for ep in &render_eps {
         let lower = ep.name.to_ascii_lowercase();
-        if !ep.is_virtual_cable
+        if !not_a_speaker(ep)
             && !lower.contains("bluetooth")
             && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&ep.id))
         {
@@ -1681,7 +1814,7 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
         }
     }
     for ep in &render_eps {
-        if !ep.is_virtual_cable && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&ep.id)) {
+        if !not_a_speaker(ep) && !candidates.iter().any(|c| c.eq_ignore_ascii_case(&ep.id)) {
             candidates.push(ep.id.clone());
         }
     }
@@ -1700,7 +1833,7 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
                     CoTaskMemFree(Some(pw.0 as *const _));
                     render_eps
                         .iter()
-                        .any(|ep| ep.id.eq_ignore_ascii_case(&cur) && ep.is_virtual_cable)
+                        .any(|ep| ep.id.eq_ignore_ascii_case(&cur) && ep.is_vb_cable)
                 })
                 .unwrap_or(false)
         };
@@ -1774,15 +1907,17 @@ fn endpoint_pnp_id_from_registry(branch: &str, endpoint_id: &str) -> Option<Stri
     }
 }
 
+/// True for VB-Cable's own playback pipe, which the speaker mute guard must never mute. A user's
+/// virtual speaker (Sonar, NVIDIA) is muted like any other while the sound plays on a peer.
 #[cfg(windows)]
-fn endpoint_is_virtual_cable_by_id(endpoint_id: &str) -> bool {
+fn endpoint_is_vb_cable_by_id(endpoint_id: &str) -> bool {
     let eps = read_active_mmdevice_branch_from_registry(
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
         "{0.0.0.00000000}",
         "",
     );
     eps.iter()
-        .any(|ep| ep.id.eq_ignore_ascii_case(endpoint_id) && ep.is_virtual_cable)
+        .any(|ep| ep.id.eq_ignore_ascii_case(endpoint_id) && ep.is_vb_cable)
 }
 
 #[cfg(windows)]
@@ -1841,16 +1976,10 @@ fn ensure_vcable_endpoints_unmuted_full_volume() {
         "",
     );
     let mut target_ids: Vec<String> = Vec::new();
+    // VB-Cable's endpoints only: "vb-audio" in the name also matched VB-Audio's other products
+    // (Hi-Fi Cable), which this must never set to full volume.
     for ep in render_eps.iter().chain(capture_eps.iter()) {
-        let low = ep.name.to_ascii_lowercase();
-        let is_our_vbcable = ep.is_winglide_cable
-            || low.contains("vb-audio")
-            || low.contains("cable input")
-            || low.contains("cable output")
-            || low.contains("winglide internal audio pipe")
-            || low.contains("winglide audio bridge")
-            || low.contains("winglide mic");
-        if is_our_vbcable && !low.contains("voicemeeter") && !low.contains("steam") {
+        if ep.is_vb_cable || ep.is_winglide_cable {
             target_ids.push(ep.id.clone());
         }
     }
@@ -1946,7 +2075,7 @@ pub fn collect_audio_endpoint_diagnostics() -> Vec<String> {
         );
 
         let inspect = |flow: &str, branch: &str, ep: &CaptureEndpointInfo, out: &mut Vec<String>| {
-            if !ep.is_default && !ep.is_virtual_cable && !ep.is_winglide_cable {
+            if !ep.is_default && !ep.is_virtual_cable && !ep.is_vb_cable && !ep.is_winglide_cable {
                 return;
             }
             let wide: Vec<u16> = ep.id.encode_utf16().chain(std::iter::once(0)).collect();
@@ -1977,8 +2106,11 @@ pub fn collect_audio_endpoint_diagnostics() -> Vec<String> {
             if ep.is_default {
                 tags.push("default");
             }
-            if ep.is_winglide_cable || ep.is_virtual_cable {
+            if ep.is_winglide_cable || ep.is_vb_cable {
                 tags.push("vcable");
+            } else if ep.is_virtual_cable {
+                // Another vendor's virtual device (VoiceMeeter, Steam), not WinGlide's.
+                tags.push("virtual");
             }
             let tag_str = tags.join(",");
             out.push(format!(
@@ -2061,20 +2193,198 @@ pub fn unmute_default_physical_speaker() -> Result<String, String> {
     Err("Supported on Windows only".into())
 }
 
-/// Non-elevated live audio repair: unmutes & sets 100% volume on VB-Cable Render/Capture, hides
-/// any `16ch` or duplicate `WinGlide Internal Audio Pipe` endpoints, and restores physical
-/// speakers if VB-Cable hijacked Default Output.
+/// One app's sound session in the Windows volume mixer, on one playback device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AppAudioSession {
+    pub pid: u32,
+    /// The program's file name without `.exe` (`chrome`, `msedgewebview2`), or `System sounds`.
+    pub app: String,
+    pub muted: bool,
+    /// Playing right now, not just open.
+    pub playing: bool,
+}
+
 #[cfg(windows)]
-pub fn repair_vcable_audio_now() -> String {
+fn process_short_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        if !ok {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_string();
+        let lower = file.to_ascii_lowercase();
+        Some(match lower.strip_suffix(".exe") {
+            Some(_) => file[..file.len() - 4].to_string(),
+            None => file,
+        })
+    }
+}
+
+/// Calls `f` for every app sound session on every active playback device, VB-Cable's pipes
+/// excepted (nobody listens to those). This is what the Windows volume mixer shows, and where an
+/// app muted on its own (16 Dec 2026: Chrome, Edge WebView2 and System sounds, left muted by
+/// another app's "mute while dictating") stays silent although the speaker itself is fine.
+#[cfg(windows)]
+fn for_each_app_session(
+    mut f: impl FnMut(&windows::Win32::Media::Audio::ISimpleAudioVolume, &AppAudioSession),
+) {
+    use windows::Win32::Media::Audio::{
+        AudioSessionStateActive, DEVICE_STATE_ACTIVE, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+        eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows_core::Interface;
+
+    let pipes: Vec<String> = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        "",
+    )
+    .into_iter()
+    .filter(|e| e.is_vb_cable)
+    .map(|e| e.id)
+    .collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return;
+        };
+        let Ok(devices) = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return;
+        };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(dev) = devices.Item(i) else { continue };
+            let id = dev
+                .GetId()
+                .ok()
+                .map(|pw| {
+                    let s = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                    s
+                })
+                .unwrap_or_default();
+            if pipes.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
+                continue;
+            }
+            let Ok(manager) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                continue;
+            };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for s in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(control) = sessions.GetSession(s) else { continue };
+                let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
+                // S_OK means system sounds, S_FALSE any other session.
+                let system = control2.IsSystemSoundsSession().0 == 0;
+                let pid = control2.GetProcessId().unwrap_or(0);
+                let app = if system {
+                    "System sounds".to_string()
+                } else {
+                    process_short_name(pid).unwrap_or_else(|| format!("process {pid}"))
+                };
+                let session = AppAudioSession {
+                    pid,
+                    app,
+                    muted: volume.GetMute().is_ok_and(|m| m.as_bool()),
+                    playing: control
+                        .GetState()
+                        .is_ok_and(|st| st == AudioSessionStateActive),
+                };
+                f(&volume, &session);
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn push_unique(list: &mut Vec<String>, name: &str) {
+    if !list.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        list.push(name.to_string());
+    }
+}
+
+/// Unmutes every app muted in the Windows volume mixer, then reads it again. Returns the apps
+/// it unmuted and the ones still muted.
+#[cfg(windows)]
+fn unmute_app_sessions() -> (Vec<String>, Vec<String>) {
+    let mut tried: Vec<String> = Vec::new();
+    for_each_app_session(|volume, s| {
+        if s.muted
+            && unsafe { volume.SetMute(false, &windows_core::GUID::zeroed()) }.is_ok()
+        {
+            push_unique(&mut tried, &s.app);
+        }
+    });
+    let mut still: Vec<String> = Vec::new();
+    for_each_app_session(|_, s| {
+        if s.muted {
+            push_unique(&mut still, &s.app);
+        }
+    });
+    let unmuted = tried
+        .into_iter()
+        .filter(|a| !still.iter().any(|s| s.eq_ignore_ascii_case(a)))
+        .collect();
+    (unmuted, still)
+}
+
+/// Apps other than WinGlide playing sound right now (system sounds aside). Windows audio is
+/// restarted only when this is empty: a restart cuts every app's sound and drops the temporary
+/// mutes other apps hold, which they then never restore.
+#[cfg(windows)]
+pub fn apps_playing_now() -> Vec<String> {
+    let own_pid = std::process::id();
+    let mut playing: Vec<String> = Vec::new();
+    for_each_app_session(|_, s| {
+        if s.playing
+            && s.pid != own_pid
+            && s.app != "System sounds"
+            && !s.app.eq_ignore_ascii_case("winglide")
+        {
+            push_unique(&mut playing, &s.app);
+        }
+    });
+    playing
+}
+
+#[cfg(not(windows))]
+pub fn apps_playing_now() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn current_render_roles() -> [String; 3] {
     use windows::Win32::Media::Audio::{
         IMMDeviceEnumerator, MMDeviceEnumerator, eCommunications, eConsole, eMultimedia, eRender,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     };
-
-    ensure_vcable_endpoints_unmuted_full_volume();
-    let mut render_roles = [String::new(), String::new(), String::new()];
+    let mut roles = [String::new(), String::new(), String::new()];
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         if let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(
@@ -2086,19 +2396,81 @@ pub fn repair_vcable_audio_now() -> String {
                 if let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, role)
                     && let Ok(pw) = dev.GetId()
                 {
-                    render_roles[i] = pw.to_string().unwrap_or_default();
+                    roles[i] = pw.to_string().unwrap_or_default();
                     CoTaskMemFree(Some(pw.0 as *const _));
                 }
             }
         }
     }
-    restore_physical_speaker_if_vcable_hijacked(&render_roles);
-    let diag = collect_audio_endpoint_diagnostics();
-    let vc_render = diag.iter().filter(|l| l.starts_with("RENDER ") && l.contains("vcable")).count();
-    let vc_cap = diag.iter().filter(|l| l.starts_with("CAPTURE ") && l.contains("vcable")).count();
-    format!(
-        "Repaired VB-Cable audio (unmuted 100%, hid duplicate/16ch pipes: {vc_render} active render pipe, {vc_cap} active virtual mic)"
-    )
+    roles
+}
+
+#[cfg(windows)]
+fn render_endpoint_muted(endpoint_id: &str) -> Option<bool> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows_core::PCWSTR;
+    if endpoint_id.is_empty() {
+        return None;
+    }
+    let wide: Vec<u16> = endpoint_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)
+            .and_then(|en| en.GetDevice(PCWSTR(wide.as_ptr())))
+            .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+            .and_then(|vol| vol.GetMute())
+            .ok()
+            .map(|m| m.as_bool())
+    }
+}
+
+/// Audio Repair, non-elevated. Puts VB-Cable's pipes right (unmuted, 100%, no 16ch or duplicate
+/// pipe shown), moves Windows off the pipe if it plays into it, and unmutes apps muted in the
+/// volume mixer. Then it reads Windows again and says what is still wrong: until 16 Dec 2026 it
+/// said "Repaired" whatever it found, while Chrome and System sounds stayed muted.
+#[cfg(windows)]
+pub fn repair_vcable_audio_now() -> String {
+    use crate::audio_check::{RepairFindings, repair_summary};
+
+    ensure_vcable_endpoints_unmuted_full_volume();
+    restore_physical_speaker_if_vcable_hijacked(&current_render_roles());
+    let (apps_unmuted, apps_still_muted) = unmute_app_sessions();
+
+    let roles = current_render_roles();
+    let render_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        &roles[0],
+    );
+    let capture_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+        "{0.0.1.00000000}",
+        "",
+    );
+    let default_ep = render_eps.iter().find(|e| e.is_default);
+    let output = default_ep
+        .map(|e| e.name.clone())
+        .or_else(|| (!roles[0].is_empty()).then(|| "an unnamed playback device".to_string()));
+    let output_muted = render_endpoint_muted(&roles[0]).unwrap_or(false);
+    let output_muted_for_streaming = output_muted
+        && read_speaker_marker().is_some_and(|m| m.eq_ignore_ascii_case(&roles[0]));
+    repair_summary(&RepairFindings {
+        output,
+        output_muted,
+        output_muted_for_streaming,
+        output_is_vb_cable: default_ep.is_some_and(|e| e.is_vb_cable),
+        apps_unmuted,
+        apps_still_muted,
+        vb_pipes: render_eps.iter().filter(|e| e.is_vb_cable).count(),
+        vb_mics: capture_eps
+            .iter()
+            .filter(|e| e.is_vb_cable || e.is_winglide_cable)
+            .count(),
+    })
 }
 
 #[cfg(not(windows))]
@@ -2138,13 +2510,10 @@ pub fn run_vcable_loopback_selftest() -> String {
     };
     let cap_pnp = endpoint_pnp_id_from_registry("Capture", &cap_ep.id);
 
-    let vc_renders: Vec<&CaptureEndpointInfo> = render_eps
-        .iter()
-        .filter(|e| {
-            let l = e.name.to_ascii_lowercase();
-            e.is_virtual_cable && !l.contains("voicemeeter") && !l.contains("steam")
-        })
-        .collect();
+    // VB-Cable's pipes only: with `is_virtual_cable`, the fallback below could pick SteelSeries
+    // Sonar or NVIDIA's virtual device as "the pipe", whose tone can never reach the WinGlide mic.
+    let vc_renders: Vec<&CaptureEndpointInfo> =
+        render_eps.iter().filter(|e| e.is_vb_cable).collect();
     if vc_renders.is_empty() {
         return format!(
             "FAIL: No active VB-Audio Render pipe found for '{}'",
@@ -2491,12 +2860,15 @@ fn read_active_mmdevice_branch_from_registry(
                         let is_virtual_cable = is_virtual_cable_name(&full_name);
                         let is_winglide_cable =
                             crate::mic_default::is_winglide_cable_capture(&desc, &iface);
+                        let is_vb_cable =
+                            crate::audio_check::is_vb_cable_endpoint(&desc, &iface);
                         out.push(CaptureEndpointInfo {
                             id: full_id,
                             name: full_name,
                             is_default,
                             is_virtual_cable,
                             is_winglide_cable,
+                            is_vb_cable,
                         });
                     }
                 }
@@ -2810,10 +3182,26 @@ pub fn open_sound_control_panel_recording() {}
 ///   (`VBCABLE_Driver_Pack45.zip` -> `VBCABLE_Setup_x64.exe -i -h`) if no virtual cable is present,
 /// - Updates `PKEY_Device_DeviceDesc` in `HKLM\...\MMDevices\Audio\Capture` so Control Panel, Settings,
 ///   Zoom, Teams, Discord & Voicebar show `"WinGlide Mic (<PeerComputerName>)"`,
-/// - Restarts `Audiosrv` and opens `mmsys.cpl` directly on the Recording tab!
+/// - Restarts `Audiosrv` only when no app is playing (`audio_check::may_restart_audio`),
+/// - Refuses to install while a removal of VB-Cable waits for a Windows restart.
 #[cfg(windows)]
 pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
+    let has_vb_mic = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+        "{0.0.1.00000000}",
+        "",
+    )
+    .iter()
+    .any(|e| e.is_vb_cable || e.is_winglide_cable);
+    if !has_vb_mic && crate::audio_check::vb_cable_removal_pending(vb_cable_service_start()) {
+        return Err(
+            "VB-Cable's removal is waiting for a Windows restart. Restart Windows, then install the virtual mic again."
+                .into(),
+        );
+    }
+    let playing = apps_playing_now();
+    let may_restart = crate::audio_check::may_restart_audio(&playing);
     let clean_peer: String = remote_computer_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_'))
@@ -2831,6 +3219,8 @@ pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<S
     let template = r#"$ErrorActionPreference = 'Stop'
 $logFile = '__LOG_FILE__'
 $targetLabel = '__TARGET_LABEL__'
+$mayRestartAudio = $__MAY_RESTART_AUDIO__
+$playingNow = '__PLAYING_NOW__'
 New-Item -ItemType Directory -Force -Path (Split-Path $logFile) | Out-Null
 function Write-Step([string]$msg) {
     "[$(Get-Date -Format o)] $msg" | Out-File -FilePath $logFile -Append -Encoding utf8
@@ -2918,11 +3308,18 @@ public static class WinGlidePriv {
             $s = (Get-ItemProperty -Path $_.PSPath -Name DeviceState -ErrorAction SilentlyContinue).DeviceState
             $n1 = (Get-ItemProperty -Path $p -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
             $n2 = (Get-ItemProperty -Path $p -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -ErrorAction SilentlyContinue).'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
-            ($s -eq 1) -and (($n1 -match 'VB-Audio|Virtual Cable|VoiceMeeter|Shared Laptop Microphone') -or ($n2 -match 'CABLE Output|WinGlide'))
+            # VB-Audio Virtual Cable only: 'VB-Audio|VoiceMeeter' renamed VoiceMeeter's or Hi-Fi Cable's mic.
+            ($s -eq 1) -and (($n1 -match '^\s*VB-Audio Virtual Cable\s*$|^\s*Shared Laptop Microphone\s*$') -or ($n2 -match '^\s*(CABLE Output|WinGlide Mic|WinGlide Shared Mic)'))
         } | Select-Object -First 1
     }
 
     $found = Find-VirtualMic
+    $vbStart = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\VBAudioVACMME' -Name Start -ErrorAction SilentlyContinue).Start
+    if ((-not $found) -and ($vbStart -eq 4)) {
+        # A removal of VB-Cable waits for a Windows restart; installing on top of it left the
+        # driver half-installed (16 Dec 2026).
+        throw "VB-Cable's removal is waiting for a Windows restart. Restart Windows, then install the virtual mic again."
+    }
     if (-not $found) {
         $tmpDir = Join-Path $env:TEMP 'winglide-vbcable'
         Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
@@ -2966,8 +3363,10 @@ public static class WinGlidePriv {
             $rn1 = (Get-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
             $rn2 = (Get-ItemProperty -Path $rp -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -ErrorAction SilentlyContinue).'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
             $rPnp = (Get-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},2' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},2'
-            if (($rn1 -match 'VB-Audio|Virtual Cable|Internal') -or ($rn2 -match 'CABLE In|WinGlide Internal')) {
-                $isDuplicateOr16ch = ($rn2 -match '16ch') -or ($vmPnp -and $rPnp -and ($rPnp -ne $vmPnp)) -or $keptPrimaryPipe
+            # VB-Cable's pipe only. 'VB-Audio|Virtual Cable|Internal' also took in VoiceMeeter and any
+            # device whose name says Internal (a laptop's own speakers), which this renames or disables.
+            if (($rn1 -match '^\s*VB-Audio Virtual Cable\s*$|Keep Real Speakers Selected') -or ($rn2 -match '^\s*(CABLE In|WinGlide Internal Audio Pipe|WinGlide Audio Bridge)')) {
+                $isDuplicateOr16ch = ($rn2 -match '16 ?ch') -or ($vmPnp -and $rPnp -and ($rPnp -ne $vmPnp)) -or $keptPrimaryPipe
                 if ($isDuplicateOr16ch) {
                     $renBase = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($_.PSChildName)"
                     Grant-RegKeyAccess $renBase
@@ -2986,12 +3385,18 @@ public static class WinGlidePriv {
     }
 
     Apply-FriendlyNames
-    Write-Step "Refreshing Windows Audio Service..."
-    Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 900
-    # Re-apply AFTER Audiosrv restart so AudioEndpointBuilder never overwrites our friendly names!
-    Apply-FriendlyNames
-    Write-Step "SUCCESS: Provisioning completed cleanly with zero errors!"
+    if ($mayRestartAudio) {
+        Write-Step "Refreshing Windows Audio Service (no app was playing)..."
+        Restart-Service -Name Audiosrv -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 900
+        # Re-apply AFTER Audiosrv restart so AudioEndpointBuilder never overwrites our friendly names!
+        Apply-FriendlyNames
+    } else {
+        # Restarting cuts every app's sound and drops the temporary mutes other apps hold
+        # (16 Dec 2026). WinGlide renames the endpoints live at its next audio scan instead.
+        Write-Step "Left Windows audio running: $playingNow playing. Names apply at WinGlide's next audio scan; disabled pipes after a Windows restart."
+    }
+    Write-Step "SUCCESS: Provisioning completed"
 } catch {
     Write-Step "ERROR: $($_.Exception.Message)"
     Write-Step "STACK: $($_.ScriptStackTrace)"
@@ -3000,7 +3405,9 @@ public static class WinGlidePriv {
 
     let ps_script = template
         .replace("__LOG_FILE__", &log_str)
-        .replace("__TARGET_LABEL__", &label_esc);
+        .replace("__TARGET_LABEL__", &label_esc)
+        .replace("__MAY_RESTART_AUDIO__", if may_restart { "true" } else { "false" })
+        .replace("__PLAYING_NOW__", &playing.join(", ").replace('\'', "''"));
 
     let script_path = std::env::temp_dir().join("winglide-provision-mic.ps1");
     std::fs::write(&script_path, ps_script)
@@ -3017,6 +3424,36 @@ public static class WinGlidePriv {
         .map_err(|e| format!("Failed to launch Control Panel mic setup: {e}"))?;
 
     Ok(label)
+}
+
+/// `Start` of the VB-Cable driver's service, `None` when it is not installed.
+#[cfg(windows)]
+pub fn vb_cable_service_start() -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let sub: Vec<u16> = r"SYSTEM\CurrentControlSet\Services\VBAudioVACMME"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = "Start".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut value: u32 = 0;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sub.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut value as *mut u32 as *mut std::ffi::c_void,
+            &mut cb,
+        )
+    };
+    (rc == 0).then_some(value)
+}
+
+#[cfg(not(windows))]
+pub fn vb_cable_service_start() -> Option<u32> {
+    None
 }
 
 #[cfg(not(windows))]
@@ -3064,6 +3501,20 @@ mod tests {
             "these calls make audiodg.exe leak handles:\n{}",
             hits.join("\n")
         );
+    }
+
+    #[test]
+    fn a_users_virtual_speaker_is_not_a_virtual_cable() {
+        // Seen on AMRITPAL-PREDAT, 16 Dec 2026: these are speakers people listen through.
+        assert!(!is_virtual_cable_name(
+            "SteelSeries Sonar - Gaming (SteelSeries Sonar Virtual Audio Device)"
+        ));
+        assert!(!is_virtual_cable_name(
+            "Speakers (NVIDIA Virtual Audio Device (Wave Extensible) (WDM))"
+        ));
+        // Muzychenko's Virtual Audio Cable still is one.
+        assert!(is_virtual_cable_name("Line 1 (Virtual Audio Cable)"));
+        assert!(is_virtual_cable_name("CABLE Output (VB-Audio Virtual Cable)"));
     }
 
     #[test]

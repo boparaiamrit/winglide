@@ -591,6 +591,46 @@ pub fn unix_now() -> u64 {
         .unwrap_or(1)
 }
 
+/// The two stamps for one log line, `(window, disk)`. The window shows this PC's local time
+/// (`[11:41:52]`); `winglide.log` gets the local date, time and UTC offset
+/// (`[2026-12-16 11:41:52 +05:30]`). Until 16 Dec 2026 both were UTC with no date, so a line
+/// read the next day, or by someone in India, pointed at the wrong hour.
+pub fn log_stamps() -> (String, String) {
+    use crate::log_stamp;
+    let utc = unix_now();
+    let local = local_civil().unwrap_or_else(|| log_stamp::utc_civil(utc));
+    let offset = log_stamp::offset_minutes(&local, utc);
+    (
+        format!("[{}]", log_stamp::ui_stamp(&local)),
+        format!("[{}]", log_stamp::disk_stamp(&local, offset)),
+    )
+}
+
+#[cfg(windows)]
+fn local_civil() -> Option<crate::log_stamp::Civil> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: GetLocalTime only writes the SYSTEMTIME it is handed.
+    let st: SYSTEMTIME = unsafe {
+        let mut st = std::mem::zeroed::<SYSTEMTIME>();
+        GetLocalTime(&mut st);
+        st
+    };
+    (st.wYear >= 1970 && (1..=12).contains(&st.wMonth)).then(|| crate::log_stamp::Civil {
+        year: st.wYear as i64,
+        month: st.wMonth as u32,
+        day: st.wDay as u32,
+        hour: st.wHour as u32,
+        minute: st.wMinute as u32,
+        second: st.wSecond as u32,
+    })
+}
+
+#[cfg(not(windows))]
+fn local_civil() -> Option<crate::log_stamp::Civil> {
+    None
+}
+
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }

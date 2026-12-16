@@ -244,26 +244,17 @@ pub fn service_command_line(exe: &std::path::Path) -> Result<String, String> {
 /// `input-helper.log`, so its own refusals stay readable by the user.
 static LOG_SINK: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 
-/// Append a `[hh:mm:ss]` (UTC) line to this user's `winglide.log`.
+/// Append a `[yyyy-mm-dd hh:mm:ss +hh:mm]` (local) line to this user's `winglide.log`.
 pub fn app_log(msg: impl AsRef<str>) {
     if let Some(sink) = LOG_SINK.get() {
         sink(msg.as_ref());
         return;
     }
+    let (_, disk) = crate::config::log_stamps();
     crate::config::append_disk_log_in(
         &crate::config::data_dir(),
-        &format!("{} {}", clock_stamp(), msg.as_ref()),
+        &format!("{disk} {}", msg.as_ref()),
     );
-}
-
-fn clock_stamp() -> String {
-    let secs = crate::config::unix_now() % 86400;
-    format!(
-        "[{:02}:{:02}:{:02}]",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60
-    )
 }
 
 // =========================================================================
@@ -652,7 +643,7 @@ mod native {
             .append(true)
             .open(&path)
         {
-            let _ = writeln!(f, "{} {}", clock_stamp(), msg.as_ref());
+            let _ = writeln!(f, "{} {}", crate::config::log_stamps().1, msg.as_ref());
         }
     }
 

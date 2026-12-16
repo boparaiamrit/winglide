@@ -754,11 +754,8 @@ pub fn run_elevated_uninstall(
 
     let mut log_lines: Vec<String> = Vec::new();
     let mut push_log = |msg: &str| {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        log_lines.push(format!("[{ts}] {msg}"));
+        let (_, stamp) = crate::config::log_stamps();
+        log_lines.push(format!("{stamp} {msg}"));
     };
 
     push_log(&format!(
@@ -903,12 +900,28 @@ pub fn run_elevated_uninstall(
         // 2e. Purge stale VB-Audio / WinGlide ghost endpoints in `MMDevices\Audio\{Capture|Render}`
         // once 0 VB-Audio driver packages remain (clears lingering "WinGlide Mic" immediately
         // without requiring a Windows restart).
+        //
+        // Both the purge (which stops Windows audio) and the restart below run only when no app
+        // is playing: stopping audio cuts every app's sound and drops the temporary mutes other
+        // apps hold, which they then never restore (16 Dec 2026). Otherwise a Windows restart
+        // finishes the job.
+        let playing_now = crate::audio_bridge::apps_playing_now();
+        let may_restart = crate::audio_check::may_restart_audio(&playing_now);
+        let mut audio_restart_skipped = false;
         let remaining_infs = query_pnputil(&["/enum-drivers"])
             .map(|s| parse_vbaudio_oem_infs(&s))
             .unwrap_or_default();
         if remaining_infs.is_empty() {
             let stale_keys = find_vbaudio_mmdevice_subkeys(false);
-            if !stale_keys.is_empty() {
+            if !stale_keys.is_empty() && !may_restart {
+                push_log(&format!(
+                    "Left {} stale WinGlide/VB-Audio MMDevices endpoint key(s): purging them stops Windows audio while {} {} playing.",
+                    stale_keys.len(),
+                    playing_now.join(", "),
+                    if playing_now.len() == 1 { "is" } else { "are" }
+                ));
+                audio_restart_skipped = true;
+            } else if !stale_keys.is_empty() {
                 push_log(&format!(
                     "Purging {} stale WinGlide/VB-Audio MMDevices endpoint key(s)...",
                     stale_keys.len()
@@ -943,7 +956,9 @@ pub fn run_elevated_uninstall(
         }
 
         if vbaudio_driver_touched || vbaudio_ghosts_removed > 0 {
-            if vbaudio_ghosts_removed == 0 {
+            if vbaudio_ghosts_removed == 0 && !may_restart {
+                audio_restart_skipped = true;
+            } else if vbaudio_ghosts_removed == 0 {
                 // `purge_mmdevice_subkeys` already restarted AudioEndpointBuilder + Audiosrv;
                 // if only the driver was removed, restart Audiosrv now.
                 push_log("Restarting Windows Audio service (Audiosrv)...");
@@ -995,8 +1010,16 @@ pub fn run_elevated_uninstall(
                     .removed
                     .push("Virtual Microphone (stale WinGlide Mic entry)".into());
             }
-        } else {
+        } else if !audio_restart_skipped {
             report.already_absent.push("Virtual Microphone".into());
+        }
+        // Outside the branch above: a purge left for a restart touched nothing, yet the stale
+        // entries are still there and must be reported.
+        if audio_restart_skipped {
+            let note = crate::audio_check::audio_restart_skipped_note(&playing_now);
+            push_log(&note);
+            report.warnings.push(note);
+            report.reboot_recommended = true;
         }
     }
 

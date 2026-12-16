@@ -6,7 +6,53 @@
 //! was never muted (seen on AMRITPAL-PREDAT, 12 Dec 2026). This plan is re-checked a few times a
 //! second, and only a speaker WinGlide muted itself is ever unmuted.
 //!
+//! Which speaker WinGlide muted is also written to a marker file (`MARKER_FILE` in the data
+//! folder) before it mutes, and removed after it unmutes. Until 16 Dec 2026 it lived only in
+//! memory: a crash, a kill, an update replacing the exe or a Windows shutdown in the middle of a
+//! share left the speaker muted, and because `plan` leaves an already-muted speaker alone, the next
+//! run treated that mute as the user's and never undid it. On start, `recover` decides what the
+//! marker means.
+//!
 //! Std only, so its tests run without the Windows build: `rustc --test src/speaker_mute.rs`.
+
+/// File in WinGlide's data folder naming the speaker WinGlide muted.
+pub const MARKER_FILE: &str = "speaker-muted-by-winglide.txt";
+
+/// The marker file's contents for a speaker endpoint id.
+pub fn marker_text(endpoint_id: &str) -> String {
+    format!("{}\n", endpoint_id.trim())
+}
+
+/// The playback endpoint id a marker file names, if it names one.
+pub fn parse_marker(text: &str) -> Option<String> {
+    let id = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // Playback endpoint ids start `{0.0.0.`; recording ones `{0.0.1.`.
+    (id.starts_with("{0.0.0.") && id.ends_with('}')).then(|| id.to_string())
+}
+
+/// What to do on start about a speaker WinGlide may have left muted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// No marker: nothing of ours.
+    Nothing,
+    /// Our speaker is still muted: unmute it, then delete the marker.
+    Unmute(String),
+    /// Our speaker is no longer muted: just delete the marker.
+    ForgetMarker,
+    /// Our speaker is not plugged in: keep the marker until it comes back.
+    KeepMarker,
+}
+
+/// `marker` is the speaker the marker names, `muted_now` whether that speaker is muted now
+/// (`None` when Windows cannot find it).
+pub fn recover(marker: Option<&str>, muted_now: Option<bool>) -> Recovery {
+    match (marker, muted_now) {
+        (None, _) => Recovery::Nothing,
+        (Some(id), Some(true)) => Recovery::Unmute(id.to_string()),
+        (Some(_), Some(false)) => Recovery::ForgetMarker,
+        (Some(_), None) => Recovery::KeepMarker,
+    }
+}
 
 /// Endpoint ids to unmute, then mute, in that order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -100,6 +146,44 @@ mod tests {
     fn stopping_the_share_restores_only_what_we_muted() {
         assert_eq!(plan(Some("spk"), Some(("spk", true)), false), p(Some("spk"), None));
         assert!(plan(None, Some(("spk", true)), false).is_empty());
+    }
+
+    const REALTEK: &str = "{0.0.0.00000000}.{58d00480-33e9-4e23-891e-39f0570e839f}";
+
+    #[test]
+    fn the_marker_round_trips_a_speaker_id() {
+        assert_eq!(parse_marker(&marker_text(REALTEK)).as_deref(), Some(REALTEK));
+        assert_eq!(parse_marker(&format!("  {REALTEK}\r\n")).as_deref(), Some(REALTEK));
+    }
+
+    #[test]
+    fn a_marker_that_names_no_speaker_is_ignored() {
+        assert_eq!(parse_marker(""), None);
+        assert_eq!(parse_marker("   \n"), None);
+        assert_eq!(parse_marker("hello"), None);
+        // A recording endpoint is never one WinGlide muted.
+        assert_eq!(parse_marker("{0.0.1.00000000}.{9adae409-54e2-4390-b54d-e6a5529114b7}"), None);
+    }
+
+    #[test]
+    fn after_a_crash_our_still_muted_speaker_is_unmuted() {
+        assert_eq!(recover(Some(REALTEK), Some(true)), Recovery::Unmute(REALTEK.into()));
+    }
+
+    #[test]
+    fn a_speaker_already_unmuted_only_loses_the_marker() {
+        assert_eq!(recover(Some(REALTEK), Some(false)), Recovery::ForgetMarker);
+    }
+
+    #[test]
+    fn an_unplugged_speaker_keeps_the_marker_until_it_returns() {
+        assert_eq!(recover(Some(REALTEK), None), Recovery::KeepMarker);
+    }
+
+    #[test]
+    fn no_marker_means_no_speaker_of_ours() {
+        assert_eq!(recover(None, Some(true)), Recovery::Nothing);
+        assert_eq!(recover(None, None), Recovery::Nothing);
     }
 
     #[test]

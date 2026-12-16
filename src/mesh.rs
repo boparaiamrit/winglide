@@ -469,11 +469,10 @@ struct SharedCore {
 impl SharedCore {
     fn log(&mut self, msg: impl Into<String>) {
         let s = msg.into();
-        let secs = config::unix_now() % 86400;
-        let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-        let line = format!("[{hh:02}:{mm:02}:{ss:02}] {s}");
+        let (ui, disk) = config::log_stamps();
+        let line = format!("{ui} {s}");
         if let Some(dir) = self.settings_path.parent() {
-            config::append_disk_log_in(dir, &line);
+            config::append_disk_log_in(dir, &format!("{disk} {s}"));
         }
         self.logs.push_back(line);
         while self.logs.len() > 160 {
@@ -2097,6 +2096,15 @@ fn run_coordinator_loop(
     let mut mic_stop_grace = StopGrace::default();
     let mut mic_tx_retry_at = Instant::now();
     let mut mic_tx_error = String::new();
+
+    // A speaker muted for a share and never unmuted (crash, kill, update, Windows shutting down
+    // mid-share): undone here, before any share can start and mute again.
+    let mesh_dir = shared.lock().unwrap().settings_path.parent().map(|p| p.to_path_buf());
+    if let Some(dir) = mesh_dir
+        && let Some(msg) = audio_bridge::recover_speaker_left_muted(&dir)
+    {
+        shared.lock().unwrap().log(msg);
+    }
 
     // 48 kHz Stereo Shared Speaker state (WASAPI Process Loopback -> Attached Physical Speaker)
     let mut speaker_tx: Option<SpeakerLoopbackStream> = None;

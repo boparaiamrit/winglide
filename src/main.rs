@@ -5,6 +5,7 @@
 
 mod app_views;
 mod audio_bridge;
+mod audio_check;
 mod cam_bridge;
 mod cam_pacing;
 mod canvas;
@@ -16,6 +17,7 @@ mod edge;
 mod file_beam;
 mod helpers_cleanup;
 mod key_router;
+mod log_stamp;
 mod mesh;
 mod mic_default;
 mod overlay;
