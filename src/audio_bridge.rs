@@ -347,6 +347,37 @@ pub struct MicPlayoutStream {
     health: StreamHealth,
 }
 
+/// Picks the best Virtual Microphone Cable render candidate index given `(name, channels)` pairs.
+/// Strictly prefers primary stereo (`<= 2ch`) endpoints (`CABLE Input` / `WinGlide Internal Audio
+/// Pipe`) over `CABLE In 16ch` (`> 2ch`), even if both share the same display name.
+fn select_vcable_candidate_index(candidates: &[(String, u16)]) -> Option<usize> {
+    let is_primary = |n: &str| {
+        let l = n.to_ascii_lowercase();
+        (l.contains("cable input")
+            || l.contains("winglide audio bridge")
+            || l.contains("winglide internal audio pipe"))
+            && !l.contains("16ch")
+    };
+    candidates
+        .iter()
+        .position(|(n, ch)| is_primary(n) && *ch > 0 && *ch <= 2)
+        .or_else(|| {
+            candidates.iter().position(|(n, ch)| {
+                is_virtual_cable_name(n)
+                    && !n.to_ascii_lowercase().contains("16ch")
+                    && *ch > 0
+                    && *ch <= 2
+            })
+        })
+        .or_else(|| candidates.iter().position(|(n, _)| is_primary(n)))
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|(n, _)| is_virtual_cable_name(n) && !n.to_ascii_lowercase().contains("16ch"))
+        })
+        .or_else(|| candidates.iter().position(|(n, _)| is_virtual_cable_name(n)))
+}
+
 impl MicPlayoutStream {
     /// `target_mode`:
     /// - `"auto"` (default): STRICTLY routes into a Virtual Microphone Cable (`CABLE Input`, `VoiceMeeter`, …).
@@ -360,36 +391,21 @@ impl MicPlayoutStream {
                 let all_out: Vec<Device> = output_devices_cheap(&host)
                     .map(|it| it.collect())
                     .unwrap_or_default();
-                // Prefer the primary `CABLE Input` / `WinGlide Audio Bridge` stereo pipe over `CABLE In 16ch`
-                // so audio always feeds 1:1 into `WinGlide Mic (<Peer>)`!
-                all_out
+                // Inspect each device's cheap mix-format channel count so a 16-channel `CABLE In 16ch`
+                // endpoint is NEVER picked ahead of the 2-channel `CABLE Input` wired to `WinGlide Mic`,
+                // even when both endpoints were renamed to `WinGlide Internal Audio Pipe`.
+                let meta: Vec<(String, u16)> = all_out
                     .iter()
-                    .find(|d| {
-                        d.name().ok().is_some_and(|n| {
-                            let l = n.to_ascii_lowercase();
-                            (l.contains("cable input")
-                                || l.contains("winglide audio bridge")
-                                || l.contains("winglide internal audio pipe"))
-                                && !l.contains("16ch")
-                        })
+                    .map(|d| {
+                        let name = d.name().unwrap_or_default();
+                        let ch = d
+                            .default_output_config()
+                            .map(|c| c.channels())
+                            .unwrap_or(0);
+                        (name, ch)
                     })
-                    .cloned()
-                    .or_else(|| {
-                        all_out
-                            .iter()
-                            .find(|d| {
-                                d.name().ok().is_some_and(|n| {
-                                    is_virtual_cable_name(&n)
-                                        && !n.to_ascii_lowercase().contains("16ch")
-                                })
-                            })
-                            .cloned()
-                    })
-                    .or_else(|| {
-                        all_out
-                            .into_iter()
-                            .find(|d| d.name().ok().is_some_and(|n| is_virtual_cable_name(&n)))
-                    })
+                    .collect();
+                select_vcable_candidate_index(&meta).and_then(|idx| all_out.into_iter().nth(idx))
             }
             exact => output_devices_cheap(&host).ok().and_then(|mut it| {
                 it.find(|d| d.name().ok().as_deref() == Some(exact))
@@ -403,6 +419,11 @@ impl MicPlayoutStream {
             .name()
             .unwrap_or_else(|_| "Default Audio Output".into());
         let is_virtual_cable = is_virtual_cable_name(&sink_name);
+        if is_virtual_cable {
+            // Ensure VB-Cable's render & capture endpoints are never left muted or at 0% volume
+            // (which would otherwise make `WinGlide Mic` completely silent while RX shows active!).
+            ensure_vcable_endpoints_unmuted_full_volume();
+        }
 
         let supported = device
             .default_output_config()
@@ -588,9 +609,14 @@ impl LocalSpeakerMuteGuard {
                     let pwstr = dev.GetId().ok()?;
                     let id = pwstr.to_string().unwrap_or_default();
                     CoTaskMemFree(Some(pwstr.0 as *const _));
+                    // Never mute a Virtual Cable (`CABLE Input` / `WinGlide Internal Audio Pipe`)
+                    // if Windows briefly switches default output to it during VB-Cable setup!
+                    if id.is_empty() || endpoint_is_virtual_cable_by_id(&id) {
+                        return None;
+                    }
                     let vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
                     let muted = vol.GetMute().ok()?.as_bool();
-                    (!id.is_empty()).then_some((id, vol, muted))
+                    Some((id, vol, muted))
                 });
 
             let plan = crate::speaker_mute::plan(
@@ -1527,18 +1553,57 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
         &render_roles[0],
     );
     // Clean up VB-Cable playback clutter in `System > Sound > Output`:
-    // 1. Hide `CABLE In 16ch` completely (`SetEndpointVisibility(0)`).
-    // 2. Give `CABLE Input` a clear internal name (`WinGlide Audio Bridge`) so users never mistake it for Speakers!
+    // 1. Hide `CABLE In 16ch` completely (`SetEndpointVisibility(0)`) — detected both by name AND
+    //    by mix-format channel count (`> 2ch`) so even a renamed 16ch pipe is disabled.
+    // 2. If duplicate active `WinGlide Internal Audio Pipe` endpoints exist (e.g. leftover from a
+    //    reinstall before reboot), keep ONLY the single stereo endpoint matching the active
+    //    `WinGlide Mic` PnP instance and hide any extras!
+    // 3. Give `CABLE Input` a clear internal name (`WinGlide Audio Bridge`) so users never mistake it for Speakers!
+    let mut active_stereo_vcables: Vec<String> = Vec::new();
     for ep in &render_eps {
+        if !ep.is_virtual_cable {
+            continue;
+        }
         let lower = ep.name.to_ascii_lowercase();
-        if ep.is_virtual_cable && lower.contains("16ch") {
+        let is_16ch = lower.contains("16ch")
+            || endpoint_mix_channels(&ep.id).is_some_and(|ch| ch > 2);
+        if is_16ch {
             let _ = try_set_endpoint_visibility(&ep.id, false);
-        } else if ep.is_virtual_cable && lower.starts_with("cable input") {
-            let _ = try_rename_endpoint_via_policy_config(
-                &ep.id,
-                "WinGlide Audio Bridge",
-                Some("Internal — Keep Real Speakers Selected"),
-            );
+        } else {
+            if lower.starts_with("cable input") {
+                let _ = try_rename_endpoint_via_policy_config(
+                    &ep.id,
+                    "WinGlide Audio Bridge",
+                    Some("Internal — Keep Real Speakers Selected"),
+                );
+            }
+            active_stereo_vcables.push(ep.id.clone());
+        }
+    }
+    if active_stereo_vcables.len() > 1 {
+        let cap_eps = read_active_mmdevice_branch_from_registry(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+            "{0.0.1.00000000}",
+            "",
+        );
+        let live_cap_pnp = cap_eps
+            .iter()
+            .find(|c| c.is_winglide_cable)
+            .and_then(|c| endpoint_pnp_id_from_registry("Capture", &c.id));
+        let keep_id = live_cap_pnp
+            .as_deref()
+            .and_then(|pnp| {
+                active_stereo_vcables.iter().find(|rid| {
+                    endpoint_pnp_id_from_registry("Render", rid)
+                        .is_some_and(|rp| rp.eq_ignore_ascii_case(pnp))
+                })
+            })
+            .cloned()
+            .unwrap_or_else(|| active_stereo_vcables[0].clone());
+        for rid in &active_stereo_vcables {
+            if !rid.eq_ignore_ascii_case(&keep_id) {
+                let _ = try_set_endpoint_visibility(rid, false);
+            }
         }
     }
 
@@ -1604,6 +1669,185 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
         }
     }
 }
+
+#[cfg(windows)]
+fn extract_endpoint_guid(endpoint_id: &str) -> Option<&str> {
+    let guid = endpoint_id.rsplit('.').next()?;
+    (guid.starts_with('{') && guid.ends_with('}')).then_some(guid)
+}
+
+#[cfg(windows)]
+fn endpoint_pnp_id_from_registry(branch: &str, endpoint_id: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let guid = extract_endpoint_guid(endpoint_id)?;
+    let path: Vec<u16> = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{branch}\{guid}\Properties"
+    )
+    .encode_utf16()
+    .chain(std::iter::once(0))
+    .collect();
+    let val_name: Vec<u16> = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut ty: u32 = 0;
+        let mut cb: u32 = 0;
+        let ok = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut cb,
+        ) == 0
+            && ty == REG_SZ
+            && (2..=1024).contains(&cb);
+        let out = if ok {
+            let mut buf = vec![0u16; (cb as usize) / 2 + 1];
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb,
+            ) == 0
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        RegCloseKey(hkey);
+        out
+    }
+}
+
+#[cfg(windows)]
+fn endpoint_is_virtual_cable_by_id(endpoint_id: &str) -> bool {
+    let eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        "",
+    );
+    eps.iter()
+        .any(|ep| ep.id.eq_ignore_ascii_case(endpoint_id) && ep.is_virtual_cable)
+}
+
+#[cfg(windows)]
+fn endpoint_mix_channels(endpoint_id: &str) -> Option<u16> {
+    use windows::Win32::Media::Audio::{IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows_core::PCWSTR;
+
+    let wide: Vec<u16> = endpoint_id
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let en = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
+        let dev = en.GetDevice(PCWSTR(wide.as_ptr())).ok()?;
+        let ac = dev.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+        let fmt_ptr = ac.GetMixFormat().ok()?;
+        if fmt_ptr.is_null() {
+            return None;
+        }
+        let ch = (*fmt_ptr).nChannels;
+        CoTaskMemFree(Some(fmt_ptr as *const _));
+        Some(ch)
+    }
+}
+
+/// Ensures active VB-Audio / WinGlide virtual cable endpoints (both Render pipe and Capture mic)
+/// are unmuted and at 100% endpoint volume so audio routed through `WinGlide Internal Audio Pipe`
+/// always emerges at full volume on `WinGlide Mic`. Never touches physical speakers or mics.
+#[cfg(windows)]
+fn ensure_vcable_endpoints_unmuted_full_volume() {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows_core::{GUID, PCWSTR};
+
+    let render_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        "",
+    );
+    let capture_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+        "{0.0.1.00000000}",
+        "",
+    );
+    let mut target_ids: Vec<String> = Vec::new();
+    for ep in render_eps.iter().chain(capture_eps.iter()) {
+        let low = ep.name.to_ascii_lowercase();
+        let is_our_vbcable = ep.is_winglide_cable
+            || low.contains("vb-audio")
+            || low.contains("cable input")
+            || low.contains("cable output")
+            || low.contains("winglide internal audio pipe")
+            || low.contains("winglide audio bridge")
+            || low.contains("winglide mic");
+        if is_our_vbcable && !low.contains("voicemeeter") && !low.contains("steam") {
+            target_ids.push(ep.id.clone());
+        }
+    }
+    if target_ids.is_empty() {
+        return;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return;
+        };
+        for id in target_ids {
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            if let Ok(dev) = en.GetDevice(PCWSTR(wide.as_ptr()))
+                && let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            {
+                if vol.GetMute().ok().is_some_and(|m| m.as_bool()) {
+                    let _ = vol.SetMute(false, &GUID::zeroed());
+                }
+                if vol
+                    .GetMasterVolumeLevelScalar()
+                    .ok()
+                    .is_some_and(|lvl| lvl < 0.99)
+                {
+                    let _ = vol.SetMasterVolumeLevelScalar(1.0, &GUID::zeroed());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_vcable_endpoints_unmuted_full_volume() {}
 
 #[cfg(windows)]
 fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureEndpointInfo> {
@@ -2191,26 +2435,34 @@ public static class WinGlidePriv {
 
     function Apply-FriendlyNames {
         $vm = Find-VirtualMic
+        $vmPnp = $null
         if ($vm) {
             $capSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture\$($vm.PSChildName)\Properties"
             Grant-RegKeyAccess $capSub
             $vmProps = Join-Path $vm.PSPath 'Properties'
+            $vmPnp = (Get-ItemProperty -Path $vmProps -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},2' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},2'
             Set-ItemProperty -Path $vmProps -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -Value $targetLabel
             Set-ItemProperty -Path $vmProps -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -Value 'Shared Laptop Microphone'
             Write-Step "Renamed Capture $($vm.PSChildName) -> '$targetLabel' (Shared Laptop Microphone)"
         }
 
+        $keptPrimaryPipe = $false
         Get-ChildItem $renRoot -ErrorAction SilentlyContinue | ForEach-Object {
+            $st = (Get-ItemProperty -Path $_.PSPath -Name 'DeviceState' -ErrorAction SilentlyContinue).DeviceState
+            if ($st -ne 1) { return }
             $rp = Join-Path $_.PSPath 'Properties'
             $rn1 = (Get-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
             $rn2 = (Get-ItemProperty -Path $rp -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -ErrorAction SilentlyContinue).'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
+            $rPnp = (Get-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},2' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},2'
             if (($rn1 -match 'VB-Audio|Virtual Cable|Internal') -or ($rn2 -match 'CABLE In|WinGlide Internal')) {
-                if ($rn2 -match '16ch') {
+                $isDuplicateOr16ch = ($rn2 -match '16ch') -or ($vmPnp -and $rPnp -and ($rPnp -ne $vmPnp)) -or $keptPrimaryPipe
+                if ($isDuplicateOr16ch) {
                     $renBase = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($_.PSChildName)"
                     Grant-RegKeyAccess $renBase
                     Set-ItemProperty -Path $_.PSPath -Name 'DeviceState' -Value 268435457 -Type DWord
-                    Write-Step "Disabled unused clutter endpoint 'CABLE In 16ch' ($($_.PSChildName))"
+                    Write-Step "Disabled duplicate/16ch endpoint '$rn2' ($($_.PSChildName))"
                 } else {
+                    $keptPrimaryPipe = $true
                     $renSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($_.PSChildName)\Properties"
                     Grant-RegKeyAccess $renSub
                     Set-ItemProperty -Path $rp -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -Value 'WinGlide Internal Audio Pipe'
@@ -2344,5 +2596,27 @@ mod tests {
         let (l, r) = ring.pop_stereo();
         assert!((l - (16000.0 / 32768.0)).abs() < 0.01, "L={l}");
         assert!((r - (-8000.0 / 32768.0)).abs() < 0.01, "R={r}");
+    }
+
+    #[test]
+    fn vcable_selector_prefers_stereo_pipe_over_renamed_16ch_pipe() {
+        let devices = vec![
+            ("Speakers (Realtek(R) Audio)".to_string(), 2),
+            (
+                "WinGlide Internal Audio Pipe (VB-Audio Virtual Cable)".to_string(),
+                16,
+            ),
+            (
+                "WinGlide Internal Audio Pipe (VB-Audio Virtual Cable)".to_string(),
+                2,
+            ),
+        ];
+        assert_eq!(select_vcable_candidate_index(&devices), Some(2));
+
+        let fallback_only_16 = vec![(
+            "WinGlide Internal Audio Pipe (VB-Audio Virtual Cable)".to_string(),
+            16,
+        )];
+        assert_eq!(select_vcable_candidate_index(&fallback_only_16), Some(0));
     }
 }
