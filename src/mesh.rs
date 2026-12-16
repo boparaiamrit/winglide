@@ -305,10 +305,10 @@ struct NearbyRecord {
 }
 
 struct OutLinkEntry {
+    conn_id: u64,
     tx: Sender<WireMsg>,
     accepts: bool,
     rtt_us: Option<u64>,
-    status: String,
     monitors: Vec<MonitorRect>,
     peer_caps: u32,
     /// Remote IP the reliable TCP link is connected through, plus its path tag.
@@ -336,6 +336,7 @@ enum InternalEvent {
         result: Result<CamCaptureStream, String>,
     },
     OutLinkUp {
+        conn_id: u64,
         peer_id: String,
         name: String,
         accepts: bool,
@@ -352,6 +353,7 @@ enum InternalEvent {
         msg: WireMsg,
     },
     OutLinkDown {
+        conn_id: Option<u64>,
         peer_id: String,
         reason: String,
     },
@@ -1596,6 +1598,7 @@ fn run_outbound_link(
         connect_best_path(&hosts, peer.port, Duration::from_millis(1100))
     else {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Offline / unreachable".into(),
         });
@@ -1613,6 +1616,7 @@ fn run_outbound_link(
     };
     if stream.write_all(&init_pre.encode()).is_err() {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Handshake send failed".into(),
         });
@@ -1622,6 +1626,7 @@ fn run_outbound_link(
     let mut raw_resp = [0u8; PREAMBLE_LEN];
     if stream.read_exact(&mut raw_resp).is_err() {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Peer closed handshake (re-pair if removed)".into(),
         });
@@ -1629,6 +1634,7 @@ fn run_outbound_link(
     }
     let Ok(resp_pre) = Preamble::decode(&raw_resp) else {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Protocol mismatch".into(),
         });
@@ -1636,6 +1642,7 @@ fn run_outbound_link(
     };
     if resp_pre.key_id != init_pre.key_id {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Key ID mismatch".into(),
         });
@@ -1680,6 +1687,7 @@ fn run_outbound_link(
     }) = read_encrypted_msg(&mut stream, &mut opener, 8192)
     else {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Authentication failed".into(),
         });
@@ -1688,6 +1696,7 @@ fn run_outbound_link(
 
     if let Some(err) = error {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: format!("Refused: {err}"),
         });
@@ -1695,6 +1704,7 @@ fn run_outbound_link(
     }
     if version != LINK_VERSION || id != peer.id {
         let _ = ev_tx.send(InternalEvent::OutLinkDown {
+            conn_id: None,
             peer_id: peer.id,
             reason: "Unexpected machine ID".into(),
         });
@@ -1720,7 +1730,10 @@ fn run_outbound_link(
         });
     }
 
+    static NEXT_OUT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+    let conn_id = NEXT_OUT_CONN_ID.fetch_add(1, Ordering::Relaxed);
     let _ = ev_tx.send(InternalEvent::OutLinkUp {
+        conn_id,
         peer_id: peer.id.clone(),
         name,
         accepts,
@@ -1785,6 +1798,7 @@ fn run_outbound_link(
     }
 
     let _ = ev_tx.send(InternalEvent::OutLinkDown {
+        conn_id: Some(conn_id),
         peer_id: peer.id,
         reason: "Disconnected".into(),
     });
@@ -2087,6 +2101,7 @@ fn run_coordinator_loop(
     // 48 kHz Stereo Shared Speaker state (WASAPI Process Loopback -> Attached Physical Speaker)
     let mut speaker_tx: Option<SpeakerLoopbackStream> = None;
     let mut speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
+    let mut speaker_tx_peer_lost_at: Option<Instant> = None;
     let mut speaker_rx: Option<(SpeakerPlayoutStream, String, Instant)> = None;
     let mut speaker_rx_last_attempt: Option<(String, Instant)> = None;
     let mut speaker_error = String::new();
@@ -2364,6 +2379,12 @@ fn run_coordinator_loop(
                         next_cfg.transport_preference != st.config.transport_preference;
                     next_cfg.machine_id = st.config.machine_id.clone();
                     next_cfg.peers = st.config.peers.clone();
+                    // Preserve coordinator/peer-owned audio & camera routing state so a stale UI
+                    // snapshot in `update_cfg` never silently clobbers active speaker/cam/mic state.
+                    next_cfg.speaker_share_mode = st.config.speaker_share_mode;
+                    next_cfg.speaker_receive_from_peer = st.config.speaker_receive_from_peer.clone();
+                    next_cfg.cam_receive_from_peer = st.config.cam_receive_from_peer.clone();
+                    next_cfg.saved_default_mics = st.config.saved_default_mics.clone();
                     next_cfg.normalize();
                     capture_ctl.paused.store(next_cfg.paused, Ordering::Relaxed);
                     capture_ctl.apply_trigger_config(
@@ -2596,9 +2617,14 @@ fn run_coordinator_loop(
                 MeshCommand::RunLocalAudioAction(action) => {
                     if action == "unmute_speaker" {
                         drop(speaker_tx.take());
+                        speaker_tx_peer_lost_at = None;
                         let mut st = shared.lock().unwrap();
-                        st.config.speaker_share_mode = SpeakerShareMode::Off;
-                        let _ = st.config.save_to(&st.settings_path);
+                        if st.config.speaker_share_mode != SpeakerShareMode::Off {
+                            st.config.speaker_share_mode = SpeakerShareMode::Off;
+                            let _ = st.config.save_to(&st.settings_path);
+                            notify_peers_speaker_stopped(&st);
+                            st.log("Stopped speaker sharing and unmuted local speaker");
+                        }
                     } else if action == "repair_audio" {
                         drop(mic_rx.take());
                         mic_rx_last_attempt = None;
@@ -3977,6 +4003,7 @@ fn run_coordinator_loop(
                             st.log(format!("Pairing failed: {err}"));
                         }
                         InternalEvent::OutLinkUp {
+                            conn_id,
                             peer_id,
                             name,
                             accepts,
@@ -4005,6 +4032,16 @@ fn run_coordinator_loop(
                                     &wfd_ssid,
                                 ));
                             }
+                            // Re-sync active speaker streaming on reconnect so the receiver always
+                            // stays ready to play this laptop's audio without split-brain.
+                            if (peer_caps & PROTO_CAPS_V010_SPEAKER) != 0
+                                && st.config.speaker_share_mode == SpeakerShareMode::StreamToPeer
+                            {
+                                let _ = tx.send(WireMsg::RequestRemoteSpeaker {
+                                    ask_peer_to_stream: false,
+                                    stream_to_peer: true,
+                                });
+                            }
                             let via_kind = DirectPathKind::from_tag(&via_tag);
                             let via_label = via_kind.badge_label();
                             if matches!(via_kind, DirectPathKind::UdpLanVo | DirectPathKind::TcpLan)
@@ -4025,10 +4062,10 @@ fn run_coordinator_loop(
                             if let Some(old_link) = st.out_links.insert(
                                 peer_id.clone(),
                                 OutLinkEntry {
+                                    conn_id,
                                     tx,
                                     accepts,
                                     rtt_us: None,
-                                    status: "Connected".into(),
                                     monitors,
                                     peer_caps,
                                     via_ip: via_ip.clone(),
@@ -4047,25 +4084,35 @@ fn run_coordinator_loop(
                             }
                             refresh_driven_reach(&mut st, local_dpi_cache.0);
                         }
-                        InternalEvent::OutLinkDown { peer_id, reason } => {
-                            dirty = true;
-                            zones_dirty = true;
-                            if tx_live_drag
-                                .as_ref()
-                                .is_some_and(|(pid, _, _, _)| pid == &peer_id)
-                                && let Some((_, _, cflag, _)) = tx_live_drag.take()
-                            {
-                                cflag.store(true, Ordering::Relaxed);
+                        InternalEvent::OutLinkDown {
+                            conn_id,
+                            peer_id,
+                            reason,
+                        } => {
+                            let is_active = match (conn_id, st.out_links.get(&peer_id)) {
+                                (Some(cid), Some(cur)) => cur.conn_id == cid,
+                                _ => false,
+                            };
+                            if is_active {
+                                dirty = true;
+                                zones_dirty = true;
+                                if tx_live_drag
+                                    .as_ref()
+                                    .is_some_and(|(pid, _, _, _)| pid == &peer_id)
+                                    && let Some((_, _, cflag, _)) = tx_live_drag.take()
+                                {
+                                    cflag.store(true, Ordering::Relaxed);
+                                }
+                                st.out_links.remove(&peer_id);
+                                if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
+                                    end_driving(&mut st, &capture_ctl);
+                                    local_edge.arm_arrival_grace(Instant::now());
+                                    st.log(format!(
+                                        "Active remote link dropped ({reason}) — input returned home"
+                                    ));
+                                }
+                                refresh_driven_reach(&mut st, local_dpi_cache.0);
                             }
-                            st.out_links.remove(&peer_id);
-                            if st.driving_peer.as_deref() == Some(peer_id.as_str()) {
-                                end_driving(&mut st, &capture_ctl);
-                                local_edge.arm_arrival_grace(Instant::now());
-                                st.log("Active remote link dropped — input returned home");
-                            } else if let Some(entry) = st.out_links.get_mut(&peer_id) {
-                                entry.status = reason;
-                            }
-                            refresh_driven_reach(&mut st, local_dpi_cache.0);
                         }
                         InternalEvent::OutLinkMsg { peer_id, msg } => match msg {
                             WireMsg::Pong { sent_us, .. } => {
@@ -4507,8 +4554,12 @@ fn run_coordinator_loop(
                             WireMsg::RemoteAudioAction { action } => {
                                 if action == "unmute_speaker" {
                                     drop(speaker_tx.take());
-                                    st.config.speaker_share_mode = SpeakerShareMode::Off;
-                                    let _ = st.config.save_to(&st.settings_path);
+                                    speaker_tx_peer_lost_at = None;
+                                    if st.config.speaker_share_mode != SpeakerShareMode::Off {
+                                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                        let _ = st.config.save_to(&st.settings_path);
+                                        notify_peers_speaker_stopped(&st);
+                                    }
                                 } else if action == "repair_audio" {
                                     drop(mic_rx.take());
                                     mic_rx_last_attempt = None;
@@ -4567,6 +4618,14 @@ fn run_coordinator_loop(
                                     &wfd_ips,
                                     &wfd_ssid,
                                 ));
+                            }
+                            if (peer_caps & PROTO_CAPS_V010_SPEAKER) != 0
+                                && st.config.speaker_share_mode == SpeakerShareMode::StreamToPeer
+                            {
+                                let _ = tx.send(WireMsg::RequestRemoteSpeaker {
+                                    ask_peer_to_stream: false,
+                                    stream_to_peer: true,
+                                });
                             }
                             st.in_links.insert(
                                 peer_id,
@@ -4812,8 +4871,12 @@ fn run_coordinator_loop(
                                 WireMsg::RemoteAudioAction { action } => {
                                     if action == "unmute_speaker" {
                                         drop(speaker_tx.take());
-                                        st.config.speaker_share_mode = SpeakerShareMode::Off;
-                                        let _ = st.config.save_to(&st.settings_path);
+                                        speaker_tx_peer_lost_at = None;
+                                        if st.config.speaker_share_mode != SpeakerShareMode::Off {
+                                            st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                            let _ = st.config.save_to(&st.settings_path);
+                                            notify_peers_speaker_stopped(&st);
+                                        }
                                     } else if action == "repair_audio" {
                                         drop(mic_rx.take());
                                         mic_rx_last_attempt = None;
@@ -5809,6 +5872,15 @@ fn run_coordinator_loop(
             mic_rx = None;
             dirty = true;
         }
+        if speaker_tx.as_ref().is_some_and(|stream| stream.failed()) {
+            speaker_tx = None;
+            speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
+            shared
+                .lock()
+                .unwrap()
+                .log("Shared speaker capture interrupted — reopening…");
+            dirty = true;
+        }
         if speaker_rx.as_ref().is_some_and(|(playout, _, _)| playout.failed()) {
             speaker_rx = None;
             speaker_rx_last_attempt = None;
@@ -6125,6 +6197,19 @@ fn run_coordinator_loop(
             };
 
             // 3a. Sender Loopback Capture (streams this laptop's system audio -> peer's attached speaker)
+            let now_spk = Instant::now();
+            if has_spk_peer || spk_paused || spk_mode != SpeakerShareMode::StreamToPeer {
+                speaker_tx_peer_lost_at = None;
+            } else if speaker_tx.is_some() && speaker_tx_peer_lost_at.is_none() {
+                speaker_tx_peer_lost_at = Some(now_spk);
+            }
+            let keep_spk_tx = should_keep_speaker_tx(
+                spk_mode,
+                spk_paused,
+                has_spk_peer,
+                speaker_tx_peer_lost_at,
+                now_spk,
+            );
             let want_spk_tx =
                 !spk_paused && spk_mode == SpeakerShareMode::StreamToPeer && has_spk_peer;
             if want_spk_tx {
@@ -6165,8 +6250,9 @@ fn run_coordinator_loop(
                         }
                     }
                 }
-            } else if speaker_tx.is_some() {
+            } else if !keep_spk_tx && speaker_tx.is_some() {
                 speaker_tx = None;
+                speaker_tx_peer_lost_at = None;
                 shared
                     .lock()
                     .unwrap()
@@ -7315,6 +7401,44 @@ fn finalize_received_transfer(
     while recent_transfers.len() > 8 {
         recent_transfers.pop_back();
     }
+}
+
+fn notify_peers_speaker_stopped(st: &SharedCore) {
+    let mut targets: BTreeMap<String, Sender<WireMsg>> = BTreeMap::new();
+    for (pid, l) in &st.out_links {
+        if (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0 {
+            targets.insert(pid.clone(), l.tx.clone());
+        }
+    }
+    for (pid, l) in &st.in_links {
+        if (l.peer_caps & PROTO_CAPS_V010_SPEAKER) != 0 {
+            targets.entry(pid.clone()).or_insert_with(|| l.tx.clone());
+        }
+    }
+    for tx in targets.into_values() {
+        let _ = tx.send(WireMsg::RequestRemoteSpeaker {
+            ask_peer_to_stream: false,
+            stream_to_peer: false,
+        });
+    }
+}
+
+/// Keep an active speaker TX loopback stream alive across brief (< 4 s) link migrations/reconnections
+/// so the local speaker does not momentarily unmute and blast sound while the link switches paths.
+fn should_keep_speaker_tx(
+    mode: SpeakerShareMode,
+    paused: bool,
+    has_peer: bool,
+    lost_since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if paused || mode != SpeakerShareMode::StreamToPeer {
+        return false;
+    }
+    if has_peer {
+        return true;
+    }
+    lost_since.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(4))
 }
 
 fn spawn_local_audio_action(action: &str, ev_tx: &Sender<InternalEvent>, from_remote: bool) {
@@ -8756,6 +8880,168 @@ mod tests {
             "peer-galaxy",
             PROTO_CAPS_V050,
             &diags
+        ));
+    }
+
+    #[test]
+    fn speaker_sharing_survives_stale_update_config_and_unmute_notifies_peer() {
+        let tmp =
+            std::env::temp_dir().join(format!("winglide-spk-fix-{}", crypto::generate_pair_id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (predat, _p_cap, _p_drv) = spawn_sim_laptop("AMRITPAL-PREDAT", tmp.join("predat.json"));
+        let (scar16, _s_cap, _s_drv) = spawn_sim_laptop("AMRITPAL-SCAR16", tmp.join("scar16.json"));
+        let predat_id = predat.snapshot.read().unwrap().config.machine_id.clone();
+        let scar16_id = scar16.snapshot.read().unwrap().config.machine_id.clone();
+
+        pair_two(&scar16, &predat);
+        pair_two(&predat, &scar16);
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let p_caps = predat
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&scar16_id)
+                .map(|s| s.proto_caps)
+                .unwrap_or(0);
+            let s_up = scar16
+                .snapshot
+                .read()
+                .unwrap()
+                .peer_status
+                .get(&predat_id)
+                .is_some_and(|s| s.connected_in && s.connected_out);
+            if (p_caps & PROTO_CAPS_V010_SPEAKER) != 0 && s_up {
+                break;
+            }
+            assert!(Instant::now() < deadline, "peers never linked with speaker caps");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Capture a stale UI config snapshot BEFORE speaker sharing is turned on
+        // (exactly what GPUI `update_cfg` holds right after a remote or local toggle).
+        let mut stale_predat_cfg = predat.snapshot.read().unwrap().config.clone();
+        assert_eq!(stale_predat_cfg.speaker_share_mode, SpeakerShareMode::Off);
+
+        // 1. SCAR16 clicks "Play AMRITPAL-PREDAT Here" -> PREDAT switches to StreamToPeer.
+        scar16
+            .cmd_tx
+            .send(MeshCommand::ShareLocalSpeaker {
+                peer_id: predat_id.clone(),
+                enable: true,
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if predat.snapshot.read().unwrap().config.speaker_share_mode
+                == SpeakerShareMode::StreamToPeer
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PREDAT did not switch to StreamToPeer when SCAR16 shared its speaker"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // 2. PREDAT changes an unrelated setting via `UpdateConfig` carrying the stale snapshot
+        //    (`speaker_share_mode == Off`): speaker sharing MUST NOT shift back to PREDAT's own speaker!
+        stale_predat_cfg.pointer_speed = 1.5;
+        predat
+            .cmd_tx
+            .send(MeshCommand::UpdateConfig(stale_predat_cfg))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if (predat.snapshot.read().unwrap().config.pointer_speed - 1.5).abs() < 0.01 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "UpdateConfig never applied");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            predat.snapshot.read().unwrap().config.speaker_share_mode,
+            SpeakerShareMode::StreamToPeer,
+            "stale UpdateConfig must NOT clobber active speaker_share_mode back to Off!"
+        );
+
+        // 3. PREDAT runs `unmute_speaker`: BOTH PREDAT (Off) and SCAR16 (receive_from = None)
+        //    must clear cleanly with zero split-brain!
+        predat
+            .cmd_tx
+            .send(MeshCommand::RunLocalAudioAction("unmute_speaker".into()))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let p_off = predat.snapshot.read().unwrap().config.speaker_share_mode
+                == SpeakerShareMode::Off;
+            let s_off = scar16
+                .snapshot
+                .read()
+                .unwrap()
+                .config
+                .speaker_receive_from_peer
+                .is_none();
+            if p_off && s_off {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unmute_speaker left split-brain: predat_off={p_off} scar16_rx_cleared={s_off}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let _ = predat.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = scar16.cmd_tx.send(MeshCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn speaker_tx_reconnect_grace_holds_across_brief_link_blip_but_stops_on_off_or_timeout() {
+        let t0 = Instant::now();
+        // Active link -> always keep
+        assert!(should_keep_speaker_tx(
+            SpeakerShareMode::StreamToPeer,
+            false,
+            true,
+            None,
+            t0
+        ));
+        // Momentary 1.5 s link migration blip -> keep streaming/muted so sound never jumps back locally
+        assert!(should_keep_speaker_tx(
+            SpeakerShareMode::StreamToPeer,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(1500)
+        ));
+        // Offline > 4 s -> drop cleanly so local speaker unmutes
+        assert!(!should_keep_speaker_tx(
+            SpeakerShareMode::StreamToPeer,
+            false,
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(5)
+        ));
+        // Explicit Off or Paused -> drop immediately regardless of grace
+        assert!(!should_keep_speaker_tx(
+            SpeakerShareMode::Off,
+            false,
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(!should_keep_speaker_tx(
+            SpeakerShareMode::StreamToPeer,
+            true,
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(100)
         ));
     }
 }

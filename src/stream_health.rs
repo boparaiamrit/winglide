@@ -28,6 +28,11 @@ impl StreamHealth {
         move |_e: E| failed.store(true, Ordering::Relaxed)
     }
 
+    /// Explicitly mark the stream failed (e.g. WASAPI `AUDCLNT_E_DEVICE_INVALIDATED`).
+    pub fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Relaxed);
+    }
+
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
     }

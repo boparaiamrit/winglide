@@ -2009,17 +2009,27 @@ fn shared_speaker_card(
         0
     };
 
+    let peer_not_streaming = is_share
+        && snap
+            .peer_diags
+            .get(&peer_id)
+            .is_some_and(|d| !d.speaker_tx_active);
+
     let badge_el: Option<Div> = if is_share {
-        Some(pill(
-            p,
-            Tone::Ok,
-            if snap.speaker_rx_active {
-                "Playing · 48 kHz Stereo"
-            } else {
-                "Ready · Attached Speaker"
-            },
-            snap.speaker_rx_active,
-        ))
+        if peer_not_streaming {
+            Some(pill(p, Tone::Warn, "Waiting for Peer", true))
+        } else {
+            Some(pill(
+                p,
+                Tone::Ok,
+                if snap.speaker_rx_active {
+                    "Playing · 48 kHz Stereo"
+                } else {
+                    "Ready · Attached Speaker"
+                },
+                snap.speaker_rx_active,
+            ))
+        }
     } else if is_use {
         Some(pill(
             p,
@@ -2053,6 +2063,18 @@ fn shared_speaker_card(
             .into_any_element()
     } else {
         match current_choice {
+            "share_mine" if peer_not_streaming => div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.5))
+                .text_color(p.amber)
+                .child(format!(
+                    "{peer_name}'s speaker stream is currently off — click Resume to play {peer_name}'s audio on {sink_name}"
+                ))
+                .into_any_element(),
             "share_mine" => div()
                 .flex()
                 .flex_row()
@@ -2279,6 +2301,34 @@ fn shared_speaker_card(
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.))
+                        .when(peer_not_streaming && !peer_id.is_empty(), |d| {
+                            let pid_res = peer_id.clone();
+                            let pnm_res = peer_name.clone();
+                            d.child(
+                                button(
+                                    sid(format!("{id_prefix}-spk-resume")),
+                                    p,
+                                    Kind::Primary,
+                                    true,
+                                    Some("refresh-cw"),
+                                    Some("Resume"),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    send_cmd(
+                                        cx,
+                                        MeshCommand::ShareLocalSpeaker {
+                                            peer_id: pid_res.clone(),
+                                            enable: true,
+                                        },
+                                    );
+                                    notify(
+                                        cx,
+                                        Tone::Ok,
+                                        format!("Resuming {pnm_res}'s audio on this laptop's speaker…"),
+                                    );
+                                }),
+                            )
+                        })
                         .when(is_share, |d| {
                             d.child(seg_compact(
                                 &format!("{id_prefix}-spk-gain"),
@@ -5122,10 +5172,10 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                                     }),
                             )
                             .child(
-                                button("btn-local-unmute", p, Kind::Ghost, true, Some("volume-2"), Some("Unmute Speaker"))
+                                button("btn-local-unmute", p, Kind::Ghost, true, Some("volume-2"), Some("Stop & Unmute"))
                                     .on_click(|_, _, cx| {
                                         send_cmd(cx, MeshCommand::RunLocalAudioAction("unmute_speaker".into()));
-                                        notify(cx, Tone::Ok, "Unmuting this laptop's default speaker…");
+                                        notify(cx, Tone::Ok, "Stopped speaker sharing and unmuted this laptop's speaker");
                                     }),
                             )
                             .child(
@@ -5251,7 +5301,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                                         Kind::Ghost,
                                         true,
                                         Some("volume-2"),
-                                        Some("Unmute Speaker"),
+                                        Some("Stop & Unmute"),
                                     )
                                     .on_click(move |_, _, cx| {
                                         send_cmd(
@@ -5261,7 +5311,7 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                                                 action: "unmute_speaker".into(),
                                             },
                                         );
-                                        notify(cx, Tone::Ok, format!("Unmuting speaker on {pnm_unmute}…"));
+                                        notify(cx, Tone::Ok, format!("Stopping speaker share & unmuting {pnm_unmute}…"));
                                     }),
                                 )
                                 .child(

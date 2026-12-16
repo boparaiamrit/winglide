@@ -602,22 +602,30 @@ impl LocalSpeakerMuteGuard {
                 return;
             };
 
-            let default = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .ok()
-                .and_then(|dev| {
-                    let pwstr = dev.GetId().ok()?;
-                    let id = pwstr.to_string().unwrap_or_default();
-                    CoTaskMemFree(Some(pwstr.0 as *const _));
-                    // Never mute a Virtual Cable (`CABLE Input` / `WinGlide Internal Audio Pipe`)
-                    // if Windows briefly switches default output to it during VB-Cable setup!
-                    if id.is_empty() || endpoint_is_virtual_cable_by_id(&id) {
-                        return None;
-                    }
-                    let vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
-                    let muted = vol.GetMute().ok()?.as_bool();
-                    Some((id, vol, muted))
-                });
+            let mut default = None;
+            for role in [
+                eConsole,
+                windows::Win32::Media::Audio::eMultimedia,
+            ] {
+                if let Some(found) = enumerator.GetDefaultAudioEndpoint(eRender, role).ok().and_then(
+                    |dev| {
+                        let pwstr = dev.GetId().ok()?;
+                        let id = pwstr.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pwstr.0 as *const _));
+                        // Never mute a Virtual Cable (`CABLE Input` / `WinGlide Internal Audio Pipe`)
+                        // if Windows briefly switches default output to it during VB-Cable setup!
+                        if id.is_empty() || endpoint_is_virtual_cable_by_id(&id) {
+                            return None;
+                        }
+                        let vol = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()?;
+                        let muted = vol.GetMute().ok()?.as_bool();
+                        Some((id, vol, muted))
+                    },
+                ) {
+                    default = Some(found);
+                    break;
+                }
+            }
 
             let plan = crate::speaker_mute::plan(
                 self.endpoint_id.as_deref(),
@@ -708,6 +716,7 @@ pub struct SpeakerLoopbackStream {
     mute_want: Arc<AtomicBool>,
     pub local_muted: Arc<AtomicBool>,
     pub tx_level_pct: Arc<AtomicU32>,
+    health: StreamHealth,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -725,6 +734,8 @@ impl SpeakerLoopbackStream {
         let local_muted_t = Arc::clone(&local_muted);
         let tx_level_pct = Arc::new(AtomicU32::new(0));
         let lvl_t = Arc::clone(&tx_level_pct);
+        let health = StreamHealth::new();
+        let health_t = health.clone();
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
         let handle = std::thread::Builder::new()
@@ -735,6 +746,7 @@ impl SpeakerLoopbackStream {
                     mute_want_t,
                     local_muted_t,
                     lvl_t,
+                    health_t,
                     ready_tx,
                     on_frame,
                 );
@@ -748,6 +760,7 @@ impl SpeakerLoopbackStream {
                 mute_want,
                 local_muted,
                 tx_level_pct,
+                health,
                 thread: Some(handle),
             }),
             Ok(Err(e)) => {
@@ -773,6 +786,12 @@ impl SpeakerLoopbackStream {
 
     pub fn set_mute_local(&self, mute: bool) {
         self.mute_want.store(mute, Ordering::Relaxed);
+    }
+
+    /// True when the WASAPI loopback capture client failed (e.g. Windows Audio restarted or
+    /// the audio device invalidated), signalling the coordinator to reopen it cleanly.
+    pub fn failed(&self) -> bool {
+        self.health.failed()
     }
 }
 
@@ -890,6 +909,7 @@ fn speaker_loopback_thread<F>(
     mute_want: Arc<AtomicBool>,
     local_muted: Arc<AtomicBool>,
     tx_level_pct: Arc<AtomicU32>,
+    health: StreamHealth,
     ready_tx: std::sync::mpsc::Sender<Result<String, String>>,
     on_frame: F,
 ) where
@@ -980,7 +1000,8 @@ fn speaker_loopback_thread<F>(
 
     let mut last_want = mute_want.load(Ordering::Relaxed);
     let mut last_enforce = std::time::Instant::now();
-    while !stop.load(Ordering::Relaxed) {
+    let mut consecutive_errors = 0u32;
+    'capture: while !stop.load(Ordering::Relaxed) {
         // Apply the live mute toggle at once, and re-check the local speaker 4x a second so a
         // volume key, the Sound settings or a new default speaker never plays in parallel.
         let want_mute = mute_want.load(Ordering::Relaxed);
@@ -995,7 +1016,20 @@ fn speaker_loopback_thread<F>(
 
         let mut got_any = false;
         loop {
-            let pkt_frames = unsafe { cap.GetNextPacketSize() }.unwrap_or(0);
+            let pkt_frames = match unsafe { cap.GetNextPacketSize() } {
+                Ok(n) => {
+                    consecutive_errors = 0;
+                    n
+                }
+                Err(_) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= 5 {
+                        health.mark_failed();
+                        break 'capture;
+                    }
+                    break;
+                }
+            };
             if pkt_frames == 0 {
                 break;
             }
@@ -1005,8 +1039,14 @@ fn speaker_loopback_thread<F>(
             let mut flags = 0u32;
             if unsafe { cap.GetBuffer(&mut ptr, &mut num_frames, &mut flags, None, None) }.is_err()
             {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors >= 5 {
+                    health.mark_failed();
+                    break 'capture;
+                }
                 break;
             }
+            consecutive_errors = 0;
             let n_samples = (num_frames as usize) * (SPEAKER_CHANNELS as usize);
             let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || ptr.is_null();
             if is_silent {
