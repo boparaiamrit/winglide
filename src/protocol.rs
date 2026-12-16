@@ -162,6 +162,34 @@ pub struct PeerDiagReport {
     pub cameras: Vec<String>,
     #[serde(default)]
     pub cam_input_source: String,
+    #[serde(default)]
+    pub mic_tx_level: u32,
+    #[serde(default)]
+    pub mic_rx_level: u32,
+    #[serde(default)]
+    pub mic_tx_error: String,
+    #[serde(default)]
+    pub speaker_tx_active: bool,
+    #[serde(default)]
+    pub speaker_tx_local_muted: bool,
+    #[serde(default)]
+    pub speaker_tx_level: u32,
+    #[serde(default)]
+    pub speaker_rx_active: bool,
+    #[serde(default)]
+    pub speaker_rx_level: u32,
+    #[serde(default)]
+    pub speaker_error: String,
+    #[serde(default)]
+    pub cam_vcam_active: bool,
+    #[serde(default)]
+    pub cam_rx_active: bool,
+    #[serde(default)]
+    pub cam_error: String,
+    #[serde(default)]
+    pub audio_diag: Vec<String>,
+    #[serde(default)]
+    pub last_self_test: String,
     pub logs: Vec<String>,
 }
 
@@ -391,6 +419,11 @@ pub enum WireMsg {
     },
     PeerDiag {
         report: PeerDiagReport,
+    },
+    /// Authenticated peer-to-peer safe audio diagnostic / repair command (`v0.10.13+`):
+    /// `"run_mic_selftest"`, `"repair_audio"`, `"unmute_speaker"`, `"refresh_diag"`.
+    RemoteAudioAction {
+        action: String,
     },
     ReloadApp,
     Ping {

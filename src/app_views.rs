@@ -5089,40 +5089,217 @@ fn system_page(p: &Pal, window: &mut Window, cx: &mut App) -> AnyElement {
                 ],
             )),
         )
-        .child(
-            cardbox(p)
-                .p(px(18.))
-                .gap(px(8.))
-                .child(h2(p, "This Laptop Log"))
-                .child(code_block(p, snap.logs.iter().cloned())),
-        )
-        .children(snap.peer_diags.values().map(|diag| {
+        .child({
+            let combined_copy = crate::format_both_pcs_report(&snap);
+            let mut local_card = cardbox(p).p(px(18.)).gap(px(10.)).child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(h2(p, "This Laptop Log & Audio Check"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                button("btn-local-test-mic", p, Kind::Secondary, true, Some("activity"), Some("Test Mic"))
+                                    .on_click(|_, _, cx| {
+                                        send_cmd(cx, MeshCommand::RunLocalAudioAction("run_mic_selftest".into()));
+                                        notify(cx, Tone::Info, "Testing Virtual Mic loopback on this laptop…");
+                                    }),
+                            )
+                            .child(
+                                button("btn-local-fix-audio", p, Kind::Secondary, true, Some("wrench"), Some("Fix Audio"))
+                                    .on_click(|_, _, cx| {
+                                        send_cmd(cx, MeshCommand::RunLocalAudioAction("repair_audio".into()));
+                                        notify(cx, Tone::Info, "Repairing VB-Cable endpoints on this laptop…");
+                                    }),
+                            )
+                            .child(
+                                button("btn-local-unmute", p, Kind::Ghost, true, Some("volume-2"), Some("Unmute Speaker"))
+                                    .on_click(|_, _, cx| {
+                                        send_cmd(cx, MeshCommand::RunLocalAudioAction("unmute_speaker".into()));
+                                        notify(cx, Tone::Ok, "Unmuting this laptop's default speaker…");
+                                    }),
+                            )
+                            .child(
+                                button("btn-copy-both-logs", p, Kind::Primary, true, Some("terminal"), Some("Copy Both PCs Logs"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(combined_copy.clone()));
+                                        notify(cx, Tone::Ok, "Copied both laptops' audio diagnostics & logs");
+                                    }),
+                            ),
+                    ),
+            );
+            if !snap.local_self_test.is_empty() {
+                let ok = snap.local_self_test.starts_with("PASS");
+                local_card = local_card.child(banner(
+                    p,
+                    if ok { Tone::Ok } else { Tone::Err },
+                    if ok { "circle-check" } else { "triangle-alert" },
+                    "Local Virtual Mic Self-Test",
+                    &snap.local_self_test,
+                ));
+            }
+            if !snap.local_audio_diag.is_empty() {
+                local_card = local_card.child(code_block(p, snap.local_audio_diag.iter().cloned()));
+            }
+            local_card.child(code_block(p, snap.logs.iter().cloned()))
+        })
+        .children(snap.peer_diags.iter().map(|(pid, diag)| {
             let vmic = diag
                 .virtual_mic_name
                 .as_deref()
                 .unwrap_or("Not installed");
             let summary = format!(
-                "v{} · Mic: {} · Sending={} · Receiving={} · Virtual Mic: {}",
+                "v{} · Mic: {} (TX={} {}%, RX={} {}%) · Speaker: TX={} (muted={}) RX={} · Virtual Mic: {}",
                 diag.version,
                 diag.mic_share_mode,
-                if diag.mic_tx_active { "Yes" } else { "No" },
-                if diag.mic_rx_active { "Yes" } else { "No" },
+                if diag.mic_tx_active { "On" } else { "Off" },
+                diag.mic_tx_level,
+                if diag.mic_rx_active { "On" } else { "Off" },
+                diag.mic_rx_level,
+                if diag.speaker_tx_active { "On" } else { "Off" },
+                diag.speaker_tx_local_muted,
+                if diag.speaker_rx_active { "On" } else { "Off" },
                 vmic,
             );
-            cardbox(p)
+            let pid_test = pid.clone();
+            let pid_fix = pid.clone();
+            let pid_unmute = pid.clone();
+            let pid_ref = pid.clone();
+            let pnm_test = diag.machine_name.clone();
+            let pnm_fix = diag.machine_name.clone();
+            let pnm_unmute = diag.machine_name.clone();
+            let mut peer_card = cardbox(p)
                 .p(px(18.))
-                .gap(px(8.))
+                .gap(px(10.))
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .child(h2(p, &format!("{} Log", diag.machine_name)))
-                        .child(chip(p, format!("v{}", diag.version))),
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(h2(p, &format!("{} Log & Remote Control", diag.machine_name)))
+                                .child(chip(p, format!("v{}", diag.version))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    button(
+                                        sid(format!("btn-peer-test-{pid}")),
+                                        p,
+                                        Kind::Secondary,
+                                        true,
+                                        Some("activity"),
+                                        Some("Test Remote Mic"),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        send_cmd(
+                                            cx,
+                                            MeshCommand::SendRemoteAudioAction {
+                                                peer_id: pid_test.clone(),
+                                                action: "run_mic_selftest".into(),
+                                            },
+                                        );
+                                        notify(cx, Tone::Info, format!("Testing Virtual Mic on {pnm_test}…"));
+                                    }),
+                                )
+                                .child(
+                                    button(
+                                        sid(format!("btn-peer-fix-{pid}")),
+                                        p,
+                                        Kind::Secondary,
+                                        true,
+                                        Some("wrench"),
+                                        Some("Fix Remote Audio"),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        send_cmd(
+                                            cx,
+                                            MeshCommand::SendRemoteAudioAction {
+                                                peer_id: pid_fix.clone(),
+                                                action: "repair_audio".into(),
+                                            },
+                                        );
+                                        notify(cx, Tone::Info, format!("Repairing audio endpoints on {pnm_fix}…"));
+                                    }),
+                                )
+                                .child(
+                                    button(
+                                        sid(format!("btn-peer-unmute-{pid}")),
+                                        p,
+                                        Kind::Ghost,
+                                        true,
+                                        Some("volume-2"),
+                                        Some("Unmute Speaker"),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        send_cmd(
+                                            cx,
+                                            MeshCommand::SendRemoteAudioAction {
+                                                peer_id: pid_unmute.clone(),
+                                                action: "unmute_speaker".into(),
+                                            },
+                                        );
+                                        notify(cx, Tone::Ok, format!("Unmuting speaker on {pnm_unmute}…"));
+                                    }),
+                                )
+                                .child(
+                                    button(
+                                        sid(format!("btn-peer-refresh-{pid}")),
+                                        p,
+                                        Kind::Ghost,
+                                        true,
+                                        Some("refresh-cw"),
+                                        None,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        send_cmd(
+                                            cx,
+                                            MeshCommand::SendRemoteAudioAction {
+                                                peer_id: pid_ref.clone(),
+                                                action: "refresh_diag".into(),
+                                            },
+                                        );
+                                    }),
+                                ),
+                        ),
                 )
-                .child(muted(p, &summary))
-                .child(code_block(p, diag.logs.iter().cloned()))
+                .child(muted(p, &summary));
+            if !diag.last_self_test.is_empty() {
+                let ok = diag.last_self_test.starts_with("PASS");
+                peer_card = peer_card.child(banner(
+                    p,
+                    if ok { Tone::Ok } else { Tone::Err },
+                    if ok { "circle-check" } else { "triangle-alert" },
+                    &format!("{} Virtual Mic Self-Test", diag.machine_name),
+                    &diag.last_self_test,
+                ));
+            }
+            if !diag.audio_diag.is_empty() {
+                peer_card = peer_card.child(code_block(p, diag.audio_diag.iter().cloned()));
+            }
+            peer_card.child(code_block(p, diag.logs.iter().cloned()))
         }))
         .into_any_element()
 }

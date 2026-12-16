@@ -177,6 +177,8 @@ pub struct MeshSnapshot {
     pub active_beam: Option<TransferProgressView>,
     pub recent_transfers: VecDeque<CompletedTransferView>,
     pub peer_diags: BTreeMap<String, PeerDiagReport>,
+    pub local_audio_diag: Vec<String>,
+    pub local_self_test: String,
     pub logs: VecDeque<String>,
 }
 
@@ -245,6 +247,12 @@ pub enum MeshCommand {
     RefreshAudioInventory,
     RefreshCameraInventory,
     SetWindowsDefaultMic(String),
+    SetLocalMicMode(MicShareMode),
+    RunLocalAudioAction(String),
+    SendRemoteAudioAction {
+        peer_id: String,
+        action: String,
+    },
     PrepareHelperUninstall {
         scope: crate::helpers_cleanup::HelperScope,
         done: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -375,6 +383,12 @@ enum InternalEvent {
     },
     PairFailed(String),
     AudioInventoryReady(AudioInventory),
+    AudioActionCompleted {
+        inv: Option<AudioInventory>,
+        diag_lines: Vec<String>,
+        self_test: Option<String>,
+        log_msg: Option<String>,
+    },
     CameraInventoryReady(CameraInventory),
     CameraTxFrameReady,
     LocalMicFrame(Vec<i16>),
@@ -1805,6 +1819,8 @@ fn run_coordinator_loop(
 
     let clipboard_worker = ClipboardWorker::spawn();
     let mut audio_inventory = AudioInventory::default();
+    let mut local_audio_diag: Vec<String> = Vec::new();
+    let mut local_self_test = String::new();
     if enable_live_io {
         let tx_inv = ev_tx.clone();
         let sht_inv = Arc::clone(&shutdown);
@@ -1813,15 +1829,23 @@ fn run_coordinator_loop(
             .name("winglide-audio-probe".into())
             .spawn(move || {
                 let mut prev: Option<AudioInventory> = None;
+                let mut prev_diag: Vec<String> = Vec::new();
                 while !sht_inv.load(Ordering::Relaxed) {
                     let peer_nm = shared_inv
                         .lock()
                         .ok()
                         .and_then(|st| st.config.peers.first().map(|p| p.display_name().to_string()));
                     let inv = audio_bridge::probe_audio_inventory_for_peer(peer_nm.as_deref());
-                    if prev.as_ref() != Some(&inv) {
+                    let diag_lines = audio_bridge::collect_audio_endpoint_diagnostics();
+                    if prev.as_ref() != Some(&inv) || prev_diag != diag_lines {
                         prev = Some(inv.clone());
-                        let _ = tx_inv.send(InternalEvent::AudioInventoryReady(inv));
+                        prev_diag = diag_lines.clone();
+                        let _ = tx_inv.send(InternalEvent::AudioActionCompleted {
+                            inv: Some(inv),
+                            diag_lines,
+                            self_test: None,
+                            log_msg: None,
+                        });
                     }
                     thread::sleep(Duration::from_millis(2500));
                 }
@@ -2562,6 +2586,55 @@ fn run_coordinator_loop(
                         let _ = tx_inv.send(InternalEvent::CameraInventoryReady(inv));
                     });
                 }
+                MeshCommand::SetLocalMicMode(mode) => {
+                    let mut st = shared.lock().unwrap();
+                    st.config.mic_share_mode = mode;
+                    let _ = st.config.save_to(&st.settings_path);
+                    st.log(format!("Local microphone sharing set to {}", mode.as_str()));
+                    last_diag_broadcast = Instant::now() - Duration::from_secs(10);
+                }
+                MeshCommand::RunLocalAudioAction(action) => {
+                    if action == "unmute_speaker" {
+                        drop(speaker_tx.take());
+                        let mut st = shared.lock().unwrap();
+                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                        let _ = st.config.save_to(&st.settings_path);
+                    } else if action == "repair_audio" {
+                        drop(mic_rx.take());
+                        mic_rx_last_attempt = None;
+                    }
+                    spawn_local_audio_action(&action, &ev_tx, false);
+                }
+                MeshCommand::SendRemoteAudioAction { peer_id, action } => {
+                    let mut st = shared.lock().unwrap();
+                    let resolved_pid = if peer_id.is_empty() {
+                        pick_shortcut_peer(&st)
+                            .or_else(|| st.config.peers.first().map(|p| p.id.clone()))
+                            .unwrap_or_default()
+                    } else {
+                        peer_id
+                    };
+                    let link_tx = st
+                        .out_links
+                        .get(&resolved_pid)
+                        .map(|l| l.tx.clone())
+                        .or_else(|| st.in_links.get(&resolved_pid).map(|l| l.tx.clone()));
+                    let pname = st
+                        .config
+                        .peers
+                        .iter()
+                        .find(|p| p.id == resolved_pid)
+                        .map(|p| p.display_name().to_string())
+                        .unwrap_or_else(|| "Remote Laptop".into());
+                    if let Some(tx) = link_tx {
+                        let _ = tx.send(WireMsg::RemoteAudioAction {
+                            action: action.clone(),
+                        });
+                        st.log(format!("Sent remote audio check/action '{action}' to {pname}"));
+                    } else {
+                        st.log(format!("Cannot run '{action}': {pname} is currently offline"));
+                    }
+                }
                 MeshCommand::PrepareHelperUninstall { scope, done } => {
                     if scope.virtual_mic {
                         // Drop live mic/speaker streams first so VB-Audio endpoints are released
@@ -3059,6 +3132,27 @@ fn run_coordinator_loop(
             match ev {
                 InternalEvent::AudioInventoryReady(inv) => {
                     audio_inventory = inv;
+                    last_diag_broadcast = Instant::now() - Duration::from_secs(10);
+                    dirty = true;
+                }
+                InternalEvent::AudioActionCompleted {
+                    inv,
+                    diag_lines,
+                    self_test,
+                    log_msg,
+                } => {
+                    if let Some(inv) = inv {
+                        audio_inventory = inv;
+                    }
+                    if !diag_lines.is_empty() {
+                        local_audio_diag = diag_lines;
+                    }
+                    if let Some(st_line) = self_test {
+                        local_self_test = st_line;
+                    }
+                    if let Some(msg) = log_msg {
+                        shared.lock().unwrap().log(msg);
+                    }
                     last_diag_broadcast = Instant::now() - Duration::from_secs(10);
                     dirty = true;
                 }
@@ -4410,6 +4504,19 @@ fn run_coordinator_loop(
                                 record_peer_diag(&st, &peer_id, report, &mut peer_diags);
                                 dirty = true;
                             }
+                            WireMsg::RemoteAudioAction { action } => {
+                                if action == "unmute_speaker" {
+                                    drop(speaker_tx.take());
+                                    st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                    let _ = st.config.save_to(&st.settings_path);
+                                } else if action == "repair_audio" {
+                                    drop(mic_rx.take());
+                                    mic_rx_last_attempt = None;
+                                }
+                                st.log(format!("Remote laptop requested audio action '{action}'"));
+                                spawn_local_audio_action(&action, &ev_tx, true);
+                                dirty = true;
+                            }
                             WireMsg::ReloadApp => {
                                 st.log("Connected laptop requested reload — restarting WinGlide…");
                                 drop(st);
@@ -4700,6 +4807,19 @@ fn run_coordinator_loop(
                                 }
                                 WireMsg::PeerDiag { report } => {
                                     record_peer_diag(&st, &peer_id, report, &mut peer_diags);
+                                    dirty = true;
+                                }
+                                WireMsg::RemoteAudioAction { action } => {
+                                    if action == "unmute_speaker" {
+                                        drop(speaker_tx.take());
+                                        st.config.speaker_share_mode = SpeakerShareMode::Off;
+                                        let _ = st.config.save_to(&st.settings_path);
+                                    } else if action == "repair_audio" {
+                                        drop(mic_rx.take());
+                                        mic_rx_last_attempt = None;
+                                    }
+                                    st.log(format!("Remote laptop requested audio action '{action}'"));
+                                    spawn_local_audio_action(&action, &ev_tx, true);
                                     dirty = true;
                                 }
                                 WireMsg::ReloadApp => {
@@ -6161,7 +6281,38 @@ fn run_coordinator_loop(
                         .unwrap_or_default(),
                     cameras: cams,
                     cam_input_source: st.config.cam_input_source.clone(),
-                    logs: st.logs.iter().rev().take(24).rev().cloned().collect(),
+                    mic_tx_level: mic_tx
+                        .as_ref()
+                        .map(|m| m.tx_level_pct.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    mic_rx_level: mic_rx
+                        .as_ref()
+                        .map(|(m, _, _)| m.rx_level_pct.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    mic_tx_error: mic_tx_error.clone(),
+                    speaker_tx_active: speaker_tx.is_some(),
+                    speaker_tx_local_muted: speaker_tx
+                        .as_ref()
+                        .is_some_and(|s| s.local_muted.load(Ordering::Relaxed)),
+                    speaker_tx_level: speaker_tx
+                        .as_ref()
+                        .map(|s| s.tx_level_pct.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    speaker_rx_active: speaker_rx.is_some(),
+                    speaker_rx_level: speaker_rx
+                        .as_ref()
+                        .map(|(s, _, _)| s.rx_level_pct.load(Ordering::Relaxed))
+                        .unwrap_or(0),
+                    speaker_error: speaker_error.clone(),
+                    cam_vcam_active: cam_vcam.lock().ok().is_some_and(|g| g.is_some()),
+                    cam_rx_active: {
+                        let rx_ms = cam_rx_last_at.load(Ordering::Relaxed);
+                        rx_ms > 0 && monotonic_ms().saturating_sub(rx_ms) <= 2500
+                    },
+                    cam_error: cam_error.clone(),
+                    audio_diag: local_audio_diag.clone(),
+                    last_self_test: local_self_test.clone(),
+                    logs: st.logs.iter().rev().take(40).rev().cloned().collect(),
                 };
                 for (_, tx) in targets {
                     let _ = tx.send(WireMsg::PeerDiag {
@@ -6559,6 +6710,8 @@ fn run_coordinator_loop(
                     snap.active_beam = active_beam.clone();
                     snap.recent_transfers = recent_transfers.clone();
                     snap.peer_diags = peer_diags.clone();
+                    snap.local_audio_diag = local_audio_diag.clone();
+                    snap.local_self_test = local_self_test.clone();
                     snap.logs = st.logs.clone();
                 }
             }
@@ -7164,6 +7317,43 @@ fn finalize_received_transfer(
     }
 }
 
+fn spawn_local_audio_action(action: &str, ev_tx: &Sender<InternalEvent>, from_remote: bool) {
+    let act = action.to_string();
+    let tx = ev_tx.clone();
+    let _ = thread::Builder::new()
+        .name("winglide-audio-action".into())
+        .spawn(move || {
+            let prefix = if from_remote { "Remote " } else { "" };
+            let (self_test, log_msg) = match act.as_str() {
+                "run_mic_selftest" => {
+                    let res = audio_bridge::run_vcable_loopback_selftest();
+                    (Some(res.clone()), Some(format!("{prefix}Mic Self-Test: {res}")))
+                }
+                "repair_audio" => {
+                    let res = audio_bridge::repair_vcable_audio_now();
+                    (None, Some(format!("{prefix}Audio Repair: {res}")))
+                }
+                "unmute_speaker" => {
+                    let msg = match audio_bridge::unmute_default_physical_speaker() {
+                        Ok(name) => format!("{prefix}Unmuted speaker '{name}'"),
+                        Err(e) => format!("{prefix}Unmute speaker failed: {e}"),
+                    };
+                    (None, Some(msg))
+                }
+                "refresh_diag" => (None, None),
+                other => (None, Some(format!("Unknown audio action '{other}'"))),
+            };
+            let inv = audio_bridge::probe_audio_inventory();
+            let diag_lines = audio_bridge::collect_audio_endpoint_diagnostics();
+            let _ = tx.send(InternalEvent::AudioActionCompleted {
+                inv: Some(inv),
+                diag_lines,
+                self_test,
+                log_msg,
+            });
+        });
+}
+
 fn record_peer_diag(
     st: &SharedCore,
     peer_id: &str,
@@ -7172,18 +7362,58 @@ fn record_peer_diag(
 ) {
     if let Some(dir) = st.settings_path.parent() {
         let mut text = format!(
-            "=== WinGlide Remote Peer Diagnostics: {} (v{}) ===\nMic Share Mode: {}\nMic TX Active: {} ({})\nMic RX Active: {} ({})\nOS Default Mic: {}\nVirtual Mic: {} (default={})\n\n--- Recent Remote Activity Log ---\n",
+            "=== WinGlide Remote Peer Diagnostics: {} (v{}) ===\n\
+             Mic Share Mode: {} | TX={} ({}, lvl={}) | RX={} ({}, lvl={}){}\n\
+             OS Default Mic: {} | Virtual Mic: {} (default={})\n\
+             Speaker: TX={} (muted={}, lvl={}) | RX={} ({}, lvl={}){}\n\
+             Webcam: VCam={} | RX={}{}\n",
             report.machine_name,
             report.version,
             report.mic_share_mode,
             report.mic_tx_active,
             report.mic_tx_device,
+            report.mic_tx_level,
             report.mic_rx_active,
             report.mic_rx_sink,
+            report.mic_rx_level,
+            if report.mic_tx_error.is_empty() {
+                String::new()
+            } else {
+                format!(" | mic_err={}", report.mic_tx_error)
+            },
             report.default_mic_name,
             report.virtual_mic_name.as_deref().unwrap_or("not installed"),
             report.virtual_mic_is_default,
+            report.speaker_tx_active,
+            report.speaker_tx_local_muted,
+            report.speaker_tx_level,
+            report.speaker_rx_active,
+            report.speaker_rx_sink,
+            report.speaker_rx_level,
+            if report.speaker_error.is_empty() {
+                String::new()
+            } else {
+                format!(" | spk_err={}", report.speaker_error)
+            },
+            report.cam_vcam_active,
+            report.cam_rx_active,
+            if report.cam_error.is_empty() {
+                String::new()
+            } else {
+                format!(" | cam_err={}", report.cam_error)
+            },
         );
+        if !report.last_self_test.is_empty() {
+            text.push_str(&format!("Last Self-Test: {}\n", report.last_self_test));
+        }
+        if !report.audio_diag.is_empty() {
+            text.push_str("\n--- Remote Audio Endpoints ---\n");
+            for ep in &report.audio_diag {
+                text.push_str(ep);
+                text.push('\n');
+            }
+        }
+        text.push_str("\n--- Recent Remote Activity Log ---\n");
         for l in &report.logs {
             text.push_str(l);
             text.push('\n');

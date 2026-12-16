@@ -869,6 +869,20 @@ fn main() {
         }
         return;
     }
+    if let Some(ipc_cmd) = args.iter().find_map(|a| a.strip_prefix("--ipc=")) {
+        use std::io::{Read, Write};
+        if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
+            let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = c.write_all(ipc_command(ipc_cmd).as_bytes());
+            let mut resp = String::new();
+            let _ = c.read_to_string(&mut resp);
+            print!("{resp}");
+        } else {
+            eprintln!("winglide is not running on 127.0.0.1:{ipc_port}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(mode_arg) = args.iter().find_map(|a| a.strip_prefix("--pull-mic=")) {
         use std::io::{Read, Write};
         if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", ipc_port)) {
@@ -1019,6 +1033,21 @@ fn main() {
                 } else if trimmed == "push-update" {
                     let _ = cmd_ipc.send(MeshCommand::PushUpdateToPeer(String::new()));
                     let _ = conn.write_all(b"ok: syncing binary to peer\n");
+                } else if let Some(mode_s) = trimmed.strip_prefix("send-mic ") {
+                    let mode = config::MicShareMode::from_str_lossy(mode_s.trim());
+                    let _ = cmd_ipc.send(MeshCommand::SetLocalMicMode(mode));
+                    let _ = conn.write_all(b"ok: updated local mic share mode\n");
+                } else if let Some(act) = trimmed.strip_prefix("local-action ") {
+                    let action = act.trim().to_string();
+                    let _ = cmd_ipc.send(MeshCommand::RunLocalAudioAction(action.clone()));
+                    let _ = conn.write_all(format!("ok: started local audio action '{action}'\n").as_bytes());
+                } else if let Some(act) = trimmed.strip_prefix("peer-action ") {
+                    let action = act.trim().to_string();
+                    let _ = cmd_ipc.send(MeshCommand::SendRemoteAudioAction {
+                        peer_id: String::new(),
+                        action: action.clone(),
+                    });
+                    let _ = conn.write_all(format!("ok: sent remote audio action '{action}'\n").as_bytes());
                 } else if let Some(mode_s) = trimmed.strip_prefix("pull-mic ") {
                     let mode = config::MicShareMode::from_str_lossy(mode_s.trim());
                     let _ = cmd_ipc.send(MeshCommand::RequestRemoteMic {
@@ -1431,14 +1460,12 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
                 "[14:20:02] Connected to Zephyrus-Center (v0.5+ LiveDrag & MicDiag)".into(),
                 "[14:20:03] Control Panel Default Mic active: WinGlide Mic (Zephyrus-Center)".into(),
             ],
+            ..Default::default()
         },
     );
 }
 
-fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> String {
-    let Ok(s) = snap_lock.read() else {
-        return "error: snapshot lock poisoned\n".into();
-    };
+pub fn format_both_pcs_report(s: &MeshSnapshot) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "=== WinGlide v{} Live Diagnostics: {} ({}:{}) ===\n",
@@ -1482,6 +1509,15 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         s.audio_inventory.virtual_mic_is_default,
         s.audio_inventory.detected_virtual_cable
     ));
+    if !s.local_self_test.is_empty() {
+        out.push_str(&format!("Local Mic Self-Test: {}\n", s.local_self_test));
+    }
+    if !s.local_audio_diag.is_empty() {
+        out.push_str("Local Audio Endpoints:\n");
+        for ep in &s.local_audio_diag {
+            out.push_str(&format!("  {ep}\n"));
+        }
+    }
     let cam_names: Vec<&str> = s
         .camera_inventory
         .devices
@@ -1600,20 +1636,41 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         }
         if let Some(d) = s.peer_diags.get(&p.id) {
             out.push_str(&format!(
-                "    [Remote Diag v{}] mic_mode={} tx={}({}) rx={}({}) default_mic='{}' virtual_mic={:?}(def={}) speakers={:?} mics={:?}\n",
+                "    [Remote Diag v{}] mic_mode={} tx={}({}, lvl={}) rx={}({}, lvl={}) spk_tx={}(muted={}, lvl={}) spk_rx={}({}, lvl={}) default_mic='{}' virtual_mic={:?}(def={}) speakers={:?} mics={:?}\n",
                 d.version,
                 d.mic_share_mode,
                 d.mic_tx_active,
                 d.mic_tx_device,
+                d.mic_tx_level,
                 d.mic_rx_active,
                 d.mic_rx_sink,
+                d.mic_rx_level,
+                d.speaker_tx_active,
+                d.speaker_tx_local_muted,
+                d.speaker_tx_level,
+                d.speaker_rx_active,
+                d.speaker_rx_sink,
+                d.speaker_rx_level,
                 d.default_mic_name,
                 d.virtual_mic_name,
                 d.virtual_mic_is_default,
                 d.physical_speakers,
                 d.physical_mics
             ));
-            for l in d.logs.iter().rev().take(8).rev() {
+            if !d.mic_tx_error.is_empty() || !d.speaker_error.is_empty() || !d.cam_error.is_empty()
+            {
+                out.push_str(&format!(
+                    "      remote-errors: mic='{}' spk='{}' cam='{}'\n",
+                    d.mic_tx_error, d.speaker_error, d.cam_error
+                ));
+            }
+            if !d.last_self_test.is_empty() {
+                out.push_str(&format!("      remote-selftest: {}\n", d.last_self_test));
+            }
+            for ep in &d.audio_diag {
+                out.push_str(&format!("      remote-audio: {ep}\n"));
+            }
+            for l in d.logs.iter().rev().take(20).rev() {
                 out.push_str(&format!("      remote-log: {l}\n"));
             }
         }
@@ -1623,6 +1680,13 @@ fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> Strin
         out.push_str(&format!("  {l}\n"));
     }
     out
+}
+
+fn format_live_diag(snap_lock: &Arc< std::sync::RwLock<MeshSnapshot> >) -> String {
+    let Ok(s) = snap_lock.read() else {
+        return "error: snapshot lock poisoned\n".into();
+    };
+    format_both_pcs_report(&s)
 }
 
 /// This run's control-port token, in the user's own data folder.

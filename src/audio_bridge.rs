@@ -1849,6 +1849,478 @@ fn ensure_vcable_endpoints_unmuted_full_volume() {
 #[cfg(not(windows))]
 fn ensure_vcable_endpoints_unmuted_full_volume() {}
 
+/// Collects compact diagnostic lines for every active VB-Audio / WinGlide endpoint and the current
+/// default physical speaker & microphone (zero forbidden `cpal` calls).
+#[cfg(windows)]
+pub fn collect_audio_endpoint_diagnostics() -> Vec<String> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows_core::PCWSTR;
+
+    let mut lines = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) else {
+            return lines;
+        };
+        let def_ren = en
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .ok()
+            .and_then(|d| {
+                let pw = d.GetId().ok()?;
+                let s = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                Some(s)
+            })
+            .unwrap_or_default();
+        let def_cap = en
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()
+            .and_then(|d| {
+                let pw = d.GetId().ok()?;
+                let s = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.0 as *const _));
+                Some(s)
+            })
+            .unwrap_or_default();
+
+        let render_eps = read_active_mmdevice_branch_from_registry(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+            "{0.0.0.00000000}",
+            &def_ren,
+        );
+        let capture_eps = read_active_mmdevice_branch_from_registry(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+            "{0.0.1.00000000}",
+            &def_cap,
+        );
+
+        let inspect = |flow: &str, branch: &str, ep: &CaptureEndpointInfo, out: &mut Vec<String>| {
+            if !ep.is_default && !ep.is_virtual_cable && !ep.is_winglide_cable {
+                return;
+            }
+            let wide: Vec<u16> = ep.id.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut ch = 0u16;
+            let mut rate = 0u32;
+            let mut vol_pct = -1i32;
+            let mut muted = false;
+            if let Ok(dev) = en.GetDevice(PCWSTR(wide.as_ptr())) {
+                if let Ok(ac) = dev.Activate::<IAudioClient>(CLSCTX_ALL, None)
+                    && let Ok(fmt_ptr) = ac.GetMixFormat()
+                    && !fmt_ptr.is_null()
+                {
+                    ch = (*fmt_ptr).nChannels;
+                    rate = (*fmt_ptr).nSamplesPerSec;
+                    CoTaskMemFree(Some(fmt_ptr as *const _));
+                }
+                if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+                    if let Ok(v) = vol.GetMasterVolumeLevelScalar() {
+                        vol_pct = (v * 100.0).round() as i32;
+                    }
+                    if let Ok(m) = vol.GetMute() {
+                        muted = m.as_bool();
+                    }
+                }
+            }
+            let pnp = endpoint_pnp_id_from_registry(branch, &ep.id).unwrap_or_default();
+            let mut tags = Vec::new();
+            if ep.is_default {
+                tags.push("default");
+            }
+            if ep.is_winglide_cable || ep.is_virtual_cable {
+                tags.push("vcable");
+            }
+            let tag_str = tags.join(",");
+            out.push(format!(
+                "{flow} [{tag_str}] '{}' ch={ch} rate={rate}Hz vol={vol_pct}% muted={muted}{}",
+                ep.name,
+                if pnp.is_empty() {
+                    String::new()
+                } else {
+                    format!(" pnp={pnp}")
+                }
+            ));
+        };
+
+        for ep in &render_eps {
+            inspect("RENDER", "Render", ep, &mut lines);
+        }
+        for ep in &capture_eps {
+            inspect("CAPTURE", "Capture", ep, &mut lines);
+        }
+    }
+    lines
+}
+
+#[cfg(not(windows))]
+pub fn collect_audio_endpoint_diagnostics() -> Vec<String> {
+    Vec::new()
+}
+
+/// Explicitly unmutes Windows' current default physical playback speaker (never touches virtual
+/// cables) and returns its friendly name.
+#[cfg(windows)]
+pub fn unmute_default_physical_speaker() -> Result<String, String> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows_core::GUID;
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let en = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+        let dev = en
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("No default playback speaker: {e}"))?;
+        let pw = dev
+            .GetId()
+            .map_err(|e| format!("GetId: {e}"))?;
+        let id = pw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        let render_eps = read_active_mmdevice_branch_from_registry(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+            "{0.0.0.00000000}",
+            &id,
+        );
+        let name = render_eps
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(&id))
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "Default Speaker".into());
+        let vol = dev
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .map_err(|e| format!("IAudioEndpointVolume: {e}"))?;
+        vol.SetMute(false, &GUID::zeroed())
+            .map_err(|e| format!("SetMute(false): {e}"))?;
+        Ok(name)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn unmute_default_physical_speaker() -> Result<String, String> {
+    Err("Supported on Windows only".into())
+}
+
+/// Non-elevated live audio repair: unmutes & sets 100% volume on VB-Cable Render/Capture, hides
+/// any `16ch` or duplicate `WinGlide Internal Audio Pipe` endpoints, and restores physical
+/// speakers if VB-Cable hijacked Default Output.
+#[cfg(windows)]
+pub fn repair_vcable_audio_now() -> String {
+    use windows::Win32::Media::Audio::{
+        IMMDeviceEnumerator, MMDeviceEnumerator, eCommunications, eConsole, eMultimedia, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    };
+
+    ensure_vcable_endpoints_unmuted_full_volume();
+    let mut render_roles = [String::new(), String::new(), String::new()];
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            for (i, role) in [eConsole, eMultimedia, eCommunications].into_iter().enumerate() {
+                if let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, role)
+                    && let Ok(pw) = dev.GetId()
+                {
+                    render_roles[i] = pw.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(pw.0 as *const _));
+                }
+            }
+        }
+    }
+    restore_physical_speaker_if_vcable_hijacked(&render_roles);
+    let diag = collect_audio_endpoint_diagnostics();
+    let vc_render = diag.iter().filter(|l| l.starts_with("RENDER ") && l.contains("vcable")).count();
+    let vc_cap = diag.iter().filter(|l| l.starts_with("CAPTURE ") && l.contains("vcable")).count();
+    format!(
+        "Repaired VB-Cable audio (unmuted 100%, hid duplicate/16ch pipes: {vc_render} active render pipe, {vc_cap} active virtual mic)"
+    )
+}
+
+#[cfg(not(windows))]
+pub fn repair_vcable_audio_now() -> String {
+    "Supported on Windows only".into()
+}
+
+/// Runs a 450 ms silent-to-room WASAPI loopback self-test directly from the live stereo
+/// `WinGlide Internal Audio Pipe` (Render) into `WinGlide Mic` (Capture) using a 440 Hz tone
+/// (never touches physical speakers) and returns an exact PASS/FAIL diagnostic verdict.
+#[cfg(windows)]
+pub fn run_vcable_loopback_selftest() -> String {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient, IAudioClient,
+        IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree,
+    };
+    use windows_core::PCWSTR;
+
+    ensure_vcable_endpoints_unmuted_full_volume();
+    let render_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
+        "{0.0.0.00000000}",
+        "",
+    );
+    let capture_eps = read_active_mmdevice_branch_from_registry(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
+        "{0.0.1.00000000}",
+        "",
+    );
+    let Some(cap_ep) = capture_eps.iter().find(|e| e.is_winglide_cable) else {
+        return "FAIL: No active WinGlide Mic (VB-Audio Capture) endpoint found".into();
+    };
+    let cap_pnp = endpoint_pnp_id_from_registry("Capture", &cap_ep.id);
+
+    let vc_renders: Vec<&CaptureEndpointInfo> = render_eps
+        .iter()
+        .filter(|e| {
+            let l = e.name.to_ascii_lowercase();
+            e.is_virtual_cable && !l.contains("voicemeeter") && !l.contains("steam")
+        })
+        .collect();
+    if vc_renders.is_empty() {
+        return format!(
+            "FAIL: No active VB-Audio Render pipe found for '{}'",
+            cap_ep.name
+        );
+    }
+
+    // Prefer stereo (`<= 2ch`) Render endpoint on the exact same PnP instance as `WinGlide Mic`.
+    let ren_ep = vc_renders
+        .iter()
+        .copied()
+        .find(|e| {
+            let ch_ok = endpoint_mix_channels(&e.id).is_some_and(|c| c > 0 && c <= 2);
+            let pnp_ok = cap_pnp.as_deref().is_some_and(|cp| {
+                endpoint_pnp_id_from_registry("Render", &e.id)
+                    .is_some_and(|rp| rp.eq_ignore_ascii_case(cp))
+            });
+            ch_ok && pnp_ok && !e.name.to_ascii_lowercase().contains("16ch")
+        })
+        .or_else(|| {
+            vc_renders
+                .iter()
+                .copied()
+                .find(|e| endpoint_mix_channels(&e.id).is_some_and(|c| c > 0 && c <= 2))
+        })
+        .unwrap_or(vc_renders[0]);
+
+    let result: Result<String, String> = (|| unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let en = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .map_err(|e| format!("MMDeviceEnumerator: {e}"))?;
+
+        let ren_w: Vec<u16> = ren_ep.id.encode_utf16().chain(std::iter::once(0)).collect();
+        let cap_w: Vec<u16> = cap_ep.id.encode_utf16().chain(std::iter::once(0)).collect();
+        let ren_dev = en
+            .GetDevice(PCWSTR(ren_w.as_ptr()))
+            .map_err(|e| format!("GetDevice(render): {e}"))?;
+        let cap_dev = en
+            .GetDevice(PCWSTR(cap_w.as_ptr()))
+            .map_err(|e| format!("GetDevice(capture): {e}"))?;
+
+        let (ren_vol, ren_muted) = ren_dev
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .ok()
+            .map(|v| {
+                (
+                    (v.GetMasterVolumeLevelScalar().unwrap_or(0.0) * 100.0).round() as i32,
+                    v.GetMute().map(|m| m.as_bool()).unwrap_or(false),
+                )
+            })
+            .unwrap_or((-1, false));
+        let (cap_vol, cap_muted) = cap_dev
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .ok()
+            .map(|v| {
+                (
+                    (v.GetMasterVolumeLevelScalar().unwrap_or(0.0) * 100.0).round() as i32,
+                    v.GetMute().map(|m| m.as_bool()).unwrap_or(false),
+                )
+            })
+            .unwrap_or((-1, false));
+
+        let rac = ren_dev
+            .Activate::<IAudioClient>(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate render IAudioClient: {e}"))?;
+        let cac = cap_dev
+            .Activate::<IAudioClient>(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate capture IAudioClient: {e}"))?;
+
+        let r_fmt = rac
+            .GetMixFormat()
+            .map_err(|e| format!("Render GetMixFormat: {e}"))?;
+        let c_fmt = cac
+            .GetMixFormat()
+            .map_err(|e| {
+                CoTaskMemFree(Some(r_fmt as *const _));
+                format!("Capture GetMixFormat: {e}")
+            })?;
+
+        let r_ch = (*r_fmt).nChannels.max(1) as usize;
+        let r_rate = (*r_fmt).nSamplesPerSec.max(8_000);
+        let r_bits = (*r_fmt).wBitsPerSample;
+        let c_ch = (*c_fmt).nChannels.max(1) as usize;
+        let c_rate = (*c_fmt).nSamplesPerSec.max(8_000);
+        let c_bits = (*c_fmt).wBitsPerSample;
+
+        let init_r = rac.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, r_fmt, None);
+        let init_c = cac.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, c_fmt, None);
+        CoTaskMemFree(Some(r_fmt as *const _));
+        CoTaskMemFree(Some(c_fmt as *const _));
+
+        init_r.map_err(|e| format!("Render Initialize ({r_ch}ch@{r_rate}Hz): {e}"))?;
+        init_c.map_err(|e| format!("Capture Initialize ({c_ch}ch@{c_rate}Hz): {e}"))?;
+
+        let r_buf_sz = rac
+            .GetBufferSize()
+            .map_err(|e| format!("GetBufferSize: {e}"))?;
+        let r_client = rac
+            .GetService::<IAudioRenderClient>()
+            .map_err(|e| format!("GetService IAudioRenderClient: {e}"))?;
+        let c_client = cac
+            .GetService::<IAudioCaptureClient>()
+            .map_err(|e| format!("GetService IAudioCaptureClient: {e}"))?;
+
+        cac.Start().map_err(|e| format!("Capture Start: {e}"))?;
+        rac.Start().map_err(|e| format!("Render Start: {e}"))?;
+
+        let mut phase = 0.0f64;
+        let mut max_peak = 0.0f32;
+        let mut captured_frames = 0u64;
+
+        for _ in 0..28 {
+            if let Ok(pad) = rac.GetCurrentPadding() {
+                let avail = r_buf_sz.saturating_sub(pad);
+                if avail > 0
+                    && let Ok(ptr) = r_client.GetBuffer(avail)
+                {
+                    if r_bits == 32 {
+                        let slice = std::slice::from_raw_parts_mut(
+                            ptr as *mut f32,
+                            (avail as usize) * r_ch,
+                        );
+                        for frame in slice.chunks_mut(r_ch) {
+                            let s = (0.4 * phase.sin()) as f32;
+                            phase += std::f64::consts::TAU * 440.0 / (r_rate as f64);
+                            frame.fill(s);
+                        }
+                    } else if r_bits == 16 {
+                        let slice = std::slice::from_raw_parts_mut(
+                            ptr as *mut i16,
+                            (avail as usize) * r_ch,
+                        );
+                        for frame in slice.chunks_mut(r_ch) {
+                            let s = (0.4 * phase.sin() * 32767.0) as i16;
+                            phase += std::f64::consts::TAU * 440.0 / (r_rate as f64);
+                            frame.fill(s);
+                        }
+                    }
+                    let _ = r_client.ReleaseBuffer(avail, 0);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            while let Ok(pkt) = c_client.GetNextPacketSize() {
+                if pkt == 0 {
+                    break;
+                }
+                let mut p_data = std::ptr::null_mut();
+                let mut n_frames = 0u32;
+                let mut flags = 0u32;
+                if c_client
+                    .GetBuffer(&mut p_data, &mut n_frames, &mut flags, None, None)
+                    .is_ok()
+                {
+                    let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                    if !silent && !p_data.is_null() && n_frames > 0 {
+                        if c_bits == 32 {
+                            let samples = std::slice::from_raw_parts(
+                                p_data as *const f32,
+                                (n_frames as usize) * c_ch,
+                            );
+                            for &v in samples {
+                                max_peak = max_peak.max(v.abs());
+                            }
+                        } else if c_bits == 16 {
+                            let samples = std::slice::from_raw_parts(
+                                p_data as *const i16,
+                                (n_frames as usize) * c_ch,
+                            );
+                            for &v in samples {
+                                max_peak = max_peak.max((v as f32 / 32768.0).abs());
+                            }
+                        }
+                    }
+                    captured_frames += n_frames as u64;
+                    let _ = c_client.ReleaseBuffer(n_frames);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        let _ = rac.Stop();
+        let _ = cac.Stop();
+        let peak_pct = (max_peak * 100.0).round() as u32;
+        if max_peak >= 0.05 {
+            Ok(format!(
+                "PASS: VB-Cable loopback OK (peak={peak_pct}%, {captured_frames} frames, '{}' {r_ch}ch@{r_rate}Hz vol={ren_vol}% muted={ren_muted} -> '{}' {c_ch}ch@{c_rate}Hz vol={cap_vol}% muted={cap_muted}; active_pipes={})",
+                ren_ep.name,
+                cap_ep.name,
+                vc_renders.len()
+            ))
+        } else {
+            Ok(format!(
+                "FAIL: VB-Cable silent (peak={peak_pct}%, {captured_frames} frames, '{}' {r_ch}ch@{r_rate}Hz vol={ren_vol}% muted={ren_muted} -> '{}' {c_ch}ch@{c_rate}Hz vol={cap_vol}% muted={cap_muted}; active_pipes={})",
+                ren_ep.name,
+                cap_ep.name,
+                vc_renders.len()
+            ))
+        }
+    })();
+
+    match result {
+        Ok(s) => s,
+        Err(e) => format!("FAIL: {e}"),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_vcable_loopback_selftest() -> String {
+    "FAIL: Supported on Windows only".into()
+}
+
 #[cfg(windows)]
 fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureEndpointInfo> {
     read_active_mmdevice_branch_from_registry(
