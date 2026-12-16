@@ -3,12 +3,32 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// `println!`, `print!` and `eprintln!` that never panic when nobody reads the output: a shell does
+// not wait for a GUI program, so the pipe it handed over may already be closed (see `cli_out`).
+// Defined before the `mod` lines below so that every module can use them.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        let _ = $crate::cli_out::out_line(&format!($($arg)*));
+    }};
+}
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        let _ = $crate::cli_out::out_text(&format!($($arg)*));
+    }};
+}
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        let _ = $crate::cli_out::err_line(&format!($($arg)*));
+    }};
+}
+
 mod app_views;
 mod audio_bridge;
 mod audio_check;
 mod cam_bridge;
 mod cam_pacing;
 mod canvas;
+mod cli_out;
 mod clipboard_sync;
 mod config;
 mod crypto;
@@ -355,7 +375,7 @@ pub fn show_main_window(cx: &mut App) {
             cx.global_mut::<MainWindow>().0 = Some(h);
             cx.activate(true);
         }
-        Err(e) => eprintln!("winglide: failed to open window: {e}"),
+        Err(e) => errln!("winglide: failed to open window: {e}"),
     }
 }
 
@@ -643,17 +663,7 @@ fn install_panic_logger() {
             .copied()
             .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
             .unwrap_or("panic");
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            % 86_400;
-        let line = format!(
-            "[{:02}:{:02}:{:02}] CRASH PANIC on thread '{thread}' at {loc}: {msg}\n",
-            secs / 3600,
-            (secs % 3600) / 60,
-            secs % 60
-        );
+        let line = crash_log_line(&thread, &loc, msg);
         let dir = config::data_dir();
         let _ = std::fs::create_dir_all(&dir);
         for name in ["winglide.log", "winglide-crash.log"] {
@@ -667,6 +677,14 @@ fn install_panic_logger() {
         }
         default_hook(info);
     }));
+}
+
+/// The line the panic logger appends to winglide.log and winglide-crash.log, stamped like every
+/// other line of winglide.log: local date, time and UTC offset. Until 16 Dec 2026 (v0.10.15) it
+/// carried a bare UTC clock time, so a crash read in India looked 5 h 30 min older than it was.
+fn crash_log_line(thread: &str, loc: &str, msg: &str) -> String {
+    let (_, disk_stamp) = config::log_stamps();
+    format!("{disk_stamp} CRASH PANIC on thread '{thread}' at {loc}: {msg}\n")
 }
 
 fn cli_flag_value(args: &[String], prefix: &str) -> Option<String> {
@@ -700,7 +718,7 @@ fn main() {
     win_input::enable_per_monitor_dpi_awareness();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("winglide {}", env!("CARGO_PKG_VERSION"));
+        outln!("winglide {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     // Admin Input Helper: SYSTEM service + per-session agent that reach UAC prompts, the lock
@@ -721,11 +739,11 @@ fn main() {
         if args.iter().any(|a| a == flag) {
             match action() {
                 Ok(msg) => {
-                    println!("{msg}");
+                    outln!("{msg}");
                     std::process::exit(0);
                 }
                 Err(e) => {
-                    eprintln!("{e}");
+                    errln!("{e}");
                     secure_input::app_log(format!("{flag} failed: {e}"));
                     std::process::exit(1);
                 }
@@ -743,11 +761,11 @@ fn main() {
             vbcable_temp.as_deref(),
         ) {
             Ok(report) => {
-                println!("{}", report.summary_line());
+                outln!("{}", report.summary_line());
                 std::process::exit(if report.ok { 0 } else { 1 });
             }
             Err(e) => {
-                eprintln!("{e}");
+                errln!("{e}");
                 secure_input::app_log(format!("helper uninstall failed: {e}"));
                 std::process::exit(1);
             }
@@ -773,14 +791,14 @@ fn main() {
     if args.iter().any(|a| a == "--cam-probe" || a == "--cam-probe=capture") {
         let capture = args.iter().any(|a| a == "--cam-probe=capture");
         let inv = cam_bridge::enumerate_cameras();
-        println!(
+        outln!(
             "Cameras: {} | vcam_registered={} | vcam_dll_available={}",
             inv.devices.len(),
             inv.vcam_registered,
             inv.vcam_dll_available
         );
         for (i, d) in inv.devices.iter().enumerate() {
-            println!("  [{i}] {} ({})", d.friendly_name, d.symbolic_link);
+            outln!("  [{i}] {} ({})", d.friendly_name, d.symbolic_link);
         }
         if capture {
             let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -796,7 +814,7 @@ fn main() {
                 }
             }) {
                 Ok(stream) => {
-                    println!("Opened '{}' — capturing briefly…", stream.device_name);
+                    outln!("Opened '{}' — capturing briefly…", stream.device_name);
                     let start = Instant::now();
                     while start.elapsed() < Duration::from_secs(3)
                         && count.load(Ordering::Relaxed) < 5
@@ -806,22 +824,22 @@ fn main() {
                     let got = count.load(Ordering::Relaxed);
                     let info = last_info.lock().map(|g| g.clone()).unwrap_or_default();
                     drop(stream);
-                    println!("Captured {got} frame(s) and closed camera cleanly: {info}");
+                    outln!("Captured {got} frame(s) and closed camera cleanly: {info}");
                 }
-                Err(e) => eprintln!("Capture failed: {e}"),
+                Err(e) => errln!("Capture failed: {e}"),
             }
         }
         return;
     }
     if args.iter().any(|a| a == "--speaker-probe") {
         let inv = audio_bridge::probe_audio_inventory();
-        println!(
+        outln!(
             "Physical Speakers ({}): default='{}'",
             inv.physical_speakers.len(),
             inv.default_speaker_name
         );
         for (i, d) in inv.physical_speakers.iter().enumerate() {
-            println!("  [{i}] {d}");
+            outln!("  [{i}] {d}");
         }
         let packets = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let p2 = Arc::clone(&packets);
@@ -841,20 +859,20 @@ fn main() {
                 let muted = stream.local_muted.load(Ordering::Relaxed);
                 let mode = stream.capture_mode.clone();
                 drop(stream);
-                println!(
+                outln!(
                     "Loopback OK ({mode}) | local_muted_while_active={muted} | packets={} | max_peak={} | unmuted cleanly on drop",
                     packets.load(Ordering::Relaxed),
                     max_peak.load(Ordering::Relaxed)
                 );
             }
-            Err(e) => eprintln!("Loopback failed: {e}"),
+            Err(e) => errln!("Loopback failed: {e}"),
         }
         match audio_bridge::SpeakerPlayoutStream::start("default", 100) {
             Ok(p) => {
-                println!("Playout OK on '{}'", p.sink_name);
+                outln!("Playout OK on '{}'", p.sink_name);
                 drop(p);
             }
-            Err(e) => eprintln!("Playout failed: {e}"),
+            Err(e) => errln!("Playout failed: {e}"),
         }
         return;
     }
@@ -864,10 +882,10 @@ fn main() {
             let _ = c.write_all(ipc_command("reload-all").as_bytes());
             let mut resp = String::new();
             let _ = c.read_to_string(&mut resp);
-            println!("{resp}");
+            outln!("{resp}");
         } else {
             config::spawn_self_restart(true);
-            println!("Started WinGlide.");
+            outln!("Started WinGlide.");
         }
         return;
     }
@@ -878,9 +896,9 @@ fn main() {
             let _ = c.write_all(ipc_command(ipc_cmd).as_bytes());
             let mut resp = String::new();
             let _ = c.read_to_string(&mut resp);
-            print!("{resp}");
+            out!("{resp}");
         } else {
-            eprintln!("winglide is not running on 127.0.0.1:{ipc_port}");
+            errln!("winglide is not running on 127.0.0.1:{ipc_port}");
             std::process::exit(1);
         }
         return;
@@ -891,9 +909,9 @@ fn main() {
             let _ = c.write_all(ipc_command(&format!("pull-mic {mode_arg}")).as_bytes());
             let mut resp = String::new();
             let _ = c.read_to_string(&mut resp);
-            println!("{resp}");
+            outln!("{resp}");
         } else {
-            eprintln!("winglide is not running on 127.0.0.1:{ipc_port}");
+            errln!("winglide is not running on 127.0.0.1:{ipc_port}");
         }
         return;
     }
@@ -938,7 +956,7 @@ fn main() {
     if !demo_mode
         && let Err(e) = start_win32_capture_thread(Arc::clone(&capture_ctl), cap_tx)
     {
-        eprintln!("winglide warning: {e}");
+        errln!("winglide warning: {e}");
     }
 
     let settings_path = if demo_mode {
@@ -1710,15 +1728,49 @@ fn run_cli_diagnostics(ipc_port: u16) {
         let mut resp = String::new();
         let _ = stream.read_to_string(&mut resp);
         if !resp.trim().is_empty() {
-            print!("{resp}");
+            out!("{resp}");
             return;
         }
     }
-    println!(
+    outln!(
         "Live WinGlide v0.5.0+ IPC responder not answering on 127.0.0.1:{ipc_port} (older build or stopped)."
     );
     let log_file = config::data_dir().join("winglide.log");
     if let Ok(txt) = std::fs::read_to_string(&log_file) {
-        println!("--- Disk Log ({}) ---\n{txt}", log_file.display());
+        outln!("--- Disk Log ({}) ---\n{txt}", log_file.display());
+    }
+}
+
+#[cfg(test)]
+mod crash_log_tests {
+    /// `2026-12-16 12:43:48 +05:30`: digits where the pattern has `d`, a sign where it has `s`.
+    fn is_disk_stamp(s: &str) -> bool {
+        const PATTERN: &str = "dddd-dd-dd dd:dd:dd sdd:dd";
+        s.len() == PATTERN.len()
+            && s.chars().zip(PATTERN.chars()).all(|(c, p)| match p {
+                'd' => c.is_ascii_digit(),
+                's' => c == '+' || c == '-',
+                _ => c == p,
+            })
+    }
+
+    #[test]
+    fn a_crash_line_has_the_local_date_and_zone_like_every_other_log_line() {
+        let line = super::crash_log_line("main", r"src\main.rs:703:9", "failed printing to stdout");
+        let stamp = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .map(|(stamp, _)| stamp)
+            .unwrap_or("");
+        assert!(is_disk_stamp(stamp), "the crash line's stamp is not dated and zoned: {line}");
+        // The same zone as the stamp on every other line of winglide.log.
+        let (_, disk) = crate::config::log_stamps();
+        assert_eq!(&stamp[20..], &disk[21..27], "crash line {line:?} vs log stamp {disk:?}");
+        assert!(
+            line.ends_with(
+                "] CRASH PANIC on thread 'main' at src\\main.rs:703:9: failed printing to stdout\n"
+            ),
+            "{line}"
+        );
     }
 }

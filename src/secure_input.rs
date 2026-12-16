@@ -1068,7 +1068,7 @@ mod native {
     /// `winglide.exe --input-agent`: started by the service, never by hand.
     pub fn run_agent() -> i32 {
         if !is_local_system() {
-            eprintln!("--input-agent is started by the WinGlide Input Helper service");
+            errln!("--input-agent is started by the WinGlide Input Helper service");
             return 5;
         }
         let Some(session) = current_session() else {
@@ -1198,7 +1198,7 @@ mod native {
         if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
             let e = last_error();
             if e == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
-                eprintln!("--input-service is started by Windows (service {SERVICE_NAME})");
+                errln!("--input-service is started by Windows (service {SERVICE_NAME})");
             }
             return e as i32;
         }
@@ -1701,21 +1701,21 @@ mod native {
     /// sees; with `--escape`, presses Esc on the secure desktop through the helper (dismissing a
     /// UAC prompt as "No"), proving it can reach it.
     pub fn run_probe(secs: u64, escape: bool) -> i32 {
-        println!(
+        outln!(
             "WinGlide Admin Input probe for {secs}s (status: {:?})",
             helper_status()
         );
         let helper = match connect_agent() {
             Ok(f) => {
-                println!("helper: connected (protocol v{PROTO_VERSION})");
+                outln!("helper: connected (protocol v{PROTO_VERSION})");
                 Some(f)
             }
             Err(ConnectError::NotRunning) => {
-                println!("helper: not running");
+                outln!("helper: not running");
                 None
             }
             Err(ConnectError::Refused(why)) => {
-                println!("helper: refused: {why}");
+                outln!("helper: refused: {why}");
                 None
             }
         };
@@ -1772,7 +1772,7 @@ mod native {
                     Err(e) => helper_view = format!("error {e}"),
                 }
             }
-            println!(
+            outln!(
                 "t={:>4.1}s input desktop={desk:<22} direct GetCursorPos={direct_cursor:<18} direct SendInput={direct_send:<16} helper: {helper_view}",
                 start.elapsed().as_secs_f32()
             );
@@ -1801,7 +1801,7 @@ mod native {
                     })
                     .and_then(|_| read_reply(f));
                 match probe_move {
-                    Ok(r) => println!(
+                    Ok(r) => outln!(
                         "helper: SetCursor(200,200) + SendInput move (+150,+90) on the {} desktop -> cursor ({}, {}), expected (350, 290): {}",
                         if r.secure_desktop { "SECURE" } else { "normal" },
                         r.x,
@@ -1812,7 +1812,7 @@ mod native {
                             "MISMATCH"
                         }
                     ),
-                    Err(e) => println!("helper: move probe failed: {e}"),
+                    Err(e) => outln!("helper: move probe failed: {e}"),
                 }
                 moved = true;
                 last_escape = Some(Instant::now() - Duration::from_millis(700));
@@ -1839,7 +1839,7 @@ mod native {
                 }
                 escapes += 1;
                 last_escape = Some(Instant::now());
-                println!("helper: pressed Esc on the secure desktop (#{escapes})");
+                outln!("helper: pressed Esc on the secure desktop (#{escapes})");
             }
             std::thread::sleep(Duration::from_millis(150));
         }
