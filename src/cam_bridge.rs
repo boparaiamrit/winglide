@@ -153,7 +153,8 @@ pub fn run_vcam_register_elevated() -> Result<(), String> {
         .encode_utf16()
         .flat_map(|u| u.to_le_bytes())
         .collect();
-    let encoded = crate::crypto::b64_encode(&utf16_bytes);
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16_bytes);
     let launcher = format!(
         "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{encoded}'"
     );

@@ -921,6 +921,13 @@ pub fn run_elevated_uninstall(
                             stale_keys.len(),
                             details.trim()
                         ));
+                        if removed_n == 0 {
+                            report.warnings.push(
+                                "Found stale WinGlide Mic registry keys but Windows kept them locked; restart Windows to clear them"
+                                    .into(),
+                            );
+                            report.reboot_recommended = true;
+                        }
                     }
                     Err(e) => {
                         push_log(&format!("WARN: stale MMDevices purge error: {e}"));
@@ -1468,12 +1475,14 @@ Write-Output "PURGED_COUNT=$removed"
 "#
     );
 
-    let utf16: Vec<u8> = script
-        .encode_utf16()
-        .flat_map(|u| u.to_le_bytes())
-        .collect();
-    let encoded = crate::crypto::b64_encode(&utf16);
-    let (_code, out) = run_hidden_cmd(
+    let script_path = std::env::temp_dir().join(format!(
+        "winglide-purge-mmdevices-{}.ps1",
+        std::process::id()
+    ));
+    std::fs::write(&script_path, &script)
+        .map_err(|e| format!("Could not write MMDevices purge script: {e}"))?;
+    let script_str = script_path.to_string_lossy().into_owned();
+    let res = run_hidden_cmd(
         Path::new("powershell.exe"),
         &[
             "-NoProfile",
@@ -1481,15 +1490,20 @@ Write-Output "PURGED_COUNT=$removed"
             "Bypass",
             "-WindowStyle",
             "Hidden",
-            "-EncodedCommand",
-            &encoded,
+            "-File",
+            &script_str,
         ],
-    )?;
+    );
+    let _ = std::fs::remove_file(&script_path);
+    let (code, out) = res?;
     let count = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("PURGED_COUNT="))
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(0);
+    if code != 0 && count == 0 {
+        return Err(format!("PowerShell exited {code}: {}", out.trim()));
+    }
     Ok((count, out))
 }
 
@@ -1777,5 +1791,25 @@ Manufacturer Name:          VB-Audio Software\r\n";
             !src.contains("\"trash-2\""),
             "gpui-kit-assets 0.10.0 uses 'trash', not 'trash-2'"
         );
+    }
+
+    #[test]
+    fn powershell_encoded_commands_never_use_url_safe_no_pad_base64() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(&src_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let full = std::fs::read_to_string(&path).unwrap();
+            let prod = full.split("#[cfg(test)]").next().unwrap_or(&full);
+            if prod.contains("-EncodedCommand") {
+                assert!(
+                    !prod.contains("crypto::b64_encode"),
+                    "{} passes URL_SAFE_NO_PAD base64 to PowerShell -EncodedCommand",
+                    path.display()
+                );
+            }
+        }
     }
 }
