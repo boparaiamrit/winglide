@@ -46,6 +46,8 @@ pub struct RepairFindings {
     pub apps_still_muted: Vec<String>,
     pub vb_pipes: usize,
     pub vb_mics: usize,
+    /// VB-Cable pipes Repair found off and turned back on, by name.
+    pub pipes_turned_on: Vec<String>,
 }
 
 /// One line for the log and the UI. It says "Audio OK" only when nothing is left wrong, and never
@@ -73,10 +75,22 @@ pub fn repair_summary(f: &RepairFindings) -> String {
             f.apps_still_muted.join(", ")
         ));
     }
+    if f.vb_mics > 0 && f.vb_pipes == 0 {
+        wrong.push(
+            "WinGlide Mic has no pipe to play into, so the other laptop's microphone is silent (VB-Cable's CABLE Input is off)"
+                .into(),
+        );
+    }
     if !f.apps_unmuted.is_empty() {
         notes.push(format!(
             "unmuted in the volume mixer: {}",
             f.apps_unmuted.join(", ")
+        ));
+    }
+    if !f.pipes_turned_on.is_empty() {
+        notes.push(format!(
+            "turned the shared-mic pipe back on: {}",
+            f.pipes_turned_on.join(", ")
         ));
     }
     notes.push(format!(
@@ -238,6 +252,37 @@ mod tests {
         ] {
             assert!(!repair_summary(&f).contains("Repaired"));
         }
+    }
+
+    #[test]
+    fn a_shared_mic_with_no_pipe_is_still_wrong() {
+        // 17 Dec 2026, 09:25: Repair found WinGlide Mic and no pipe, and noted "VB-Cable: 0 pipe"
+        // as if all was well. The mic heard nothing.
+        let f = RepairFindings {
+            vb_pipes: 0,
+            ..ok_findings()
+        };
+        let s = repair_summary(&f);
+        assert!(s.starts_with("Still wrong"), "{s}");
+        assert!(s.contains("WinGlide Mic has no pipe"), "{s}");
+        // No VB-Cable at all is not a fault of the speaker: nothing is shared.
+        let none = RepairFindings {
+            vb_pipes: 0,
+            vb_mics: 0,
+            ..ok_findings()
+        };
+        assert!(repair_summary(&none).starts_with("Audio OK"));
+    }
+
+    #[test]
+    fn a_pipe_turned_back_on_is_named() {
+        let f = RepairFindings {
+            pipes_turned_on: vec!["CABLE Input".into()],
+            ..ok_findings()
+        };
+        let s = repair_summary(&f);
+        assert!(s.starts_with("Audio OK"), "{s}");
+        assert!(s.contains("turned the shared-mic pipe back on: CABLE Input"), "{s}");
     }
 
     #[test]

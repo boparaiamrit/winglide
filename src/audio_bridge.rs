@@ -1701,8 +1701,99 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
 #[cfg(not(windows))]
 fn populate_windows_capture_endpoints(_inv: &mut AudioInventory, _peer_name: Option<&str>) {}
 
+/// Puts VB-Cable's playback endpoints right (`vb_pipes::plan`): `CABLE In 16ch` off, the pipe
+/// WinGlide Mic hears through on, a pipe of another VB-Cable driver device off, and `CABLE Input`
+/// given a name nobody mistakes for speakers. Only VB-Cable's own endpoints: until 16 Dec 2026 this
+/// hid any virtual device with more than two channels, which took in SteelSeries Sonar and NVIDIA's.
+/// Returns the names of the pipes it turned back on.
 #[cfg(windows)]
-fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
+fn tidy_vb_cable_pipes() -> Vec<String> {
+    use crate::vb_pipes::{PipeKind, Shown, pipe_kind, plan};
+
+    let mut pipes = read_vb_cable_render_pipes();
+    for ep in &mut pipes {
+        if ep.shown == Shown::On && pipe_kind(ep) != PipeKind::Wide {
+            ep.channels = endpoint_mix_channels(&ep.id);
+        }
+    }
+    let p = plan(&pipes, read_winglide_mic().as_ref());
+    let find = |id: &str| pipes.iter().find(|e| e.id.eq_ignore_ascii_case(id));
+    let name_of = |id: &str| match find(id) {
+        Some(e) if !e.desc.is_empty() => e.desc.clone(),
+        _ => "an unnamed VB-Cable endpoint".to_string(),
+    };
+
+    for id in &p.hide {
+        let why = match find(id) {
+            Some(e) if pipe_kind(e) == PipeKind::Wide => "VB-Cable's 16-channel endpoint".to_string(),
+            Some(e) => format!(
+                "a pipe of another VB-Cable driver device ({}), not WinGlide Mic's",
+                e.pnp.as_deref().unwrap_or("?")
+            ),
+            None => "VB-Cable endpoint".to_string(),
+        };
+        let ok = try_set_endpoint_visibility(id, false);
+        log_pipe_change(id, "off", ok, &format!("turned off '{}' ({id}): {why}", name_of(id)));
+    }
+    let mut turned_on = Vec::new();
+    if let Some(id) = &p.show {
+        let ok = try_set_endpoint_visibility(id, true);
+        log_pipe_change(
+            id,
+            "on",
+            ok,
+            &format!(
+                "turned '{}' ({id}) back on: WinGlide Mic hears the other laptop through it",
+                name_of(id)
+            ),
+        );
+        if ok {
+            turned_on.push(name_of(id));
+        }
+    }
+    if let Some(id) = &p.rename {
+        let _ = try_rename_endpoint_via_policy_config(
+            id,
+            "WinGlide Audio Bridge",
+            Some("Internal — Keep Real Speakers Selected"),
+        );
+    }
+    turned_on
+}
+
+/// One line in winglide.log for each endpoint WinGlide turns off or on. The same change for the
+/// same endpoint is written again only after a minute: one that fails, or that something else
+/// keeps undoing, would otherwise repeat on every audio scan.
+#[cfg(windows)]
+fn log_pipe_change(id: &str, action: &str, ok: bool, what: &str) {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static LAST: OnceLock<Mutex<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    let key = format!("{action}:{ok}");
+    {
+        let mut last = LAST
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((k, at)) = last.get(id)
+            && *k == key
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return;
+        }
+        last.insert(id.to_string(), (key, Instant::now()));
+    }
+    crate::secure_input::app_log(format!(
+        "Audio pipes: {what}{}",
+        if ok { "" } else { " (Windows refused)" }
+    ));
+}
+
+/// Returns the names of VB-Cable pipes it turned back on (`tidy_vb_cable_pipes`).
+#[cfg(windows)]
+fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) -> Vec<String> {
     use windows::Win32::Media::Audio::{
         IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
     };
@@ -1710,70 +1801,13 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     };
 
+    // First, so the endpoints read below are the ones Windows has after it.
+    let turned_on = tidy_vb_cable_pipes();
     if render_roles.iter().all(|s| s.is_empty()) {
-        return;
+        return turned_on;
     }
-    let render_eps = read_active_mmdevice_branch_from_registry(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render",
-        "{0.0.0.00000000}",
-        &render_roles[0],
-    );
-    // Clean up VB-Cable playback clutter in `System > Sound > Output`:
-    // 1. Hide `CABLE In 16ch` completely (`SetEndpointVisibility(0)`) — detected both by name AND
-    //    by mix-format channel count (`> 2ch`) so even a renamed 16ch pipe is disabled.
-    // 2. If duplicate active `WinGlide Internal Audio Pipe` endpoints exist (e.g. leftover from a
-    //    reinstall before reboot), keep ONLY the single stereo endpoint matching the active
-    //    `WinGlide Mic` PnP instance and hide any extras!
-    // 3. Give `CABLE Input` a clear internal name (`WinGlide Audio Bridge`) so users never mistake it for Speakers!
-    // Only VB-Cable's own endpoints: until 16 Dec 2026 this hid any `is_virtual_cable` device with
-    // more than two channels, which took in SteelSeries Sonar and NVIDIA's virtual devices.
-    let mut active_stereo_vcables: Vec<String> = Vec::new();
-    for ep in &render_eps {
-        if !ep.is_vb_cable {
-            continue;
-        }
-        let lower = ep.name.to_ascii_lowercase();
-        let is_16ch = lower.contains("16ch")
-            || endpoint_mix_channels(&ep.id).is_some_and(|ch| ch > 2);
-        if is_16ch {
-            let _ = try_set_endpoint_visibility(&ep.id, false);
-        } else {
-            if lower.starts_with("cable input") {
-                let _ = try_rename_endpoint_via_policy_config(
-                    &ep.id,
-                    "WinGlide Audio Bridge",
-                    Some("Internal — Keep Real Speakers Selected"),
-                );
-            }
-            active_stereo_vcables.push(ep.id.clone());
-        }
-    }
-    if active_stereo_vcables.len() > 1 {
-        let cap_eps = read_active_mmdevice_branch_from_registry(
-            r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture",
-            "{0.0.1.00000000}",
-            "",
-        );
-        let live_cap_pnp = cap_eps
-            .iter()
-            .find(|c| c.is_winglide_cable)
-            .and_then(|c| endpoint_pnp_id_from_registry("Capture", &c.id));
-        let keep_id = live_cap_pnp
-            .as_deref()
-            .and_then(|pnp| {
-                active_stereo_vcables.iter().find(|rid| {
-                    endpoint_pnp_id_from_registry("Render", rid)
-                        .is_some_and(|rp| rp.eq_ignore_ascii_case(pnp))
-                })
-            })
-            .cloned()
-            .unwrap_or_else(|| active_stereo_vcables[0].clone());
-        for rid in &active_stereo_vcables {
-            if !rid.eq_ignore_ascii_case(&keep_id) {
-                let _ = try_set_endpoint_visibility(rid, false);
-            }
-        }
-    }
+    let render_eps =
+        read_active_mmdevice_branch_from_registry(MMDEVICES_RENDER, "{0.0.0.00000000}", &render_roles[0]);
 
     // Hijacked means Windows plays into VB-Cable's pipe. A user who picked another virtual device
     // (Sonar, VoiceMeeter) as their speaker chose it, and is left on it.
@@ -1784,7 +1818,7 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
                 .any(|ep| ep.id.eq_ignore_ascii_case(rid) && ep.is_vb_cable)
     });
     if !any_role_hijacked {
-        return;
+        return turned_on;
     }
     // A renamed pipe (`Speakers (Internal - Keep Real Speakers Selected)`) has no cable keyword in
     // its name, so it is ruled out by `is_vb_cable` as well.
@@ -1841,6 +1875,7 @@ fn restore_physical_speaker_if_vcable_hijacked(render_roles: &[String; 3]) {
             break;
         }
     }
+    turned_on
 }
 
 #[cfg(windows)]
@@ -2436,8 +2471,9 @@ fn render_endpoint_muted(endpoint_id: &str) -> Option<bool> {
 pub fn repair_vcable_audio_now() -> String {
     use crate::audio_check::{RepairFindings, repair_summary};
 
+    // The pipe first, so a pipe turned back on is unmuted and at full volume too.
+    let pipes_turned_on = restore_physical_speaker_if_vcable_hijacked(&current_render_roles());
     ensure_vcable_endpoints_unmuted_full_volume();
-    restore_physical_speaker_if_vcable_hijacked(&current_render_roles());
     let (apps_unmuted, apps_still_muted) = unmute_app_sessions();
 
     let roles = current_render_roles();
@@ -2470,6 +2506,7 @@ pub fn repair_vcable_audio_now() -> String {
             .iter()
             .filter(|e| e.is_vb_cable || e.is_winglide_cable)
             .count(),
+        pipes_turned_on,
     })
 }
 
@@ -2740,27 +2777,46 @@ fn read_active_mmdevice_captures_from_registry(default_id: &str) -> Vec<CaptureE
 }
 
 #[cfg(windows)]
-fn read_active_mmdevice_branch_from_registry(
-    reg_branch: &str,
-    prefix: &str,
-    default_id: &str,
-) -> Vec<CaptureEndpointInfo> {
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_SZ, RegCloseKey, RegEnumKeyExW,
-        RegOpenKeyExW, RegQueryValueExW,
-    };
+const MMDEVICES_RENDER: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
+#[cfg(windows)]
+const MMDEVICES_CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+/// `PKEY_Device_DeviceDesc`: the endpoint's own name (`CABLE Input`).
+#[cfg(windows)]
+const PKEY_ENDPOINT_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+/// The device's name: Windows 11's friendly subtitle (`,26`, e.g. `Razer Seiren V3 Mini`), else
+/// the controller's (`,6`, e.g. `VB-Audio Virtual Cable`).
+#[cfg(windows)]
+const PKEY_DEVICE_NAMES: [&str; 2] = [
+    "{b3f8fa53-0004-438e-9003-51a46e139bfc},26",
+    "{b3f8fa53-0004-438e-9003-51a46e139bfc},6",
+];
+/// The driver device the endpoint belongs to (`{1}.ROOT\MEDIA\0002`).
+#[cfg(windows)]
+const PKEY_DRIVER_DEVICE: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2";
+/// `PKEY_AudioEndpoint_FormFactor`.
+#[cfg(windows)]
+const PKEY_FORM_FACTOR: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0";
 
-    fn wide_nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+#[cfg(windows)]
+fn reg_wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
-    unsafe fn query_sz(hkey: HKEY, val_name: &str) -> Option<String> {
+/// An endpoint's `Properties` key under `MMDevices`, open for reading.
+#[cfg(windows)]
+struct MmProps(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(windows)]
+impl MmProps {
+    /// A text property, trimmed; `None` when it is missing or empty.
+    fn sz(&self, val_name: &str) -> Option<String> {
+        use windows_sys::Win32::System::Registry::{REG_SZ, RegQueryValueExW};
+        let vn = reg_wide_nul(val_name);
         unsafe {
-            let vn = wide_nul(val_name);
             let mut ty: u32 = 0;
             let mut cb: u32 = 0;
             if RegQueryValueExW(
-                hkey,
+                self.0,
                 vn.as_ptr(),
                 std::ptr::null(),
                 &mut ty,
@@ -2774,7 +2830,7 @@ fn read_active_mmdevice_branch_from_registry(
             }
             let mut buf = vec![0u16; (cb as usize) / 2 + 1];
             if RegQueryValueExW(
-                hkey,
+                self.0,
                 vn.as_ptr(),
                 std::ptr::null(),
                 &mut ty,
@@ -2790,12 +2846,47 @@ fn read_active_mmdevice_branch_from_registry(
         }
     }
 
-    let mut out = Vec::new();
-    let base_path = wide_nul(reg_branch);
+    /// A number property.
+    fn dword(&self, val_name: &str) -> Option<u32> {
+        use windows_sys::Win32::System::Registry::{REG_DWORD, RegQueryValueExW};
+        let vn = reg_wide_nul(val_name);
+        let mut value: u32 = 0;
+        let mut ty: u32 = 0;
+        let mut cb = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                self.0,
+                vn.as_ptr(),
+                std::ptr::null(),
+                &mut ty,
+                &mut value as *mut u32 as *mut u8,
+                &mut cb,
+            )
+        };
+        (rc == 0 && ty == REG_DWORD).then_some(value)
+    }
+
+    fn device_name(&self) -> String {
+        PKEY_DEVICE_NAMES
+            .iter()
+            .find_map(|k| self.sz(k))
+            .unwrap_or_default()
+    }
+}
+
+/// Calls `visit` with the key name (`{guid}`), `DeviceState` and `Properties` of every endpoint
+/// under `HKLM\<reg_branch>` that has them, on or off.
+#[cfg(windows)]
+fn for_each_mmdevice_endpoint(reg_branch: &str, mut visit: impl FnMut(&str, u32, &MmProps)) {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    let base_path = reg_wide_nul(reg_branch);
     unsafe {
         let mut root_key: HKEY = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, base_path.as_ptr(), 0, KEY_READ, &mut root_key) != 0 {
-            return out;
+            return;
         }
         let mut idx = 0u32;
         loop {
@@ -2817,67 +2908,112 @@ fn read_active_mmdevice_branch_from_registry(
             idx += 1;
             let guid_str = String::from_utf16_lossy(&sub_buf[..sub_len as usize]);
             let mut ep_key: HKEY = std::ptr::null_mut();
-            let sub_w = wide_nul(&guid_str);
-            if RegOpenKeyExW(root_key, sub_w.as_ptr(), 0, KEY_READ, &mut ep_key) == 0 {
-                let mut state: u32 = 0;
-                let mut st_ty: u32 = 0;
-                let mut st_cb = std::mem::size_of::<u32>() as u32;
-                let st_name = wide_nul("DeviceState");
-                let ok_state = RegQueryValueExW(
-                    ep_key,
-                    st_name.as_ptr(),
-                    std::ptr::null(),
-                    &mut st_ty,
-                    &mut state as *mut u32 as *mut u8,
-                    &mut st_cb,
-                ) == 0
-                    && st_ty == REG_DWORD
-                    && state == 1;
-
-                if ok_state {
-                    let mut prop_key: HKEY = std::ptr::null_mut();
-                    let prop_w = wide_nul("Properties");
-                    if RegOpenKeyExW(ep_key, prop_w.as_ptr(), 0, KEY_READ, &mut prop_key) == 0 {
-                        let desc = query_sz(prop_key, "{a45c254e-df1c-4efd-8020-67d146a850e0},2")
-                            .unwrap_or_else(|| "Microphone".into());
-                        // Prefer Windows 11 Sound's USB/Hardware Friendly Subtitle (`,26`, e.g. `Razer Seiren V3 Mini`)
-                        // over the generic Intel SST controller string (`,6`)!
-                        let iface = query_sz(prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},26")
-                            .or_else(|| {
-                                query_sz(prop_key, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6")
-                            })
-                            .unwrap_or_default();
-                        RegCloseKey(prop_key);
-
-                        let full_name = if iface.is_empty() || desc.contains(&iface) {
-                            desc.clone()
-                        } else {
-                            format!("{desc} ({iface})")
-                        };
-                        let full_id = format!("{prefix}.{guid_str}");
-                        let is_default = !default_id.is_empty()
-                            && full_id.eq_ignore_ascii_case(default_id);
-                        let is_virtual_cable = is_virtual_cable_name(&full_name);
-                        let is_winglide_cable =
-                            crate::mic_default::is_winglide_cable_capture(&desc, &iface);
-                        let is_vb_cable =
-                            crate::audio_check::is_vb_cable_endpoint(&desc, &iface);
-                        out.push(CaptureEndpointInfo {
-                            id: full_id,
-                            name: full_name,
-                            is_default,
-                            is_virtual_cable,
-                            is_winglide_cable,
-                            is_vb_cable,
-                        });
-                    }
-                }
-                RegCloseKey(ep_key);
+            let sub_w = reg_wide_nul(&guid_str);
+            if RegOpenKeyExW(root_key, sub_w.as_ptr(), 0, KEY_READ, &mut ep_key) != 0 {
+                continue;
             }
+            let mut state: u32 = 0;
+            let mut st_ty: u32 = 0;
+            let mut st_cb = std::mem::size_of::<u32>() as u32;
+            let st_name = reg_wide_nul("DeviceState");
+            let ok_state = RegQueryValueExW(
+                ep_key,
+                st_name.as_ptr(),
+                std::ptr::null(),
+                &mut st_ty,
+                &mut state as *mut u32 as *mut u8,
+                &mut st_cb,
+            ) == 0
+                && st_ty == REG_DWORD;
+            if ok_state {
+                let mut prop_key: HKEY = std::ptr::null_mut();
+                let prop_w = reg_wide_nul("Properties");
+                if RegOpenKeyExW(ep_key, prop_w.as_ptr(), 0, KEY_READ, &mut prop_key) == 0 {
+                    visit(&guid_str, state, &MmProps(prop_key));
+                    RegCloseKey(prop_key);
+                }
+            }
+            RegCloseKey(ep_key);
         }
         RegCloseKey(root_key);
     }
+}
+
+#[cfg(windows)]
+fn read_active_mmdevice_branch_from_registry(
+    reg_branch: &str,
+    prefix: &str,
+    default_id: &str,
+) -> Vec<CaptureEndpointInfo> {
+    let mut out = Vec::new();
+    for_each_mmdevice_endpoint(reg_branch, |guid_str, state, props| {
+        if state != crate::vb_pipes::DEVICE_STATE_ACTIVE {
+            return;
+        }
+        let desc = props
+            .sz(PKEY_ENDPOINT_NAME)
+            .unwrap_or_else(|| "Microphone".into());
+        let iface = props.device_name();
+        let full_name = if iface.is_empty() || desc.contains(&iface) {
+            desc.clone()
+        } else {
+            format!("{desc} ({iface})")
+        };
+        let full_id = format!("{prefix}.{guid_str}");
+        let is_default = !default_id.is_empty() && full_id.eq_ignore_ascii_case(default_id);
+        out.push(CaptureEndpointInfo {
+            id: full_id,
+            is_virtual_cable: is_virtual_cable_name(&full_name),
+            is_winglide_cable: crate::mic_default::is_winglide_cable_capture(&desc, &iface),
+            is_vb_cable: crate::audio_check::is_vb_cable_endpoint(&desc, &iface),
+            name: full_name,
+            is_default,
+        });
+    });
     out
+}
+
+/// VB-Cable's playback endpoints, on and off, with what the driver says about each. The live
+/// endpoint list leaves out the ones that are off, and those are the ones to turn back on.
+#[cfg(windows)]
+fn read_vb_cable_render_pipes() -> Vec<crate::vb_pipes::PipeEndpoint> {
+    let mut out = Vec::new();
+    for_each_mmdevice_endpoint(MMDEVICES_RENDER, |guid_str, state, props| {
+        let Some(shown) = crate::vb_pipes::shown_from_device_state(state) else {
+            return;
+        };
+        // No fallback name: an endpoint Windows has not named yet must read as unknown.
+        let desc = props.sz(PKEY_ENDPOINT_NAME).unwrap_or_default();
+        let iface = props.device_name();
+        if !crate::audio_check::is_vb_cable_endpoint(&desc, &iface) {
+            return;
+        }
+        out.push(crate::vb_pipes::PipeEndpoint {
+            id: format!("{{0.0.0.00000000}}.{guid_str}"),
+            desc,
+            iface,
+            pnp: props.sz(PKEY_DRIVER_DEVICE),
+            shown,
+            channels: None,
+            form_factor: props.dword(PKEY_FORM_FACTOR),
+        });
+    });
+    out
+}
+
+/// WinGlide's microphone (`vb_pipes::winglide_mic`), from VB-Cable's recording endpoints that are on.
+#[cfg(windows)]
+fn read_winglide_mic() -> Option<crate::vb_pipes::WinGlideMic> {
+    let mics: Vec<crate::vb_pipes::MicEndpoint> =
+        read_active_mmdevice_branch_from_registry(MMDEVICES_CAPTURE, "{0.0.1.00000000}", "")
+            .into_iter()
+            .filter(|c| c.is_winglide_cable)
+            .map(|c| crate::vb_pipes::MicEndpoint {
+                pnp: endpoint_pnp_id_from_registry("Capture", &c.id),
+                name: c.name,
+            })
+            .collect();
+    crate::vb_pipes::winglide_mic(&mics)
 }
 
 /// Rename `CABLE Output` -> `WinGlide Mic (<Peer>)` (`Shared Laptop Microphone`) live via
@@ -3213,7 +3349,48 @@ pub fn provision_named_control_panel_mic(remote_computer_name: &str) -> Result<S
         format!("WinGlide Mic ({})", clean_peer.trim())
     };
     let log_file = crate::config::data_dir().join("mic-provision.log");
-    let log_str = log_file.to_string_lossy().replace('\'', "''");
+    let ps_script = mic_provision_script(&log_file.to_string_lossy(), &label, may_restart, &playing);
+
+    let script_path = std::env::temp_dir().join("winglide-provision-mic.ps1");
+    std::fs::write(&script_path, ps_script)
+        .map_err(|e| format!("Failed to write setup script: {e}"))?;
+
+    let launch_cmd = format!(
+        "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"'",
+        script_path.display()
+    );
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &launch_cmd])
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("Failed to launch Control Panel mic setup: {e}"))?;
+
+    Ok(label)
+}
+
+/// The install script's rule for each of VB-Cable's playback endpoints that is on, the same as
+/// `vb_pipes::pipe_kind` and `vb_pipes::plan`. It decides one endpoint at a time, so the order
+/// Windows lists them in cannot matter, and it never turns off an endpoint it cannot name. Until
+/// 17 Dec 2026 the script kept the first pipe it met and turned off the rest, so an endpoint whose
+/// name Windows had not written yet could be kept in place of `CABLE Input`.
+const PIPE_ACTION_PS: &str = r#"function Get-PipeAction([string]$iface, [string]$desc, $formFactor, [string]$pnp, [string]$micPnp) {
+    $byWinGlide = ($iface -match 'Keep Real Speakers Selected') -or ($desc -match '^\s*(WinGlide Internal Audio Pipe|WinGlide Audio Bridge)')
+    $isVbCable = $byWinGlide -or ($iface -match '^\s*VB-Audio Virtual Cable\s*$') -or ($desc -match '^\s*CABLE In')
+    if (-not $isVbCable) { return 'other' }
+    if (($desc -replace '\s', '') -match '16ch') { return 'hide-16ch' }
+    # A WinGlide name counts only where the driver does not call the endpoint a line output
+    # (form factor 2), which is what CABLE In 16ch is.
+    $isPipe = ($desc -match '^\s*CABLE Input') -or ($byWinGlide -and ($formFactor -ne 2))
+    if (-not $isPipe) { return 'unknown' }
+    if ($micPnp -and $pnp -and ($pnp -ne $micPnp)) { return 'hide-other-device' }
+    return 'label'
+}"#;
+
+/// The elevated script that installs VB-Cable and names its endpoints, with its log file, the
+/// microphone's label, whether it may restart Windows audio and the apps playing now filled in.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mic_provision_script(log_file: &str, label: &str, may_restart: bool, playing: &[String]) -> String {
+    let log_str = log_file.replace('\'', "''");
     let label_esc = label.replace('\'', "''");
 
     let template = r#"$ErrorActionPreference = 'Stop'
@@ -3342,6 +3519,8 @@ public static class WinGlidePriv {
         }
     }
 
+    __PIPE_ACTION_FUNCTION__
+
     function Apply-FriendlyNames {
         $vm = Find-VirtualMic
         $vmPnp = $null
@@ -3355,31 +3534,31 @@ public static class WinGlidePriv {
             Write-Step "Renamed Capture $($vm.PSChildName) -> '$targetLabel' (Shared Laptop Microphone)"
         }
 
-        $keptPrimaryPipe = $false
+        # VB-Cable's endpoints only, one at a time (Get-PipeAction): none is turned off for its
+        # place in the list, and none whose name Windows has not written yet.
         Get-ChildItem $renRoot -ErrorAction SilentlyContinue | ForEach-Object {
-            $st = (Get-ItemProperty -Path $_.PSPath -Name 'DeviceState' -ErrorAction SilentlyContinue).DeviceState
+            $ep = $_
+            $st = (Get-ItemProperty -Path $ep.PSPath -Name 'DeviceState' -ErrorAction SilentlyContinue).DeviceState
             if ($st -ne 1) { return }
-            $rp = Join-Path $_.PSPath 'Properties'
+            $rp = Join-Path $ep.PSPath 'Properties'
             $rn1 = (Get-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},6'
             $rn2 = (Get-ItemProperty -Path $rp -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -ErrorAction SilentlyContinue).'{a45c254e-df1c-4efd-8020-67d146a850e0},2'
             $rPnp = (Get-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},2' -ErrorAction SilentlyContinue).'{b3f8fa53-0004-438e-9003-51a46e139bfc},2'
-            # VB-Cable's pipe only. 'VB-Audio|Virtual Cable|Internal' also took in VoiceMeeter and any
-            # device whose name says Internal (a laptop's own speakers), which this renames or disables.
-            if (($rn1 -match '^\s*VB-Audio Virtual Cable\s*$|Keep Real Speakers Selected') -or ($rn2 -match '^\s*(CABLE In|WinGlide Internal Audio Pipe|WinGlide Audio Bridge)')) {
-                $isDuplicateOr16ch = ($rn2 -match '16 ?ch') -or ($vmPnp -and $rPnp -and ($rPnp -ne $vmPnp)) -or $keptPrimaryPipe
-                if ($isDuplicateOr16ch) {
-                    $renBase = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($_.PSChildName)"
-                    Grant-RegKeyAccess $renBase
-                    Set-ItemProperty -Path $_.PSPath -Name 'DeviceState' -Value 268435457 -Type DWord
-                    Write-Step "Disabled duplicate/16ch endpoint '$rn2' ($($_.PSChildName))"
-                } else {
-                    $keptPrimaryPipe = $true
-                    $renSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($_.PSChildName)\Properties"
-                    Grant-RegKeyAccess $renSub
-                    Set-ItemProperty -Path $rp -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -Value 'WinGlide Internal Audio Pipe'
-                    Set-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -Value 'Internal — Keep Real Speakers Selected'
-                    Write-Step "Relabeled Render $($_.PSChildName) -> 'WinGlide Internal Audio Pipe'"
-                }
+            $rFf = (Get-ItemProperty -Path $rp -Name '{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0' -ErrorAction SilentlyContinue).'{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0'
+            $action = Get-PipeAction $rn1 $rn2 $rFf $rPnp $vmPnp
+            if ($action -eq 'hide-16ch' -or $action -eq 'hide-other-device') {
+                $renBase = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($ep.PSChildName)"
+                Grant-RegKeyAccess $renBase
+                Set-ItemProperty -Path $ep.PSPath -Name 'DeviceState' -Value 268435457 -Type DWord
+                Write-Step "Disabled '$rn2' ($($ep.PSChildName), $rPnp): $action"
+            } elseif ($action -eq 'label') {
+                $renSub = "SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\$($ep.PSChildName)\Properties"
+                Grant-RegKeyAccess $renSub
+                Set-ItemProperty -Path $rp -Name '{a45c254e-df1c-4efd-8020-67d146a850e0},2' -Value 'WinGlide Internal Audio Pipe'
+                Set-ItemProperty -Path $rp -Name '{b3f8fa53-0004-438e-9003-51a46e139bfc},6' -Value 'Internal — Keep Real Speakers Selected'
+                Write-Step "Relabeled Render $($ep.PSChildName) -> 'WinGlide Internal Audio Pipe'"
+            } elseif ($action -eq 'unknown') {
+                Write-Step "Left VB-Cable endpoint $($ep.PSChildName) as it is: not known yet which one it is ('$rn2', form factor $rFf)"
             }
         }
     }
@@ -3403,27 +3582,12 @@ public static class WinGlidePriv {
 }
 "#;
 
-    let ps_script = template
+    template
+        .replace("__PIPE_ACTION_FUNCTION__", PIPE_ACTION_PS)
         .replace("__LOG_FILE__", &log_str)
         .replace("__TARGET_LABEL__", &label_esc)
         .replace("__MAY_RESTART_AUDIO__", if may_restart { "true" } else { "false" })
-        .replace("__PLAYING_NOW__", &playing.join(", ").replace('\'', "''"));
-
-    let script_path = std::env::temp_dir().join("winglide-provision-mic.ps1");
-    std::fs::write(&script_path, ps_script)
-        .map_err(|e| format!("Failed to write setup script: {e}"))?;
-
-    let launch_cmd = format!(
-        "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"'",
-        script_path.display()
-    );
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &launch_cmd])
-        .creation_flags(0x0800_0000)
-        .spawn()
-        .map_err(|e| format!("Failed to launch Control Panel mic setup: {e}"))?;
-
-    Ok(label)
+        .replace("__PLAYING_NOW__", &playing.join(", ").replace('\'', "''"))
 }
 
 /// `Start` of the VB-Cable driver's service, `None` when it is not installed.
@@ -3501,6 +3665,96 @@ mod tests {
             "these calls make audiodg.exe leak handles:\n{}",
             hits.join("\n")
         );
+    }
+
+    /// The install script decides each VB-Cable playback endpoint the way the app does
+    /// (`vb_pipes`). Run in the Windows PowerShell the script runs in.
+    #[cfg(windows)]
+    #[test]
+    fn the_install_script_decides_each_endpoint_like_the_app() {
+        use crate::vb_pipes::{PipeEndpoint, PipeKind, Shown, pipe_kind};
+
+        let script = mic_provision_script(r"C:\x\mic-provision.log", "WinGlide Mic (PEER)", false, &[]);
+        assert!(!script.contains("keptPrimaryPipe"), "no endpoint is kept for its place in the list");
+        assert!(
+            script.contains("Get-PipeAction $rn1 $rn2 $rFf $rPnp $vmPnp"),
+            "Apply-FriendlyNames asks Get-PipeAction"
+        );
+        let start = script
+            .find("function Get-PipeAction")
+            .expect("the script defines Get-PipeAction");
+        let end = start + script[start..].find("\n}").expect("Get-PipeAction ends") + 2;
+        let function = &script[start..end];
+
+        const DEV: &str = r"{1}.ROOT\MEDIA\0002";
+        const OLD: &str = r"{1}.ROOT\MEDIA\0000";
+        // iface, desc, form factor, device, WinGlide Mic's device, what the script does
+        let cases: &[(&str, &str, Option<u32>, &str, &str, &str)] = &[
+            ("VB-Audio Virtual Cable", "CABLE In 16ch", Some(2), DEV, DEV, "hide-16ch"),
+            ("VB-Audio Virtual Cable", "CABLE In 16 Ch", None, DEV, DEV, "hide-16ch"),
+            ("VB-Audio Virtual Cable", "CABLE Input", Some(1), DEV, DEV, "label"),
+            ("VB-Audio Virtual Cable", "CABLE Input", Some(2), DEV, DEV, "label"),
+            // Mid-install, before Windows has written the names (17 Dec 2026).
+            ("VB-Audio Virtual Cable", "", None, DEV, DEV, "unknown"),
+            ("VB-Audio Virtual Cable", "", Some(2), DEV, DEV, "unknown"),
+            ("Internal - Keep Real Speakers Selected", "WinGlide Audio Bridge", Some(1), DEV, DEV, "label"),
+            ("Internal - Keep Real Speakers Selected", "WinGlide Internal Audio Pipe", Some(2), DEV, DEV, "unknown"),
+            ("VB-Audio Virtual Cable", "CABLE Input", Some(1), OLD, DEV, "hide-other-device"),
+            ("VB-Audio Virtual Cable", "CABLE Input", Some(1), OLD, "", "label"),
+            ("Realtek(R) Audio", "Speakers", Some(1), "x", DEV, "other"),
+            ("Realtek(R) Audio", "Internal Speakers", Some(1), "x", DEV, "other"),
+            ("VB-Audio VoiceMeeter VAIO", "VoiceMeeter Input", Some(1), "x", DEV, "other"),
+        ];
+
+        let tmp = std::env::temp_dir();
+        let script_path = tmp.join(format!("winglide-provision-check-{}.ps1", std::process::id()));
+        let cases_path = tmp.join(format!("winglide-pipe-action-{}.ps1", std::process::id()));
+        std::fs::write(&script_path, &script).unwrap();
+        // The whole script parses, then the rule answers every case.
+        let mut ps = format!(
+            "$errs = $null\n[void][System.Management.Automation.Language.Parser]::ParseFile('{}', [ref]$null, [ref]$errs)\n\"parse errors: $($errs.Count)\"\n$errs | ForEach-Object {{ $_.Message }}\n{function}\n",
+            script_path.display()
+        );
+        for (iface, desc, ff, dev, mic, _) in cases {
+            let ff = ff.map_or("$null".to_string(), |f| f.to_string());
+            ps.push_str(&format!("Get-PipeAction '{iface}' '{desc}' {ff} '{dev}' '{mic}'\n"));
+        }
+        std::fs::write(&cases_path, &ps).unwrap();
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&cases_path)
+            .output();
+        let _ = std::fs::remove_file(&cases_path);
+        let _ = std::fs::remove_file(&script_path);
+        let out = out.expect("powershell.exe runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let got: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let mut want: Vec<&str> = vec!["parse errors: 0"];
+        want.extend(cases.iter().map(|c| c.5));
+        assert_eq!(got, want, "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+        // And the app reads every one of them the same way.
+        for (iface, desc, ff, dev, _, action) in cases {
+            if *action == "other" {
+                assert!(!crate::audio_check::is_vb_cable_endpoint(desc, iface), "{desc} / {iface}");
+                continue;
+            }
+            let ep = PipeEndpoint {
+                id: "{0.0.0.00000000}.{x}".into(),
+                desc: (*desc).into(),
+                iface: (*iface).into(),
+                pnp: Some((*dev).into()),
+                shown: Shown::On,
+                channels: None,
+                form_factor: *ff,
+            };
+            let kind = match *action {
+                "hide-16ch" => PipeKind::Wide,
+                "unknown" => PipeKind::Unknown,
+                _ => PipeKind::Stereo,
+            };
+            assert_eq!(pipe_kind(&ep), kind, "{desc} / {iface} / {ff:?}");
+        }
     }
 
     #[test]

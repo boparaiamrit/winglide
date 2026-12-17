@@ -7,10 +7,10 @@
 ; while keeping paired laptop tokens in %LOCALAPPDATA%\winglide.
 
 #ifndef AppVersion
-  #define AppVersion "0.10.16"
+  #define AppVersion "0.10.17"
 #endif
 #ifndef OutputName
-  #define OutputName "winglide-v0.10.16-windows-x64-setup"
+  #define OutputName "winglide-v0.10.17-windows-x64-setup"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\target\release"

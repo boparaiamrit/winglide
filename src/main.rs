@@ -49,6 +49,7 @@ mod stream_health;
 mod tray;
 mod ui;
 mod updater;
+mod vb_pipes;
 mod voice_dsp;
 mod win_input;
 
