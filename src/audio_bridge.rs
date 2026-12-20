@@ -58,6 +58,7 @@ pub struct AudioInventory {
     pub input_devices: Vec<String>,
     pub output_devices: Vec<String>,
     pub physical_speakers: Vec<String>,
+    pub default_speaker_id: Option<String>,
     pub default_speaker_name: String,
     pub detected_virtual_cable: Option<String>,
     pub capture_endpoints: Vec<CaptureEndpointInfo>,
@@ -141,12 +142,17 @@ pub fn probe_audio_inventory_for_peer(peer_name: Option<&str>) -> AudioInventory
         .filter(|n| !is_virtual_cable_name(n))
         .or_else(|| physical_speakers.first().cloned())
         .unwrap_or_default();
+    let default_mic_name = host
+        .default_input_device()
+        .and_then(|d| d.name().ok())
+        .unwrap_or_default();
 
     let mut inv = AudioInventory {
         input_devices,
         output_devices,
         physical_speakers,
         default_speaker_name,
+        default_mic_name,
         detected_virtual_cable,
         ..Default::default()
     };
@@ -157,6 +163,99 @@ pub fn probe_audio_inventory_for_peer(peer_name: Option<&str>) -> AudioInventory
 pub fn is_virtual_cable_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     VIRTUAL_CABLE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Splits an optional Windows PnP disambiguation prefix inside the parenthesized adapter name:
+/// `"Speakers (2- Realtek(R) Audio)"` -> `(Some("2"), "speakers (realtek(r) audio)")`.
+fn split_pnp_instance_prefix(name: &str) -> (Option<String>, String) {
+    let trimmed = name.trim();
+    if let Some(paren) = trimmed.find('(') {
+        let after = &trimmed[paren + 1..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 && after[digits_len..].starts_with("- ") {
+            let num = after[..digits_len].to_string();
+            let mut base = String::with_capacity(trimmed.len());
+            base.push_str(&trimmed[..paren + 1]);
+            base.push_str(&after[digits_len + 2..]);
+            return (Some(num), base.to_ascii_lowercase());
+        }
+    }
+    (None, trimmed.to_ascii_lowercase())
+}
+
+/// True when two Windows audio endpoint display names refer to the same underlying endpoint even
+/// though `cpal` (`PKEY_Device_FriendlyName`) includes a dynamic PnP prefix like `"2- "` that the
+/// raw `MMDevices` registry properties omit (e.g. `"Speakers (2- Realtek(R) Audio)"` vs
+/// `"Speakers (Realtek(R) Audio)"`). Two distinct numbered instances (`"2- "` vs `"3- "`) remain
+/// distinct (`false`).
+pub fn same_audio_device_base_name(a: &str, b: &str) -> bool {
+    let (na, ba) = split_pnp_instance_prefix(a);
+    let (nb, bb) = split_pnp_instance_prefix(b);
+    !ba.is_empty() && ba == bb && (na == nb || na.is_none() || nb.is_none())
+}
+
+/// Decides whether a stream opened for `"default"` needs to reopen because Windows switched its
+/// default audio endpoint. Compares canonical Windows Core Audio endpoint IDs when available so
+/// display-name differences between `cpal` and the `MMDevices` registry can never trigger an
+/// infinite reopen storm.
+pub fn default_endpoint_changed(
+    configured_target: &str,
+    opened_default_id: Option<&str>,
+    current_default_id: Option<&str>,
+    opened_device_name: &str,
+    current_default_name: &str,
+    skip_virtual_cable: bool,
+) -> bool {
+    if !configured_target.is_empty() && configured_target != "default" {
+        return false;
+    }
+    if skip_virtual_cable
+        && !current_default_name.is_empty()
+        && is_virtual_cable_name(current_default_name)
+    {
+        return false;
+    }
+    if let (Some(opened), Some(current)) = (opened_default_id, current_default_id)
+        && !opened.is_empty()
+        && !current.is_empty()
+    {
+        return !opened.eq_ignore_ascii_case(current);
+    }
+    if current_default_name.is_empty() {
+        return false;
+    }
+    !same_audio_device_base_name(opened_device_name, current_default_name)
+}
+
+#[cfg(windows)]
+pub fn current_default_endpoint_id(capture: bool) -> Option<String> {
+    use windows::Win32::Media::Audio::{
+        IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    };
+
+    let flow = if capture { eCapture } else { eRender };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let en = CoCreateInstance::<_, IMMDeviceEnumerator>(
+            &MMDeviceEnumerator,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+        .ok()?;
+        let dev = en.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+        let pw = dev.GetId().ok()?;
+        let id = pw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(pw.0 as *const _));
+        (!id.is_empty()).then_some(id)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_default_endpoint_id(_capture: bool) -> Option<String> {
+    None
 }
 
 pub use crate::voice_dsp::LinearResampler;
@@ -170,6 +269,10 @@ pub type PlayoutJitterRing = crate::voice_dsp::VoiceJitterRing;
 pub struct MicCaptureStream {
     _stream: Stream,
     pub device_name: String,
+    /// Canonical Windows Core Audio endpoint ID (`eCapture / eConsole`) at open time when
+    /// `preferred_device` is `"default"`, used to detect genuine default-mic switches without
+    /// comparing `cpal` vs registry display names.
+    pub opened_default_id: Option<String>,
     #[allow(dead_code)]
     pub active_gate: Arc<AtomicBool>,
     pub tx_level_pct: Arc<AtomicU32>,
@@ -182,12 +285,18 @@ impl MicCaptureStream {
         F: FnMut(Vec<i16>) + Send + 'static,
     {
         let host = cpal::default_host();
+        let wants_default = preferred_device.is_empty() || preferred_device == "default";
+        let opened_default_id = if wants_default {
+            current_default_endpoint_id(true)
+        } else {
+            None
+        };
         let pick_physical_input = || {
             input_devices_cheap(&host).ok().and_then(|mut it| {
                 it.find(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
             })
         };
-        let device: Device = if !preferred_device.is_empty() && preferred_device != "default" {
+        let device: Device = if !wants_default {
             let want_l = preferred_device.to_ascii_lowercase();
             let all_in: Vec<Device> = input_devices_cheap(&host)
                 .map(|it| {
@@ -198,6 +307,13 @@ impl MicCaptureStream {
             all_in
                 .iter()
                 .find(|d| d.name().ok().is_some_and(|n| n.eq_ignore_ascii_case(preferred_device)))
+                .or_else(|| {
+                    all_in.iter().find(|d| {
+                        d.name()
+                            .ok()
+                            .is_some_and(|n| same_audio_device_base_name(&n, preferred_device))
+                    })
+                })
                 .or_else(|| {
                     all_in.iter().find(|d| {
                         d.name()
@@ -328,6 +444,7 @@ impl MicCaptureStream {
         Ok(Self {
             _stream: stream,
             device_name,
+            opened_default_id,
             active_gate,
             tx_level_pct,
             health,
@@ -1345,9 +1462,17 @@ impl StereoPlayoutJitterRing {
 
 /// Plays incoming 48 kHz Stereo audio from a paired laptop straight into this laptop's attached
 /// physical speaker (strictly excluding virtual mic cables so Shared Mic is never contaminated).
+///
+/// The underlying `cpal::Stream` lives on its own `winglide-spk-rx` thread so `SpeakerPlayoutStream`
+/// is `Send`, opening/closing can happen off the hot mouse/Ethernet coordinator thread, and a slow
+/// `audiodg.exe` can never stall cursor packets.
 pub struct SpeakerPlayoutStream {
-    _stream: Stream,
+    stop_tx: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     pub sink_name: String,
+    /// Canonical Windows Core Audio endpoint ID (`eRender / eConsole`) at open time when
+    /// `preferred_speaker` is `"default"`, so default-speaker switches compare immutable IDs.
+    pub opened_default_id: Option<String>,
     out_rate: u32,
     ring: Arc<Mutex<StereoPlayoutJitterRing>>,
     pub gain_pct: Arc<AtomicU32>,
@@ -1356,21 +1481,114 @@ pub struct SpeakerPlayoutStream {
     health: StreamHealth,
 }
 
+type SpeakerRxReadyPayload = (
+    String,
+    Option<String>,
+    u32,
+    Arc<Mutex<StereoPlayoutJitterRing>>,
+    Arc<AtomicU32>,
+    Arc<AtomicU32>,
+    StreamHealth,
+);
+
 impl SpeakerPlayoutStream {
     pub fn start(preferred_speaker: &str, initial_gain_pct: u16) -> Result<Self, String> {
-        let host = cpal::default_host();
-        let all_physical: Vec<Device> = output_devices_cheap(&host)
-            .map(|it| {
-                it.filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pref = preferred_speaker.to_string();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::channel::<Result<SpeakerRxReadyPayload, String>>();
 
-        let device: Device = if !preferred_speaker.is_empty() && preferred_speaker != "default" {
+        let handle = std::thread::Builder::new()
+            .name("winglide-spk-rx".into())
+            .spawn(move || {
+                match Self::open_on_current_thread(&pref, initial_gain_pct) {
+                    Ok((stream, payload)) => {
+                        if ready_tx.send(Ok(payload)).is_ok() {
+                            // Park at 0% CPU until `SpeakerPlayoutStream` is dropped, then drop
+                            // `cpal::Stream` cleanly on the exact thread that built it.
+                            let _ = stop_rx.recv();
+                        }
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| format!("spawn speaker playout thread: {e}"))?;
+
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(6)) {
+            Ok(Ok((sink_name, opened_default_id, out_rate, ring, gain_pct, rx_level_pct, health))) => {
+                Ok(Self {
+                    stop_tx: Some(stop_tx),
+                    thread: Some(handle),
+                    sink_name,
+                    opened_default_id,
+                    out_rate,
+                    ring,
+                    gain_pct,
+                    rx_level_pct,
+                    health,
+                })
+            }
+            Ok(Err(e)) => {
+                drop(stop_tx);
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(_) => {
+                // Don't block caller if Windows Audio is wedged; dropping stop_tx lets the thread
+                // tear down the stream whenever `build_output_stream` eventually returns.
+                drop(stop_tx);
+                Err("Timed out starting speaker output".into())
+            }
+        }
+    }
+
+    fn open_on_current_thread(
+        preferred_speaker: &str,
+        initial_gain_pct: u16,
+    ) -> Result<(Stream, SpeakerRxReadyPayload), String> {
+        let host = cpal::default_host();
+        let wants_default = preferred_speaker.is_empty() || preferred_speaker == "default";
+        let opened_default_id = if wants_default {
+            current_default_endpoint_id(false)
+        } else {
+            None
+        };
+
+        let pick_any_physical = || {
+            output_devices_cheap(&host)
+                .ok()
+                .and_then(|mut it| {
+                    it.find(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                })
+        };
+
+        let device: Device = if wants_default {
+            // Fast path: check Windows' default output device directly without probing every
+            // audio device's mix format first.
+            host.default_output_device()
+                .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                .or_else(pick_any_physical)
+        } else {
+            let all_physical: Vec<Device> = output_devices_cheap(&host)
+                .map(|it| {
+                    it.filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
+                        .collect()
+                })
+                .unwrap_or_default();
             let want_l = preferred_speaker.to_ascii_lowercase();
             all_physical
                 .iter()
                 .find(|d| d.name().ok().is_some_and(|n| n.eq_ignore_ascii_case(preferred_speaker)))
+                .or_else(|| {
+                    all_physical.iter().find(|d| {
+                        d.name()
+                            .ok()
+                            .is_some_and(|n| same_audio_device_base_name(&n, preferred_speaker))
+                    })
+                })
                 .or_else(|| {
                     all_physical.iter().find(|d| {
                         d.name().ok().is_some_and(|n| {
@@ -1384,10 +1602,6 @@ impl SpeakerPlayoutStream {
                     host.default_output_device()
                         .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
                 })
-                .or_else(|| all_physical.into_iter().next())
-        } else {
-            host.default_output_device()
-                .filter(|d| d.name().ok().is_some_and(|n| !is_virtual_cable_name(&n)))
                 .or_else(|| all_physical.into_iter().next())
         }
         .ok_or_else(|| "No physical speaker or headphones found on this laptop".to_string())?;
@@ -1517,15 +1731,18 @@ impl SpeakerPlayoutStream {
             .play()
             .map_err(|e| format!("Failed to start speaker output: {e}"))?;
 
-        Ok(Self {
-            _stream: stream,
-            sink_name,
-            out_rate,
-            ring,
-            gain_pct,
-            rx_level_pct,
-            health,
-        })
+        Ok((
+            stream,
+            (
+                sink_name,
+                opened_default_id,
+                out_rate,
+                ring,
+                gain_pct,
+                rx_level_pct,
+                health,
+            ),
+        ))
     }
 
     pub fn push_remote_frame(&self, sample_rate: u32, channels: u8, samples: &[i16]) {
@@ -1541,6 +1758,15 @@ impl SpeakerPlayoutStream {
 
     pub fn set_gain_pct(&self, pct: u16) {
         self.gain_pct.store(pct.clamp(25, 150) as u32, Ordering::Relaxed);
+    }
+}
+
+impl Drop for SpeakerPlayoutStream {
+    fn drop(&mut self) {
+        self.stop_tx.take();
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -1598,6 +1824,10 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
     }
     // Restore physical Speakers if VB-Cable hijacked Default Output AND hide `CABLE In 16ch` clutter!
     restore_physical_speaker_if_vcable_hijacked(&render_roles);
+    if let Some(live_render_id) = current_default_endpoint_id(false) {
+        render_roles[0] = live_render_id;
+    }
+    inv.default_speaker_id = (!render_roles[0].is_empty()).then(|| render_roles[0].clone());
 
     let desired_title = peer_name
         .map(|raw| {
@@ -1634,13 +1864,19 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
             && !inv
                 .input_devices
                 .iter()
-                .any(|d| d.eq_ignore_ascii_case(&ep.name))
+                .any(|d| same_audio_device_base_name(d, &ep.name))
         {
             inv.input_devices.push(ep.name.clone());
         }
         if ep.is_default {
             inv.default_mic_id = Some(ep.id.clone());
-            inv.default_mic_name = ep.name.clone();
+            // Keep cpal's exact `PKEY_Device_FriendlyName` (e.g. `Microphone Array (2- Realtek(R) Audio)`)
+            // when the registry only differs by missing Windows' dynamic `"2- "` PnP prefix.
+            if inv.default_mic_name.is_empty()
+                || !same_audio_device_base_name(&inv.default_mic_name, &ep.name)
+            {
+                inv.default_mic_name = ep.name.clone();
+            }
         }
     }
     // The WinGlide mic is WinGlide's own cable endpoint, the default one first if there are two.
@@ -1665,12 +1901,19 @@ fn populate_windows_capture_endpoints(inv: &mut AudioInventory, peer_name: Optio
             if !inv
                 .physical_speakers
                 .iter()
-                .any(|s| s.eq_ignore_ascii_case(&ep.name))
+                .any(|s| same_audio_device_base_name(s, &ep.name))
             {
                 inv.physical_speakers.push(ep.name.clone());
             }
             if ep.is_default {
-                inv.default_speaker_name = ep.name.clone();
+                inv.default_speaker_id = Some(ep.id.clone());
+                // Preserve cpal's exact `PKEY_Device_FriendlyName` (e.g. `Speakers (2- Realtek(R) Audio)`)
+                // instead of clobbering it with the registry name (`Speakers (Realtek(R) Audio)`).
+                if inv.default_speaker_name.is_empty()
+                    || !same_audio_device_base_name(&inv.default_speaker_name, &ep.name)
+                {
+                    inv.default_speaker_name = ep.name.clone();
+                }
             }
         }
     }
@@ -3835,5 +4078,80 @@ mod tests {
             16,
         )];
         assert_eq!(select_vcable_candidate_index(&fallback_only_16), Some(0));
+    }
+
+    #[test]
+    fn pnp_numbered_audio_name_matches_registry_name_without_reopen_loop() {
+        // Seen on AMRITPAL-SCAR16, 20 Dec 2026: cpal returns `Speakers (2- Realtek(R) Audio)`
+        // from PKEY_Device_FriendlyName while MMDevices registry omits `"2- "` and yields
+        // `Speakers (Realtek(R) Audio)`. Treating them as different reopened SpeakerPlayoutStream
+        // on every coordinator loop tick, blocking Ethernet/mouse for 350–3000 ms and leaking
+        // handles into audiodg.exe.
+        assert!(same_audio_device_base_name(
+            "Speakers (2- Realtek(R) Audio)",
+            "Speakers (Realtek(R) Audio)"
+        ));
+        assert!(same_audio_device_base_name(
+            "Microphone Array (2- Realtek(R) Audio)",
+            "Microphone Array (Realtek(R) Audio)"
+        ));
+        // Two genuinely distinct numbered USB devices must remain distinct.
+        assert!(!same_audio_device_base_name(
+            "Speakers (2- USB Audio Device)",
+            "Speakers (3- USB Audio Device)"
+        ));
+        assert!(!same_audio_device_base_name(
+            "Speakers (2- Realtek(R) Audio)",
+            "Echo Cancelling Speakerphone (Poly Sync 20-M)"
+        ));
+
+        let realtek_id = "{0.0.0.00000000}.{e0a53db3-469d-4b2d-bc2c-3ee55f4879dd}";
+        let poly_id = "{0.0.0.00000000}.{2def4377-b468-47b0-a2d3-75ac5e42c450}";
+
+        // Same canonical endpoint ID must NEVER trigger reopen even if display names diverge.
+        assert!(!default_endpoint_changed(
+            "default",
+            Some(realtek_id),
+            Some(realtek_id),
+            "Speakers (2- Realtek(R) Audio)",
+            "Speakers (Realtek(R) Audio)",
+            true,
+        ));
+        // Even without endpoint IDs (fallback), the `"2- "` prefix difference must not reopen.
+        assert!(!default_endpoint_changed(
+            "default",
+            None,
+            None,
+            "Speakers (2- Realtek(R) Audio)",
+            "Speakers (Realtek(R) Audio)",
+            true,
+        ));
+        // Genuine switch from Realtek to Poly Sync 20-M MUST reopen once.
+        assert!(default_endpoint_changed(
+            "default",
+            Some(realtek_id),
+            Some(poly_id),
+            "Speakers (2- Realtek(R) Audio)",
+            "Echo Cancelling Speakerphone (Poly Sync 20-M)",
+            true,
+        ));
+        // Explicit non-default speaker target ignores Windows default changes.
+        assert!(!default_endpoint_changed(
+            "Speakers (2- Realtek(R) Audio)",
+            Some(realtek_id),
+            Some(poly_id),
+            "Speakers (2- Realtek(R) Audio)",
+            "Echo Cancelling Speakerphone (Poly Sync 20-M)",
+            true,
+        ));
+        // Temporary VB-Cable default hijack must never force reopening onto VB-Cable.
+        assert!(!default_endpoint_changed(
+            "default",
+            Some(realtek_id),
+            Some("{0.0.0.00000000}.{10271f89-1da6-449b-b970-42571e6767c0}"),
+            "Speakers (2- Realtek(R) Audio)",
+            "WinGlide Audio Bridge (VB-Audio Virtual Cable)",
+            true,
+        ));
     }
 }

@@ -335,6 +335,11 @@ enum InternalEvent {
         source: String,
         result: Result<CamCaptureStream, String>,
     },
+    /// A shared speaker playout stream started on a worker thread so WASAPI open never stalls input.
+    SpeakerRxStarted {
+        target: String,
+        result: Result<SpeakerPlayoutStream, String>,
+    },
     OutLinkUp {
         conn_id: u64,
         peer_id: String,
@@ -2112,6 +2117,9 @@ fn run_coordinator_loop(
     let mut speaker_tx_peer_lost_at: Option<Instant> = None;
     let mut speaker_rx: Option<(SpeakerPlayoutStream, String, Instant)> = None;
     let mut speaker_rx_last_attempt: Option<(String, Instant)> = None;
+    // Shared speaker opens/closes run on worker threads so WASAPI latency never stalls mouse/LAN.
+    let mut speaker_rx_starting = false;
+    let mut speaker_rx_wanted = false;
     let mut speaker_error = String::new();
 
     // On-Demand Native Windows 11 Shared Webcam state
@@ -2857,7 +2865,7 @@ fn run_coordinator_loop(
                     speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
                     if !enable {
                         speaker_tx = None;
-                        speaker_rx = None;
+                        drop_speaker_rx_async(&mut speaker_rx);
                     }
                     let peer_link = st
                         .out_links
@@ -2916,7 +2924,7 @@ fn run_coordinator_loop(
                         speaker_tx = None;
                     } else {
                         st.config.speaker_receive_from_peer = None;
-                        speaker_rx = None;
+                        drop_speaker_rx_async(&mut speaker_rx);
                     }
                     let _ = st.config.save_to(&st.settings_path);
                     speaker_error.clear();
@@ -3253,6 +3261,33 @@ fn run_coordinator_loop(
                                     .lock()
                                     .unwrap()
                                     .log(format!("Webcam share failed: {e}"));
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+                InternalEvent::SpeakerRxStarted { target, result } => {
+                    speaker_rx_starting = false;
+                    let still_matches = speaker_rx_wanted
+                        && shared.lock().unwrap().config.speaker_output_target == target;
+                    match result {
+                        Ok(s) if still_matches => {
+                            let sink = s.sink_name.clone();
+                            if let Some(old) = speaker_rx.replace((s, target, Instant::now())) {
+                                thread::spawn(move || drop(old));
+                            }
+                            speaker_error.clear();
+                            shared.lock().unwrap().log(format!(
+                                "Shared speaker RX ready on '{sink}' (48 kHz Stereo)"
+                            ));
+                            dirty = true;
+                        }
+                        Ok(s) => {
+                            thread::spawn(move || drop(s));
+                        }
+                        Err(e) => {
+                            if speaker_error != e {
+                                speaker_error = e;
                                 dirty = true;
                             }
                         }
@@ -4509,15 +4544,19 @@ fn run_coordinator_loop(
                                 if ask_peer_to_stream {
                                     st.config.speaker_share_mode = SpeakerShareMode::StreamToPeer;
                                     st.config.speaker_receive_from_peer = None;
-                                    speaker_rx = None;
+                                    drop_speaker_rx_async(&mut speaker_rx);
                                     speaker_tx_last_try = Instant::now() - Duration::from_secs(10);
                                     speaker_error.clear();
                                     st.log("Remote laptop shared its attached speaker — streaming 48 kHz stereo audio");
                                 } else if stream_to_peer && st.config.allow_remote_speaker {
+                                    let changed = st.config.speaker_receive_from_peer.as_deref()
+                                        != Some(peer_id.as_str());
                                     st.config.speaker_share_mode = SpeakerShareMode::Off;
                                     st.config.speaker_receive_from_peer = Some(peer_id.clone());
                                     speaker_tx = None;
-                                    speaker_rx_last_attempt = None;
+                                    if changed {
+                                        speaker_rx_last_attempt = None;
+                                    }
                                     speaker_error.clear();
                                     st.log("Remote laptop is playing its audio through this laptop's attached speaker");
                                 } else {
@@ -4528,7 +4567,7 @@ fn run_coordinator_loop(
                                         st.config.speaker_receive_from_peer = None;
                                     }
                                     speaker_tx = None;
-                                    speaker_rx = None;
+                                    drop_speaker_rx_async(&mut speaker_rx);
                                     st.log("Remote laptop turned off shared speaker");
                                 }
                                 let _ = st.config.save_to(&st.settings_path);
@@ -5815,16 +5854,16 @@ fn run_coordinator_loop(
             )
         };
 
-        let mic_default_changed = desired_mic_src == "default"
-            && !audio_inventory.default_mic_name.is_empty()
-            && !audio_bridge::is_virtual_cable_name(&audio_inventory.default_mic_name)
-            && mic_tx.as_ref().is_some_and(|m| {
-                m.device_name != audio_inventory.default_mic_name
-                    && audio_inventory
-                        .input_devices
-                        .iter()
-                        .any(|d| d == &audio_inventory.default_mic_name)
-            });
+        let mic_default_changed = mic_tx.as_ref().is_some_and(|m| {
+            audio_bridge::default_endpoint_changed(
+                &desired_mic_src,
+                m.opened_default_id.as_deref(),
+                audio_inventory.default_mic_id.as_deref(),
+                &m.device_name,
+                &audio_inventory.default_mic_name,
+                true,
+            )
+        });
         // A link moving drops the outgoing link for about a second: keep the mic open through it.
         let want_mic_tx = mic_stop_grace.keep_running(want_mic_tx, monotonic_ms());
         if mic_tx.as_ref().is_some_and(|m| m.failed()) {
@@ -5836,9 +5875,10 @@ fn run_coordinator_loop(
                 .log("Microphone stream stopped; reopening it");
             dirty = true;
         }
+        let mic_source_switched = active_mic_source != desired_mic_src;
         if want_mic_tx
-            && (mic_tx.is_none() || active_mic_source != desired_mic_src || mic_default_changed)
-            && Instant::now() >= mic_tx_retry_at
+            && (mic_tx.is_none() || mic_source_switched || mic_default_changed)
+            && (mic_source_switched || Instant::now() >= mic_tx_retry_at)
         {
             mic_tx = None;
             let tx_mic = ev_tx.clone();
@@ -5853,6 +5893,9 @@ fn run_coordinator_loop(
                     active_mic_source = desired_mic_src;
                     mic_tx = Some(stream);
                     mic_tx_error.clear();
+                    if mic_default_changed {
+                        mic_tx_retry_at = Instant::now() + Duration::from_secs(3);
+                    }
                     dirty = true;
                 }
                 Err(e) => {
@@ -5890,8 +5933,7 @@ fn run_coordinator_loop(
             dirty = true;
         }
         if speaker_rx.as_ref().is_some_and(|(playout, _, _)| playout.failed()) {
-            speaker_rx = None;
-            speaker_rx_last_attempt = None;
+            drop_speaker_rx_async(&mut speaker_rx);
             dirty = true;
         }
 
@@ -6269,44 +6311,54 @@ fn run_coordinator_loop(
             }
 
             // 3b. Receiver Playout (plays peer's 48 kHz stereo audio on this laptop's attached speaker)
-            if spk_rx_peer.is_some() {
+            speaker_rx_wanted = spk_rx_peer.is_some();
+            if speaker_rx_wanted {
+                let mut need_close_for_target = false;
+                let mut need_close_for_default = false;
                 if let Some((ref playout, ref cur_target, _)) = speaker_rx {
                     playout.set_gain_pct(spk_gain);
-                    let default_changed = spk_target == "default"
-                        && !audio_inventory.default_speaker_name.is_empty()
-                        && playout.sink_name != audio_inventory.default_speaker_name;
-                    if cur_target != &spk_target || default_changed {
-                        speaker_rx = None;
-                        speaker_rx_last_attempt = None;
+                    need_close_for_target = cur_target != &spk_target;
+                    need_close_for_default = !need_close_for_target
+                        && audio_bridge::default_endpoint_changed(
+                            &spk_target,
+                            playout.opened_default_id.as_deref(),
+                            audio_inventory.default_speaker_id.as_deref(),
+                            &playout.sink_name,
+                            &audio_inventory.default_speaker_name,
+                            true,
+                        );
+                }
+                if need_close_for_target {
+                    drop_speaker_rx_async(&mut speaker_rx);
+                    speaker_rx_last_attempt = None;
+                } else if need_close_for_default {
+                    let cooled_down = speaker_rx_last_attempt.as_ref().is_none_or(|(t, at)| {
+                        t != &spk_target || at.elapsed() >= Duration::from_secs(3)
+                    });
+                    if cooled_down && !speaker_rx_starting {
+                        drop_speaker_rx_async(&mut speaker_rx);
                     }
                 }
-                if speaker_rx.is_none() {
+                if speaker_rx.is_none() && !speaker_rx_starting {
                     let backed_off = speaker_rx_last_attempt.as_ref().is_some_and(|(t, at)| {
                         t == &spk_target && at.elapsed() < Duration::from_secs(3)
                     });
                     if !backed_off {
+                        speaker_rx_starting = true;
                         speaker_rx_last_attempt = Some((spk_target.clone(), Instant::now()));
-                        match SpeakerPlayoutStream::start(&spk_target, spk_gain) {
-                            Ok(s) => {
-                                let sink = s.sink_name.clone();
-                                speaker_rx = Some((s, spk_target, Instant::now()));
-                                speaker_error.clear();
-                                shared.lock().unwrap().log(format!(
-                                    "Shared speaker RX ready on '{sink}' (48 kHz Stereo)"
-                                ));
-                                dirty = true;
-                            }
-                            Err(e) => {
-                                if speaker_error != e {
-                                    speaker_error = e;
-                                    dirty = true;
-                                }
-                            }
-                        }
+                        let tx_done = ev_tx.clone();
+                        let target_bg = spk_target.clone();
+                        thread::spawn(move || {
+                            let result = SpeakerPlayoutStream::start(&target_bg, spk_gain);
+                            let _ = tx_done.send(InternalEvent::SpeakerRxStarted {
+                                target: target_bg,
+                                result,
+                            });
+                        });
                     }
                 }
             } else if speaker_rx.is_some() {
-                speaker_rx = None;
+                drop_speaker_rx_async(&mut speaker_rx);
                 dirty = true;
             }
 
@@ -7020,30 +7072,23 @@ fn route_incoming_audio(
     }
 }
 
+fn drop_speaker_rx_async(slot: &mut Option<(SpeakerPlayoutStream, String, Instant)>) {
+    if let Some(old) = slot.take() {
+        thread::spawn(move || drop(old));
+    }
+}
+
 fn route_incoming_speaker(
-    target_speaker: &str,
+    _target_speaker: &str,
     gain_pct: u16,
     sample_rate: u16,
     channels: u8,
     samples: &[i16],
     speaker_rx: &mut Option<(SpeakerPlayoutStream, String, Instant)>,
-    last_attempt: &mut Option<(String, Instant)>,
+    _last_attempt: &mut Option<(String, Instant)>,
 ) {
-    let reopen = speaker_rx
-        .as_ref()
-        .is_none_or(|(_, cur_target, _)| cur_target != target_speaker);
-    if reopen {
-        let backed_off = last_attempt.as_ref().is_some_and(|(prev_t, at)| {
-            prev_t == target_speaker && at.elapsed() < Duration::from_millis(3500)
-        });
-        if backed_off {
-            return;
-        }
-        *last_attempt = Some((target_speaker.to_string(), Instant::now()));
-        *speaker_rx = SpeakerPlayoutStream::start(target_speaker, gain_pct)
-            .ok()
-            .map(|s| (s, target_speaker.to_string(), Instant::now()));
-    }
+    // Section 3b opens `speaker_rx` asynchronously on a worker thread whenever a peer shares its
+    // speaker; never synchronously call `SpeakerPlayoutStream::start` inside the UDP/TCP hot path.
     if let Some((playout, _, last_at)) = speaker_rx.as_mut() {
         *last_at = Instant::now();
         playout.set_gain_pct(gain_pct);

@@ -1405,6 +1405,7 @@ fn populate_demo_snapshot(mesh: &MeshHandle) {
             "Speakers (Poly Sync 20-M)".into(),
             "Speakers (Realtek Audio)".into(),
         ],
+        default_speaker_id: Some("{0.0.0.00000000}.{demo-spk}".into()),
         default_speaker_name: "Speakers (Poly Sync 20-M)".into(),
         detected_virtual_cable: Some("CABLE Input (VB-Audio Virtual Cable)".into()),
         capture_endpoints: Vec::new(),
